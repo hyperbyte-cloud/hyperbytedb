@@ -566,8 +566,8 @@ impl PeerClient {
         }
     }
 
-    /// Turn the batches an earlier process acked but had not finished
-    /// sending into hints. A peer that already got one gets it again.
+    /// Turn the batches an earlier process had not finished sending into
+    /// hints. A peer that already got one gets it again.
     ///
     /// False when it must be called again: no peer is known yet, or a hint
     /// could not be written.
@@ -654,6 +654,10 @@ impl PeerClient {
     ///   keep running for the same reason.
     /// - When there are no active peers (single-node cluster) or `min_acks`
     ///   resolves to 0, returns `Ok(())` immediately.
+    ///
+    /// The batch stays in the outbox until every peer's task has finished, so
+    /// a node that stops first hints it on restart: see
+    /// [`Self::recover_outbox`].
     pub async fn replicate_write_sync(
         self: &Arc<Self>,
         batch: OutboundReplicationBatch,
@@ -699,6 +703,11 @@ impl PeerClient {
             }
         };
 
+        // The quorum is not every peer: a retrying send owes its peer the
+        // batch, and only a hint at the end of the retries records that.
+        let outbox_id = self.replication_log.outbox_put(&batch)?;
+        let unfinished = Arc::new(std::sync::atomic::AtomicUsize::new(peers.len()));
+
         // Spawn one per-peer task; each gets its own oneshot to deliver an ack.
         // We collect successes via a select_all loop so we can return as soon
         // as `required` peers ack without cancelling the rest.
@@ -722,8 +731,15 @@ impl PeerClient {
             // Held until this peer acks or its hint is written, which may be
             // after this write has returned to the client.
             let sending = self.inflight.track(1);
+            let unfinished = Arc::clone(&unfinished);
+            let replication_log = Arc::clone(&self.replication_log);
             tokio::spawn(async move {
                 let res = ctx.run().await;
+                // Counted here, not on drop: a task killed mid-send must
+                // leave the entry behind.
+                if unfinished.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    replication_log.outbox_remove(outbox_id);
+                }
                 let _ = tx.send(res);
                 drop(sending);
             });
@@ -1677,6 +1693,60 @@ mod replicate_batch_tests {
         assert_eq!(hh.pending_count(2).unwrap(), 0, "not one of its targets");
         assert!(pc.recover_outbox().await);
         assert_eq!(hh.total_pending().unwrap(), 1, "hinted once");
+    }
+
+    /// A quorum write returns before a down peer's retries end. A node killed
+    /// in that window hints the batch when it starts again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quorum_write_unhinted_at_a_crash_is_hinted_after_restart() {
+        let up = serve(axum::Router::new().route(
+            "/internal/replicate",
+            axum::routing::post(|| async { axum::http::StatusCode::OK }),
+        ))
+        .await;
+        let mut m = ClusterMembership::new();
+        m.add_node(node(2, &up));
+        m.add_node(node(3, "127.0.0.1:1"));
+        let membership = crate::domain::cluster::membership::new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+            let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+            let pc = PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership.clone(),
+                log,
+                5,
+                8,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone());
+            (Arc::new(pc), hh)
+        };
+        // The runtime is the process: dropping it kills the retrying send.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let (pc, hh) = open();
+                    pc.replicate_write_sync(job(1, vec![3, 2]), 1, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    assert_eq!(hh.total_pending().unwrap(), 0, "still retrying node 3");
+                });
+            });
+        });
+
+        // The killed runtime's connections release the store as they drop.
+        let (pc, hh) = open();
+        assert!(pc.recover_outbox().await);
+        assert_eq!(hh.pending_count(3).unwrap(), 1);
     }
 
     /// Shutdown waits on sends to a down peer. Backing off 1 s, 2 s, 4 s,
