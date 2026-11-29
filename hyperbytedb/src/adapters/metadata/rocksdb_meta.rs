@@ -587,7 +587,7 @@ impl MetadataPort for RocksDbMetadata {
             database: db.clone(),
         })
         .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
-        meta_blocking(move || {
+        let created = meta_blocking(move || {
             let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
                 HyperbytedbError::Metadata("metadata column family not found".into())
             })?;
@@ -596,15 +596,19 @@ impl MetadataPort for RocksDbMetadata {
                 .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?
                 .is_some()
             {
-                return Ok(());
+                return Ok(false);
             }
             rdb.put_cf(&cf, key, value).map_err(|e| {
                 HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
             })?;
-            Ok(())
+            Ok(true)
         })
         .await?;
-        self.db_cache.write().insert(name_owned, db);
+        // An existing database keeps its stored record. Caching the blank one
+        // would let the next read-modify-write drop its retention policies.
+        if created {
+            self.db_cache.write().insert(name_owned, db);
+        }
         Ok(())
     }
 
@@ -2943,5 +2947,37 @@ mod series_range_tests {
         assert_eq!(median(10, 1 << 62).await.unwrap(), Some(1_000));
         assert_eq!(median(1 << 40, u64::MAX).await.unwrap(), Some(1 << 62));
         assert_eq!(median(2, 10).await.unwrap(), None);
+    }
+
+    /// A repeated CREATE DATABASE (replicated to peers, or imported by peer
+    /// sync) must not hide the existing retention policies from the next
+    /// read-modify-write, which would persist the loss.
+    #[tokio::test]
+    async fn create_existing_database_keeps_retention_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        meta.create_database("db").await.unwrap();
+        let policy = |name: &str| RetentionPolicy {
+            name: name.to_string(),
+            is_default: false,
+            ..RetentionPolicy::autogen()
+        };
+        meta.create_retention_policy("db", policy("rp0"))
+            .await
+            .unwrap();
+
+        meta.create_database("db").await.unwrap();
+        meta.create_retention_policy("db", policy("rp1"))
+            .await
+            .unwrap();
+
+        let names: Vec<String> = meta
+            .list_retention_policies("db")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|rp| rp.name)
+            .collect();
+        assert_eq!(names, ["autogen", "rp0", "rp1"]);
     }
 }
