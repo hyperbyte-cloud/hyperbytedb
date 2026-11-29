@@ -1,0 +1,4 @@
+# Seeds whose violation class a factory fix removed: one "seed class" per line.
+# scripts/regressions.sh in hyperbytedb-sim fails if the class comes back.
+# scripts/weekly.sh merge appends here. Do not edit by hand.
+50 I1 LostAck
