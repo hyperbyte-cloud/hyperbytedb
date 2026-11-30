@@ -1,111 +1,211 @@
-//! Holds back data writes on a restarted node until it has applied the
-//! metadata committed while it was down.
+//! Holds a client write until this node has applied everything the cluster
+//! had committed when the write arrived (a Raft read index).
 //!
-//! A write taken before then lands in the node's stale view. Applying a
+//! A write taken by a node that is behind lands in its stale view. Applying a
 //! committed `DROP DATABASE` afterwards purges that database from the WAL,
-//! acked rows included.
+//! acked rows included. The same holds for a node just restarted.
+//!
+//! The node asks the leader for its commit index, which the leader confirms
+//! with a quorum, then waits to apply it. Writes that arrive while a request
+//! is out share the next one.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use openraft::{LogId, ServerState};
+use openraft::ServerState;
+use tokio::sync::Mutex;
 
 use crate::adapters::cluster::raft::HyperbytedbRaft;
+use crate::error::HyperbytedbError;
+use crate::ports::http_client::PeerHttpClient;
 
-/// Open (admits writes) unless [`Self::require`] was called. Once caught up
-/// it stays open for the life of the process.
+/// Most one request for the read index may take, and then most this node may
+/// take to apply it, before the write is refused.
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The leader's answer on `/internal/raft/read-index`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ReadIndex {
+    /// `None` while nothing is committed.
+    pub index: Option<u64>,
+}
+
+/// One finished request for the read index.
+#[derive(Debug)]
+struct Round {
+    number: u64,
+    result: Result<Option<u64>, String>,
+}
+
 #[derive(Debug, Default)]
 pub struct CatchUpGate {
-    pending: AtomicBool,
-    /// Commit index this node must apply, from the first leader heard from.
-    target: OnceLock<u64>,
+    /// Requests for the read index started so far.
+    started: AtomicU64,
+    /// The last one finished. Held while a request is out.
+    last: Mutex<Option<Round>>,
 }
 
 impl CatchUpGate {
-    /// Close the gate: this node came up with Raft state from an earlier run,
-    /// so the cluster may have committed entries it has not seen.
-    pub fn require(&self) {
-        self.pending.store(true, Ordering::SeqCst);
-    }
-
-    /// Note the commit index carried by an accepted `AppendEntries`.
+    /// Return once this node may take a write that arrived before the call.
+    /// Without Raft there is nothing to be behind on.
     ///
-    /// Only a leader that has committed an entry of its own term is known to
-    /// hold the whole commit index, so an older `leader_commit` is ignored.
-    pub fn observe_leader_commit(&self, leader_term: u64, leader_commit: Option<LogId<u64>>) {
-        if let Some(commit) = leader_commit
-            && commit.leader_id.term == leader_term
-        {
-            let _ = self.target.set(commit.index);
-        }
-    }
-
-    /// Whether the applied index covers what the leader had committed.
-    fn follower_caught_up(&self, applied: Option<u64>) -> bool {
-        matches!((self.target.get(), applied), (Some(target), Some(applied)) if applied >= *target)
-    }
-
-    /// Whether this node may take data writes.
-    pub async fn is_open(&self, raft: Option<&HyperbytedbRaft>) -> bool {
-        if !self.pending.load(Ordering::SeqCst) {
-            return true;
-        }
+    /// An error means the node could not confirm it is up to date; nothing
+    /// may be stored or acked for the write.
+    pub async fn confirm(
+        &self,
+        raft: Option<&HyperbytedbRaft>,
+        client: Option<&PeerHttpClient>,
+    ) -> Result<(), HyperbytedbError> {
         let Some(raft) = raft else {
-            return false;
+            return Ok(());
         };
-        let (state, applied) = {
-            let metrics = raft.metrics();
-            let m = metrics.borrow();
-            (m.state, m.last_applied.map(|id| id.index))
-        };
-        // A restarted leader may resume a term the cluster has since left, so
-        // it has to confirm leadership with a quorum before it trusts itself.
-        let caught_up = if state == ServerState::Leader {
-            raft.ensure_linearizable().await.is_ok()
-        } else {
-            self.follower_caught_up(applied)
-        };
-        if caught_up {
-            self.pending.store(false, Ordering::SeqCst);
-            tracing::info!("caught up with committed metadata; accepting writes");
-        }
-        caught_up
+        let index = self
+            .shared_read_index(fetch_read_index(raft, client))
+            .await
+            .map_err(refused)?;
+        raft.wait(Some(TIMEOUT))
+            .applied_index_at_least(index, "write read index")
+            .await
+            .map_err(|_| refused(format!("not yet applied log index {index:?}")))?;
+        Ok(())
     }
+
+    /// The result of a `fetch` started after this call began: another
+    /// caller's if one has run since, else this one's.
+    async fn shared_read_index(
+        &self,
+        fetch: impl Future<Output = Result<Option<u64>, String>>,
+    ) -> Result<Option<u64>, String> {
+        let seen = self.started.load(Ordering::SeqCst);
+        let mut last = self.last.lock().await;
+        if let Some(round) = last.as_ref()
+            && round.number > seen
+        {
+            return round.result.clone();
+        }
+        let number = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+        let result = tokio::time::timeout(TIMEOUT, fetch)
+            .await
+            .unwrap_or_else(|_| Err("timed out asking the leader".to_string()));
+        *last = Some(Round {
+            number,
+            result: result.clone(),
+        });
+        result
+    }
+}
+
+fn refused(reason: String) -> HyperbytedbError {
+    metrics::counter!("hyperbytedb_write_refused_behind_total").increment(1);
+    HyperbytedbError::ClusterUnavailable(format!(
+        "cannot confirm this node is up to date: {reason}"
+    ))
+}
+
+/// The cluster's commit index, from this node if it leads, else the leader.
+async fn fetch_read_index(
+    raft: &HyperbytedbRaft,
+    client: Option<&PeerHttpClient>,
+) -> Result<Option<u64>, String> {
+    let (leading, leader_addr) = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow();
+        let addr = m
+            .current_leader
+            .and_then(|id| m.membership_config.membership().get_node(&id))
+            .map(|node| node.addr.clone());
+        (m.state == ServerState::Leader, addr)
+    };
+    if leading {
+        return leader_read_index(raft).await;
+    }
+    let addr = leader_addr.ok_or("no known leader")?;
+    let client = client.ok_or("no peer client")?;
+    let url = format!("http://{addr}/internal/raft/read-index");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("leader {addr} unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("leader {addr} answered {}", resp.status()));
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("leader {addr}: {e}"))?;
+    serde_json::from_slice::<ReadIndex>(&body)
+        .map(|r| r.index)
+        .map_err(|e| format!("leader {addr}: {e}"))
+}
+
+/// This node's commit index, once a quorum confirms it still leads. A deposed
+/// leader fails here rather than answer with an old index.
+pub async fn leader_read_index(raft: &HyperbytedbRaft) -> Result<Option<u64>, String> {
+    raft.get_read_log_id()
+        .await
+        .map(|(read, _)| read.map(|id| id.index))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use openraft::LeaderId;
+    use std::sync::Arc;
 
     use super::*;
 
-    fn log_id(term: u64, index: u64) -> LogId<u64> {
-        LogId::new(LeaderId::new(term, 1), index)
+    #[tokio::test]
+    async fn open_without_raft() {
+        assert!(CatchUpGate::default().confirm(None, None).await.is_ok());
+    }
+
+    /// Callers that arrive while a request is out must not use its answer,
+    /// which may predate them, and share one new request between them.
+    #[tokio::test]
+    async fn waiting_callers_share_the_next_request() {
+        let gate = Arc::new(CatchUpGate::default());
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let first = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gate.shared_read_index(async {
+                    held.await.unwrap();
+                    Ok(Some(1))
+                })
+                .await
+            }
+        });
+        while gate.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let later: Vec<_> = (2..5)
+            .map(|index| {
+                let gate = gate.clone();
+                tokio::spawn(
+                    async move { gate.shared_read_index(async move { Ok(Some(index)) }).await },
+                )
+            })
+            .collect();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+
+        assert_eq!(first.await.unwrap(), Ok(Some(1)));
+        let mut answers = Vec::new();
+        for task in later {
+            answers.push(task.await.unwrap().unwrap().unwrap());
+        }
+        assert_ne!(answers[0], 1);
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        assert_eq!(gate.started.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn open_unless_required() {
+    async fn a_silent_leader_times_out() {
         let gate = CatchUpGate::default();
-        assert!(gate.is_open(None).await);
-        gate.require();
-        assert!(!gate.is_open(None).await);
-    }
-
-    #[test]
-    fn follower_waits_for_the_leaders_commit() {
-        let gate = CatchUpGate::default();
-        assert!(!gate.follower_caught_up(Some(100)), "no leader heard yet");
-
-        // A new leader that has not committed in its own term yet.
-        gate.observe_leader_commit(3, Some(log_id(2, 5)));
-        assert!(!gate.follower_caught_up(Some(100)));
-
-        gate.observe_leader_commit(3, Some(log_id(3, 10)));
-        assert!(!gate.follower_caught_up(Some(9)));
-        assert!(gate.follower_caught_up(Some(10)));
-
-        // The target stays put, so a busy leader cannot outrun the node.
-        gate.observe_leader_commit(3, Some(log_id(3, 50)));
-        assert!(gate.follower_caught_up(Some(10)));
+        let got = gate.shared_read_index(std::future::pending()).await;
+        assert!(got.is_err());
     }
 }

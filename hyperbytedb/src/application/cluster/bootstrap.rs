@@ -5,7 +5,6 @@ use crate::adapters::cluster::peer_client::PeerClient;
 use crate::adapters::cluster::raft::{HyperbytedbRaft, TypeConfig};
 use crate::adapters::cluster::replication_log::ReplicationLog;
 use crate::adapters::cluster::sync_client::SyncClient;
-use crate::application::cluster::catch_up::CatchUpGate;
 use crate::config::ClusterConfig;
 use crate::domain::cluster::membership::{
     ClusterMembership, NodeInfo, NodeState, SharedMembership,
@@ -22,8 +21,6 @@ pub struct ClusterBootstrap {
     pub peer_addrs: Vec<String>,
     /// This node's runtime settings, for `SET`s that arrive by Raft or sync.
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
-    /// Closed by [`Self::start_raft`] on a restart; see [`CatchUpGate`].
-    pub catch_up: Arc<CatchUpGate>,
 }
 
 impl ClusterBootstrap {
@@ -96,7 +93,6 @@ impl ClusterBootstrap {
         );
 
         Ok(Self {
-            catch_up: Default::default(),
             peer_client: pc,
             membership: shared_membership,
             replication_log: repl_log,
@@ -281,10 +277,6 @@ impl ClusterBootstrap {
         }
         if let Some(sr) = shard_routing {
             raft_store = raft_store.with_shard_routing(sr);
-        }
-        // Before `initialize` below, which would give a new node state too.
-        if raft_store.recovered_from_disk() {
-            self.catch_up.require();
         }
         // Push the persisted Raft membership into the data-plane SharedMembership
         // BEFORE handing the store to openraft. Without this, a restarted leader's

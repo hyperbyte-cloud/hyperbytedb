@@ -297,6 +297,11 @@ pub async fn handle_shard_write(
         }
     };
 
+    // The coordinator's ack to its client rests on this one.
+    if let Err(e) = state.confirm_caught_up().await {
+        return e.into_response();
+    }
+
     apply_shard_write(state, req).await
 }
 
@@ -330,6 +335,10 @@ pub async fn handle_shard_write_batch(
                 .into_response();
         }
     };
+    // The coordinator's ack to its client rests on this one.
+    if let Err(e) = state.confirm_caught_up().await {
+        return e.into_response();
+    }
     counter!("hyperbytedb_shard_write_batches_total").increment(1);
     counter!("hyperbytedb_shard_write_batch_parts_total").increment(batch.parts.len() as u64);
     let span = tracing::debug_span!(
