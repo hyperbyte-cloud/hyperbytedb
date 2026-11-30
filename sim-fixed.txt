@@ -7,3 +7,4 @@
 520 I3 Divergence
 1224 I4 SchemaMismatch
 591 I9 NotLive
+867 I1 LostAck
