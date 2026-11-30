@@ -51,6 +51,24 @@ pub struct PeerClient {
     /// the others ran on in spawned tasks that the exit simply dropped, so
     /// those peers never got the write, nor a hint for it.
     inflight: Arc<InFlight>,
+    /// Peers whose hints are being drained. Two drains of one queue would
+    /// read the same hints.
+    draining: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
+
+/// Marks a peer's hint drain as running until dropped.
+struct DrainGuard<'a> {
+    draining: &'a std::sync::Mutex<std::collections::HashSet<u64>>,
+    peer_id: u64,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.draining
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.peer_id);
+    }
 }
 
 /// A count of replication work not yet done, and a wake-up when it is all done.
@@ -150,6 +168,7 @@ impl PeerClient {
             batch_semaphore: Arc::new(Semaphore::new(inflight)),
             max_coalesce_body_bytes: max_coalesce_body_bytes.max(1024),
             inflight: Arc::default(),
+            draining: Default::default(),
         }
     }
 
@@ -877,7 +896,9 @@ impl PeerClient {
     }
 
     /// Drain all queued hinted-handoff writes for `peer_id`, replaying
-    /// them in FIFO order. Writes that still fail are re-enqueued.
+    /// them in FIFO order. A write leaves the queue only once the peer has
+    /// accepted it; writes that still fail move to the back. Returns at once
+    /// if a drain for this peer is already running.
     pub async fn drain_hints_for_peer(&self, peer_id: u64) {
         let hh = match &self.hinted_handoff {
             Some(hh) => hh.clone(),
@@ -892,11 +913,24 @@ impl PeerClient {
             }
         };
 
+        if !self
+            .draining
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer_id)
+        {
+            return;
+        }
+        let _guard = DrainGuard {
+            draining: &self.draining,
+            peer_id,
+        };
+
         tracing::debug!(peer_id = peer_id, "draining hinted handoff queue");
         let mut total_replayed = 0u64;
 
         loop {
-            let batch = match hh.drain(peer_id, 100) {
+            let batch = match hh.peek(peer_id, 100) {
                 Ok(b) if b.is_empty() => break,
                 Ok(b) => b,
                 Err(e) => {
@@ -906,8 +940,7 @@ impl PeerClient {
             };
 
             let url = format!("http://{}/internal/replicate", peer_addr);
-            for i in 0..batch.len() {
-                let p = &batch[i];
+            for (i, (key, p)) in batch.iter().enumerate() {
                 let body = Bytes::copy_from_slice(&p.line_body);
                 let mut req = self
                     .http_client()
@@ -932,17 +965,22 @@ impl PeerClient {
                 match result {
                     Ok(resp) if resp.status().is_success() => {
                         total_replayed += 1;
+                        if let Err(e) = hh.remove(peer_id, key) {
+                            // It would be read again at once.
+                            tracing::error!(error = %e, "failed to remove delivered hint");
+                            return;
+                        }
                     }
                     _ => {
-                        for hint in batch.iter().skip(i) {
-                            if let Err(e) = hh.enqueue_hint(peer_id, hint) {
+                        for (key, hint) in batch.iter().skip(i) {
+                            if let Err(e) = hh.requeue(peer_id, key, hint) {
                                 tracing::error!(error = %e, "failed to re-enqueue hint");
                             }
                         }
                         tracing::warn!(
                             peer_id = peer_id,
                             replayed = total_replayed,
-                            "peer unreachable during drain, re-enqueued remaining"
+                            "peer unreachable during drain, keeping remaining"
                         );
                         return;
                     }
@@ -1733,6 +1771,70 @@ mod replicate_batch_tests {
         assert_eq!(hh.pending_count(2).unwrap(), 0, "not one of its targets");
         assert!(pc.recover_outbox().await);
         assert_eq!(hh.total_pending().unwrap(), 1, "hinted once");
+    }
+
+    /// A node that stops while a drain's send is unanswered still has the
+    /// hint when it starts again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hint_being_sent_when_the_drain_dies_is_kept() {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let seen = reached.clone();
+        let hung = serve(axum::Router::new().route(
+            "/internal/replicate",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.notify_one();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }),
+        ))
+        .await;
+        let mut m = ClusterMembership::new();
+        m.add_node(node(2, &hung));
+        let membership = crate::domain::cluster::membership::new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+        let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+        let pc = Arc::new(
+            PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership,
+                log,
+                3,
+                8,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone()),
+        );
+        hh.enqueue_hint(
+            2,
+            &ReplicationHintPayload {
+                database: "db".into(),
+                retention_policy: "autogen".into(),
+                precision: None,
+                line_body: b"cpu v=1 1".to_vec(),
+                version: 1,
+                applied_index: 0,
+            },
+        )
+        .unwrap();
+
+        let drain = {
+            let pc = pc.clone();
+            tokio::spawn(async move { pc.drain_hints_for_peer(2).await })
+        };
+        reached.notified().await;
+        // A second drain leaves the queue to the running one.
+        pc.drain_hints_for_peer(2).await;
+        drain.abort();
+        let _ = drain.await;
+
+        assert_eq!(hh.pending_count(2).unwrap(), 1);
+        assert_eq!(hh.peek(2, 10).unwrap().len(), 1);
     }
 
     /// A quorum write returns before a down peer's retries end. A node killed
