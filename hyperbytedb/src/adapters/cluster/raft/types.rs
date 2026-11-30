@@ -19,6 +19,10 @@ pub enum ClusterRequest {
 pub struct ClusterResponse {
     pub ok: bool,
     pub message: Option<String>,
+    /// Log index of the applied entry. The leader sets it on a forwarded
+    /// write so the forwarding node can wait for members to apply it.
+    #[serde(default)]
+    pub log_index: Option<u64>,
 }
 
 impl ClusterResponse {
@@ -26,6 +30,7 @@ impl ClusterResponse {
         Self {
             ok: true,
             message: None,
+            log_index: None,
         }
     }
 
@@ -33,6 +38,7 @@ impl ClusterResponse {
         Self {
             ok: true,
             message: Some(msg.into()),
+            log_index: None,
         }
     }
 
@@ -40,6 +46,7 @@ impl ClusterResponse {
         Self {
             ok: false,
             message: Some(msg.into()),
+            log_index: None,
         }
     }
 }

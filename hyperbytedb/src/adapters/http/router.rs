@@ -355,6 +355,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(raft_handlers::handle_change_membership),
             )
             .route(
+                "/cluster/raft/wait-applied/{index}",
+                post(raft_handlers::handle_wait_applied),
+            )
+            .route(
                 "/cluster/raft/client-write",
                 post(raft_handlers::handle_client_write),
             )

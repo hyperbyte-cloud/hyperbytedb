@@ -6,6 +6,7 @@ use openraft::error::ForwardToLeader;
 
 use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::adapters::cluster::raft::types::{ClusterRequest, ClusterResponse};
+use crate::application::cluster::applied_barrier::wait_all_applied;
 use crate::application::materialized_view_service::def_from_statement;
 use crate::application::predicate_sql::build_predicate_sql;
 use crate::application::query_service::check_authorization;
@@ -91,8 +92,20 @@ impl PeerQueryService {
 
     async fn replicate_mutation(&self, req: MutationRequest) -> Result<(), HyperbytedbError> {
         if let Some(raft) = self.raft.get() {
+            // A node behind on a drop takes writes that applying it purges,
+            // so the drop is not acked until no node is behind.
+            let everywhere = matches!(req, MutationRequest::DropDatabase(_));
             let cluster_req = ClusterRequest::SchemaMutation(Box::new(req));
-            self.client_write_with_forward(raft, cluster_req).await
+            let log_index = self.client_write_with_forward(raft, cluster_req).await?;
+            match log_index {
+                Some(index) if everywhere => wait_all_applied(raft, &self.raft_client, index).await,
+                None if everywhere => {
+                    Err(HyperbytedbError::Internal(crate::error::ChainedError::new(
+                        "committed, but the leader did not report its log index",
+                    )))
+                }
+                _ => Ok(()),
+            }
         } else {
             self.replication_port
                 .clone()
@@ -122,13 +135,13 @@ impl PeerQueryService {
         &self,
         raft: &HyperbytedbRaft,
         req: ClusterRequest,
-    ) -> Result<(), HyperbytedbError> {
+    ) -> Result<Option<u64>, HyperbytedbError> {
         const MAX_ATTEMPTS: u32 = 3;
         for attempt in 0..MAX_ATTEMPTS {
             match raft.client_write(req.clone()).await {
                 Ok(resp) => {
                     if resp.data.ok {
-                        return Ok(());
+                        return Ok(Some(resp.log_id.index));
                     }
                     return Err(HyperbytedbError::Internal(crate::error::ChainedError::new(
                         resp.data
@@ -156,7 +169,7 @@ impl PeerQueryService {
                         )
                         .await
                         {
-                            Ok(()) => return Ok(()),
+                            Ok(log_index) => return Ok(log_index),
                             Err(forward_err) => {
                                 tracing::warn!(
                                     error = %forward_err,
@@ -285,7 +298,7 @@ async fn forward_client_write(
     raft: &HyperbytedbRaft,
     membership: Option<&Arc<tokio::sync::RwLock<ClusterMembership>>>,
     req: &ClusterRequest,
-) -> Result<(), HyperbytedbError> {
+) -> Result<Option<u64>, HyperbytedbError> {
     let leader_addr = resolve_forward_leader_addr(forward, raft, membership).await?;
 
     let url = format!("http://{leader_addr}/cluster/raft/client-write");
@@ -315,7 +328,7 @@ async fn forward_client_write(
     })?;
 
     if body.ok {
-        Ok(())
+        Ok(body.log_index)
     } else {
         Err(HyperbytedbError::Internal(
             body.message
