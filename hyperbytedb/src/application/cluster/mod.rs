@@ -1,4 +1,5 @@
 pub mod bootstrap;
+pub mod catch_up;
 pub mod drain;
 pub mod heartbeat;
 pub mod hinted_handoff;

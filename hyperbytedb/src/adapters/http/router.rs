@@ -88,6 +88,8 @@ pub struct AppState {
     pub replication_log: Option<Arc<ReplicationLog>>,
     pub drain_service: Option<Arc<DrainService>>,
     pub raft: Option<HyperbytedbRaft>,
+    /// Refuses data writes until a restarted node has caught up.
+    pub catch_up: Arc<crate::application::cluster::catch_up::CatchUpGate>,
     pub auth_enabled: bool,
     /// This node's runtime settings (`SET`, `SHOW SETTINGS`).
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,

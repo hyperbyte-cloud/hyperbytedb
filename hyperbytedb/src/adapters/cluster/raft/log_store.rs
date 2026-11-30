@@ -249,6 +249,13 @@ impl RaftStore {
         })
     }
 
+    /// Whether an earlier run of this node left Raft state behind.
+    pub fn recovered_from_disk(&self) -> bool {
+        self.vote.is_some()
+            || self.last_purged_log_id.is_some()
+            || self.sm.last_applied_log.is_some()
+    }
+
     /// Hydrate the live data-plane `SharedMembership` from the openraft
     /// membership that was just loaded from disk in `open`.
     ///

@@ -7,7 +7,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use openraft::BasicNode;
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
+};
 
 use crate::adapters::cluster::raft::TypeConfig;
 use crate::adapters::cluster::raft::types::ClusterRequest;
@@ -65,8 +67,18 @@ pub async fn handle_raft_append(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
+    let leader_term = req.vote.leader_id.term;
+    let leader_commit = req.leader_commit;
     match raft.append_entries(req).await {
-        Ok(resp) => json_ok(resp),
+        Ok(resp) => {
+            // A leader this node has already moved past does not count.
+            if !matches!(resp, AppendEntriesResponse::HigherVote(_)) {
+                state
+                    .catch_up
+                    .observe_leader_commit(leader_term, leader_commit);
+            }
+            json_ok(resp)
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
