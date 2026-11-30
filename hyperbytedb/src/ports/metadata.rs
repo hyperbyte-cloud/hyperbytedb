@@ -12,6 +12,10 @@ pub use crate::domain::user::StoredUser;
 
 #[async_trait]
 pub trait MetadataPort: Send + Sync {
+    /// Rises whenever measurement or series registrations are removed, so
+    /// that callers caching "already registered" know to forget it.
+    fn registration_epoch(&self) -> u64;
+
     // Database operations
     async fn create_database(&self, name: &str) -> Result<(), HyperbytedbError>;
     async fn create_database_with(

@@ -270,6 +270,9 @@ pub async fn run_node(
 
     // Set Raft instance on AppState before building the router
     app_state.raft = raft_instance.clone();
+    if let Some(c) = &cluster {
+        app_state.catch_up = c.catch_up.clone();
+    }
 
     if let (Some(raft), Some(callbacks)) = (&raft_instance, &raft_leader_callbacks) {
         callbacks.set_raft(raft.clone());
