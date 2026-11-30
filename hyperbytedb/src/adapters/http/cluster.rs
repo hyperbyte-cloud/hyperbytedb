@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::router::AppState;
@@ -163,10 +163,27 @@ pub struct AddNodeResponse {
 /// new node to a voter) in a single call. Must be invoked on the Raft
 /// leader; on any other node returns 503 with the leader id so the caller
 /// can retry against the leader.
+///
+/// The membership changes run in their own task, which outlives the request.
+/// Without quorum `add_learner` blocks past the request timeout, yet its
+/// log entry still commits later. Dropping the handler there skipped the
+/// promotion and left a learner that nothing promoted: the operator sees it
+/// listed and never calls add-node for it again.
 pub async fn handle_cluster_add_node(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddNodeRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    match tokio::spawn(add_node(state, req)).await {
+        Ok(response) => response,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("add-node task failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn add_node(state: Arc<AppState>, req: AddNodeRequest) -> Response {
     let raft = match state.raft.as_ref() {
         Some(r) => r,
         None => {
