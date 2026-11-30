@@ -89,6 +89,12 @@ pub async fn handle_write(
         }
     }
 
+    // A restarted node may not have seen a committed DROP yet, and applying
+    // it later would purge whatever this write stored.
+    if !state.catch_up.is_open(state.raft.as_ref()).await {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+
     let db = params
         .db
         .filter(|s| !s.is_empty())
