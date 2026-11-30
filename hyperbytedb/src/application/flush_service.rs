@@ -39,8 +39,9 @@ const MAX_WAL_RETENTION_ENTRIES: u64 = 500_000;
 const SHARDED_WAL_RETENTION_BYTES: u64 = 1 << 30;
 
 type MeasurementBatchKey = (String, String, String);
-/// Points with their origins and `ingest_seq`s, all parallel.
-type MeasurementBatch = (Vec<Point>, Vec<u64>, Vec<u64>);
+/// Points with their origins, `ingest_seq`s and writes (the entry's first
+/// `ingest_seq`), all parallel.
+type MeasurementBatch = (Vec<Point>, Vec<u64>, Vec<u64>, Vec<u64>);
 type MeasurementBatchMap = BTreeMap<MeasurementBatchKey, MeasurementBatch>;
 
 pub struct FlushServiceImpl {
@@ -671,6 +672,7 @@ impl FlushServiceImpl {
                     slot.0.push(point);
                     slot.1.push(eff_origin);
                     slot.2.push(seq_base.saturating_add(offset as u64));
+                    slot.3.push(seq_base);
                     chunk_point_count += 1;
                 }
             }
@@ -685,17 +687,29 @@ impl FlushServiceImpl {
             );
 
             let mut work_items: Vec<FlushWork> = Vec::new();
-            for ((db, rp, measurement), (mut points, mut origins, mut seqs)) in by_meas {
+            for ((db, rp, measurement), (mut points, mut origins, mut seqs, writes)) in by_meas {
                 // Telegraf / columnar writers often emit several lines that share
                 // the same tag set and timestamp but carry disjoint field sets.
                 // Coalesce over the full measurement batch *before* splitting into
                 // max_points_per_batch chunks so partial rows are never separated.
+                // Only rows of one write merge: a merged row has one version, so
+                // merging across writes would give an older write's fields a newer
+                // one, and they would beat a write flushed in an earlier chunk.
+                // Rows of different writes stay apart for the query's per-field
+                // `argMax`.
                 if self.coalesce {
                     let coalesced_start = std::time::Instant::now();
                     if let Some(groups) = coalesce_plan(&points) {
+                        // Equal writes are adjacent: entries are in version order.
+                        let groups: Vec<&[u32]> = groups
+                            .iter()
+                            .flat_map(|g| {
+                                g.chunk_by(|&a, &b| writes[a as usize] == writes[b as usize])
+                            })
+                            .collect();
                         // A merged row takes its last contributor's origin
                         // and sequence.
-                        let last = |g: &Vec<u32>| g[g.len() - 1] as usize;
+                        let last = |g: &&[u32]| g[g.len() - 1] as usize;
                         origins = groups.iter().map(|g| origins[last(g)]).collect();
                         seqs = groups.iter().map(|g| seqs[last(g)]).collect();
                         points = groups
@@ -1253,6 +1267,81 @@ mod tests {
         assert!(
             wal.read_range(1, 16).await.unwrap().is_empty(),
             "WAL truncated"
+        );
+    }
+
+    /// Sink that keeps each row's `ingest_seq` and field names.
+    #[derive(Default)]
+    struct RecordingSink {
+        rows: std::sync::Mutex<Vec<(u64, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl PointsSinkPort for RecordingSink {
+        async fn write_points(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _origins: &[u64],
+            ingest_seq_base: u64,
+            points: &[Point],
+        ) -> Result<WriteAck, HyperbytedbError> {
+            let mut rows = self.rows.lock().unwrap();
+            for (i, p) in points.iter().enumerate() {
+                rows.push((
+                    ingest_seq_base + i as u64,
+                    p.fields.keys().cloned().collect(),
+                ));
+            }
+            Ok(WriteAck {
+                min_time: 0,
+                max_time: 0,
+                row_count: points.len(),
+            })
+        }
+    }
+
+    /// Partial rows of one write merge; rows of different writes keep their
+    /// own fields and version. Merged, a late older write's `v` took a newer
+    /// write's version and beat a write already flushed (sim seed 1454).
+    #[tokio::test]
+    async fn a_flush_merges_partial_rows_only_within_a_write() {
+        let tmp = TempDir::new().unwrap();
+        let wal: Arc<dyn WalPort> = Arc::new(
+            RocksDbWal::open_with_options(
+                tmp.path(),
+                RocksDbWalOptions {
+                    wal_format: WalFormat::Bincode,
+                    arrow_wal_enabled: false,
+                },
+            )
+            .unwrap(),
+        );
+        let with_field = |name: &str| {
+            let mut p = entry().points.remove(0);
+            p.fields = [(name.to_string(), FieldValue::Float(1.0))].into();
+            p
+        };
+        for (version, fields) in [(30, &["idle"][..]), (10, &["v", "w"][..])] {
+            let mut e = entry();
+            e.version = version;
+            e.points = fields.iter().map(|f| with_field(f)).collect();
+            wal.append(e).await.unwrap();
+        }
+
+        let sink = Arc::new(RecordingSink::default());
+        let flush = FlushServiceImpl::new(wal.clone(), 0, sink.clone());
+        flush.flush().await.unwrap();
+
+        let mut rows = sink.rows.lock().unwrap().clone();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (11, vec!["v".to_string(), "w".to_string()]),
+                (30, vec!["idle".to_string()]),
+            ]
         );
     }
 
