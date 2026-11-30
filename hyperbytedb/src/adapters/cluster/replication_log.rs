@@ -58,7 +58,8 @@ fn outbox_key(id: u64) -> Vec<u8> {
 }
 
 /// An outbox value: database, retention policy, precision, body, targets,
-/// region, and the origin's row version. The WAL sequence only drives
+/// region, and the origin's row version. The applied index follows the record,
+/// absent from entries written before it. The WAL sequence only drives
 /// coalescing, so it is not kept. The version must be kept: a batch re-sent
 /// after a restart with version 0 would let each replica version the rows by
 /// its own arrival order, and replicas would disagree again (F8).
@@ -189,7 +190,7 @@ impl ReplicationLog {
             .db
             .cf_handle(REPL_CF)
             .ok_or_else(|| HyperbytedbError::Internal("replication CF not found".into()))?;
-        let value = bincode::serialize(&(
+        let mut value = bincode::serialize(&(
             &batch.database,
             &batch.retention_policy,
             &batch.precision,
@@ -199,6 +200,7 @@ impl ReplicationLog {
             batch.version,
         ))
         .map_err(|e| HyperbytedbError::Internal(format!("encode outbox entry: {e}").into()))?;
+        value.extend_from_slice(&batch.applied_index.to_le_bytes());
         let id = self.outbox_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.db
             .put_cf(&cf, outbox_key(id), value)
@@ -240,10 +242,14 @@ impl ReplicationLog {
         let Some(id) = outbox_id(&key).filter(|id| *id <= self.outbox_recovery_bound) else {
             return Ok(None);
         };
+        let mut rest: &[u8] = &value;
         let (database, retention_policy, precision, body, target_node_ids, region_id, version) =
-            bincode::deserialize::<OutboxRecord>(&value).map_err(|e| {
+            bincode::deserialize_from::<_, OutboxRecord>(&mut rest).map_err(|e| {
                 HyperbytedbError::Internal(format!("decode outbox entry {id}: {e}").into())
             })?;
+        let applied_index = rest
+            .first_chunk::<8>()
+            .map_or(0, |v| u64::from_le_bytes(*v));
         Ok(Some((
             id,
             OutboundReplicationBatch {
@@ -255,6 +261,7 @@ impl ReplicationLog {
                 target_node_ids,
                 region_id,
                 version,
+                applied_index,
             },
         )))
     }
@@ -595,6 +602,7 @@ mod tests {
             target_node_ids: Some(vec![2, 3]),
             region_id: None,
             version: 4242,
+            applied_index: 17,
         };
         {
             let log = ReplicationLog::open(dir.path()).unwrap();
@@ -603,6 +611,7 @@ mod tests {
         let log = ReplicationLog::open(dir.path()).unwrap();
         let (_, recovered) = log.next_recoverable_outbox_entry(0).unwrap().unwrap();
         assert_eq!(recovered.version, 4242);
+        assert_eq!(recovered.applied_index, 17);
         assert_eq!(recovered.body, batch.body);
         assert_eq!(recovered.target_node_ids, batch.target_node_ids);
     }

@@ -800,6 +800,7 @@ impl PeerIngestionService {
                     target_node_ids: Some(targets),
                     region_id: Some(region_id),
                     version,
+                    applied_index: 0,
                 })
                 .await?;
             }
@@ -954,6 +955,7 @@ impl IngestionPort for PeerIngestionService {
                     target_node_ids: None,
                     region_id: None,
                     version,
+                    applied_index: 0,
                 })
                 .await;
             return result;
@@ -1078,6 +1080,7 @@ impl IngestionPort for PeerIngestionService {
             target_node_ids: None,
             region_id: None,
             version,
+            applied_index: 0,
         })
         .await?;
         partial.map_or(Ok(()), Err)

@@ -652,6 +652,7 @@ async fn replicate_forwarded_part(
             target_node_ids: Some(targets),
             region_id: Some(region.region_id),
             version,
+            applied_index: 0,
         },
     )
     .await
@@ -806,6 +807,7 @@ async fn apply_shard_write(
             target_node_ids: Some(targets),
             region_id: Some(region.region_id),
             version,
+            applied_index: 0,
         };
         if let Err(e) = dispatch_outbound_replication(
             pc.clone(),

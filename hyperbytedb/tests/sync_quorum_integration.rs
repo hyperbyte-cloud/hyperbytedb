@@ -664,6 +664,7 @@ async fn async_writes_replicate_through_the_batch_endpoint() {
         region_id: None,
         body: line.as_bytes().to_vec(),
         version: 0,
+        applied_index: 0,
     };
     let req = ReplicateBatchRequest {
         origin_node: 1,

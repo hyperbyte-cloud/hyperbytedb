@@ -26,6 +26,9 @@ pub struct OutboundReplicationBatch {
     /// The version the origin stored the body's rows under
     /// ([`crate::domain::wal::WalEntry::version`]); 0 for none.
     pub version: u64,
+    /// The Raft index the origin had applied when it took the write; 0 for
+    /// none. A receiver applies that far first. The replication port sets it.
+    pub applied_index: u64,
 }
 
 /// Outbound write/mutation replication to cluster peers.
