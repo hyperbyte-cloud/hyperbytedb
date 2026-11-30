@@ -274,12 +274,23 @@ struct DbValue {
     database: Database,
 }
 
+/// Bumps a counter when dropped: after a removal, however far it got.
+struct BumpOnExit<'a>(&'a AtomicU64);
+
+impl Drop for BumpOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub struct RocksDbMetadata {
     db: Arc<rocksdb::DB>,
     /// Monotonic counter bumped on **structural** metadata changes only
     /// (measurement create/delete, db create/drop). Used by
     /// `meas_list_cache` to detect a stale snapshot.
     generation: AtomicU64,
+    /// See [`MetadataPort::registration_epoch`].
+    registration_epoch: AtomicU64,
     db_cache: RwLock<HashMap<String, Database>>,
     meas_cache: RwLock<HashMap<String, MeasurementMeta>>,
     /// Storage keys of tag values already persisted. Warmed with the counts
@@ -388,6 +399,7 @@ impl RocksDbMetadata {
         Ok(Self {
             db,
             generation: AtomicU64::new(0),
+            registration_epoch: AtomicU64::new(0),
             db_cache: RwLock::new(HashMap::new()),
             meas_cache: RwLock::new(HashMap::new()),
             tag_known: Arc::new(RwLock::new(HashSet::new())),
@@ -578,6 +590,10 @@ where
 
 #[async_trait]
 impl MetadataPort for RocksDbMetadata {
+    fn registration_epoch(&self) -> u64 {
+        self.registration_epoch.load(Ordering::SeqCst)
+    }
+
     async fn create_database(&self, name: &str) -> Result<(), HyperbytedbError> {
         let rdb = self.db.clone();
         let name_owned = name.to_string();
@@ -742,6 +758,7 @@ impl MetadataPort for RocksDbMetadata {
         measurement: Option<&str>,
         _predicate_sql: &str,
     ) -> Result<usize, HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_s = db.to_string();
         let rp_s = rp.to_string();
@@ -808,6 +825,7 @@ impl MetadataPort for RocksDbMetadata {
         start: u64,
         end: u64,
     ) -> Result<usize, HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_s = db.to_string();
         let rp_s = rp.to_string();
@@ -877,6 +895,7 @@ impl MetadataPort for RocksDbMetadata {
     }
 
     async fn drop_database(&self, name: &str) -> Result<(), HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let name_owned = name.to_string();
         meta_blocking(move || {
@@ -1052,6 +1071,7 @@ impl MetadataPort for RocksDbMetadata {
     }
 
     async fn drop_retention_policy(&self, db: &str, name: &str) -> Result<(), HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let mut db_obj = self
             .get_database(db)
             .await?
@@ -2086,6 +2106,7 @@ impl MetadataPort for RocksDbMetadata {
         rp: &str,
         name: &str,
     ) -> Result<(), HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_owned = db.to_string();
         let name_owned = name.to_string();
