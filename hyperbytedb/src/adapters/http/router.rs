@@ -146,6 +146,15 @@ pub struct AppState {
     pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
 }
 
+impl AppState {
+    /// Wait until this node may store a client write; see
+    /// [`CatchUpGate`](crate::application::cluster::catch_up::CatchUpGate).
+    pub async fn confirm_caught_up(&self) -> Result<(), crate::error::HyperbytedbError> {
+        let client = self.peer_client.as_ref().map(|pc| pc.http_client());
+        self.catch_up.confirm(self.raft.as_ref(), client).await
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let auth_state = state.clone();
     let body_limit = state.max_body_size_bytes;
@@ -355,8 +364,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(raft_handlers::handle_change_membership),
             )
             .route(
-                "/cluster/raft/wait-applied/{index}",
-                post(raft_handlers::handle_wait_applied),
+                "/internal/raft/read-index",
+                get(raft_handlers::handle_read_index),
             )
             .route(
                 "/cluster/raft/client-write",

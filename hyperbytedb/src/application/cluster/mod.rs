@@ -1,4 +1,3 @@
-pub mod applied_barrier;
 pub mod bootstrap;
 pub mod catch_up;
 pub mod drain;
