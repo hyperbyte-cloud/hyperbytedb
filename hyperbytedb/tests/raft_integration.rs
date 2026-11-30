@@ -4,16 +4,19 @@
 
 use hyperbytedb::config::ReplicationConfig;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use hyperbytedb::adapters::chdb::native_adapter::ChdbNativeAdapter;
 use hyperbytedb::adapters::chdb::query_adapter::ChdbQueryAdapter;
 use hyperbytedb::adapters::chdb::session::SharedSession;
 use hyperbytedb::adapters::cluster::peer_client::PeerClient;
+use hyperbytedb::adapters::cluster::raft::HyperbytedbRaft;
 use hyperbytedb::adapters::cluster::replication_log::ReplicationLog;
 use hyperbytedb::adapters::http::router::{AppState, build_router};
 use hyperbytedb::adapters::metadata::rocksdb_meta::RocksDbMetadata;
 use hyperbytedb::adapters::wal::rocksdb_wal::RocksDbWal;
+use hyperbytedb::application::cluster::bootstrap::ClusterBootstrap;
 use hyperbytedb::application::flush_service::FlushServiceImpl;
 use hyperbytedb::application::ingest_metadata::IngestCardinalityLimits;
 use hyperbytedb::application::materialized_view_service::MaterializedViewService;
@@ -29,6 +32,9 @@ use serial_test::serial;
 
 struct ClusterTestNode {
     url: String,
+    addr: String,
+    /// Set for nodes started with Raft.
+    raft: Option<HyperbytedbRaft>,
     flush: Arc<FlushServiceImpl>,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -39,6 +45,7 @@ async fn start_cluster_node_with_listener(
     all_nodes: &[(u64, String)],
     listener: tokio::net::TcpListener,
     chdb: SharedSession,
+    with_raft: bool,
 ) -> ClusterTestNode {
     let wal_dir = dir.join("wal");
     let meta_dir = dir.join("meta");
@@ -123,13 +130,50 @@ async fn start_cluster_node_with_listener(
             IngestCardinalityLimits::default(),
         ));
 
-    let query_service: Arc<dyn hyperbytedb::adapters::http::router::QueryService> =
-        Arc::new(PeerQueryService::new(
-            base_query_service,
+    let peer_query = PeerQueryService::new(
+        base_query_service,
+        metadata.clone(),
+        peer_client.clone(),
+        peer_client.cluster_auth(),
+    );
+    let raft = if with_raft {
+        let mut cfg = hyperbytedb::config::HyperbytedbConfig::load(None)
+            .unwrap()
+            .cluster;
+        cfg.enabled = true;
+        cfg.node_id = node_id;
+        cfg.cluster_addr = listener_addr.to_string();
+        cfg.replication_log_dir = dir.join("raft-repl").to_string_lossy().into();
+        cfg.raft_dir = dir.join("raft").to_string_lossy().into();
+        cfg.raft_heartbeat_interval_ms = Some(100);
+        cfg.raft_election_timeout_ms = Some(500);
+        cfg.raft_rpc_timeout_secs = 1;
+        let bootstrap =
+            ClusterBootstrap::init(&cfg, 1000, Default::default(), Default::default()).unwrap();
+        let mv = Arc::new(MaterializedViewService::new(
             metadata.clone(),
-            peer_client.clone(),
-            peer_client.cluster_auth(),
+            chdb.clone(),
+            sink.clone(),
         ));
+        let raft = bootstrap
+            .start_raft(
+                &cfg,
+                metadata.clone(),
+                mv,
+                sink.clone(),
+                wal.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        peer_query.set_raft(raft.clone());
+        Some(raft)
+    } else {
+        None
+    };
+    let query_service: Arc<dyn hyperbytedb::adapters::http::router::QueryService> =
+        Arc::new(peer_query);
 
     let app_state = Arc::new(AppState {
         ingestion: ingestion_service,
@@ -150,7 +194,7 @@ async fn start_cluster_node_with_listener(
         membership: Some(shared_membership),
         replication_log: Some(replication_log),
         drain_service: None,
-        raft: None,
+        raft: raft.clone(),
         auth_enabled: false,
         runtime_settings: Default::default(),
         cluster_auth: Default::default(),
@@ -194,6 +238,8 @@ async fn start_cluster_node_with_listener(
 
     ClusterTestNode {
         url,
+        addr: listener_addr.to_string(),
+        raft,
         flush,
         _handle: handle,
     }
@@ -213,7 +259,107 @@ async fn start_cluster_node(
     let chdb_dir = dir.join("chdb");
     std::fs::create_dir_all(&chdb_dir).unwrap();
     let chdb = SharedSession::new_eager(chdb_dir.to_str().unwrap(), 1).unwrap();
-    start_cluster_node_with_listener(dir, node_id, &all_nodes, listener, chdb).await
+    start_cluster_node_with_listener(dir, node_id, &all_nodes, listener, chdb, false).await
+}
+
+/// Stop serving and leave Raft, as a crashed member would.
+async fn kill(node: &ClusterTestNode) {
+    node._handle.abort();
+    node.raft.as_ref().unwrap().shutdown().await.unwrap();
+}
+
+async fn query(client: &reqwest::Client, node: &ClusterTestNode, q: &str) -> serde_json::Value {
+    let resp = client
+        .post(format!("{}/query", node.url))
+        .query(&[("q", q)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{q}");
+    resp.json().await.unwrap()
+}
+
+async fn write(client: &reqwest::Client, node: &ClusterTestNode) -> StatusCode {
+    client
+        .post(format!("{}/write", node.url))
+        .query(&[("db", "testdb")])
+        .body("cpu,host=server01 value=1 1000000000")
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// `DROP DATABASE` needs no more than a quorum, a live follower refuses the
+/// database's writes straight after, and a node that cannot confirm it is up
+/// to date refuses writes altogether.
+#[tokio::test]
+#[serial(chdb)]
+async fn test_drop_database_succeeds_with_a_member_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let chdb_dir = dir.path().join("chdb");
+    std::fs::create_dir_all(&chdb_dir).unwrap();
+    let chdb = SharedSession::new_eager(chdb_dir.to_str().unwrap(), 1).unwrap();
+
+    let mut listeners = Vec::new();
+    let mut all_nodes = Vec::new();
+    for id in 1..=3u64 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        all_nodes.push((id, listener.local_addr().unwrap().to_string()));
+        listeners.push(listener);
+    }
+    let mut nodes = Vec::new();
+    for (id, listener) in (1..=3u64).zip(listeners) {
+        let node_dir = dir.path().join(format!("node-{id}"));
+        nodes.push(
+            start_cluster_node_with_listener(
+                &node_dir,
+                id,
+                &all_nodes,
+                listener,
+                chdb.clone(),
+                true,
+            )
+            .await,
+        );
+    }
+
+    let leader = nodes[0].raft.clone().unwrap();
+    leader
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "node 1 leads")
+        .await
+        .unwrap();
+    for (id, node) in (2..=3u64).zip(&nodes[1..]) {
+        leader
+            .add_learner(id, openraft::BasicNode::new(node.addr.clone()), true)
+            .await
+            .unwrap();
+    }
+    leader
+        .change_membership(std::collections::BTreeSet::from([1, 2, 3]), false)
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    query(&client, &nodes[0], "CREATE DATABASE testdb").await;
+    assert_eq!(write(&client, &nodes[1]).await, StatusCode::NO_CONTENT);
+
+    kill(&nodes[2]).await;
+    let dropped = query(&client, &nodes[0], "DROP DATABASE testdb").await;
+    assert!(
+        dropped["results"][0].get("error").is_none(),
+        "DROP DATABASE with a member down: {dropped}"
+    );
+    assert_eq!(write(&client, &nodes[1]).await, StatusCode::NOT_FOUND);
+
+    // Node 2 alone: no quorum, so no one can confirm it is up to date.
+    query(&client, &nodes[0], "CREATE DATABASE testdb").await;
+    kill(&nodes[0]).await;
+    assert_eq!(
+        write(&client, &nodes[1]).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]
@@ -442,8 +588,10 @@ async fn test_materialized_view_replicates_to_peer() {
     let nodes = [(1u64, addr_a.clone()), (2u64, addr_b.clone())];
 
     let node_b =
-        start_cluster_node_with_listener(&dir_b, 2, &nodes, listener_b, chdb_shared.clone()).await;
-    let node_a = start_cluster_node_with_listener(&dir_a, 1, &nodes, listener_a, chdb_shared).await;
+        start_cluster_node_with_listener(&dir_b, 2, &nodes, listener_b, chdb_shared.clone(), false)
+            .await;
+    let node_a =
+        start_cluster_node_with_listener(&dir_a, 1, &nodes, listener_a, chdb_shared, false).await;
 
     let client = reqwest::Client::new();
 
