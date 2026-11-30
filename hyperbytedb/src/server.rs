@@ -513,6 +513,22 @@ pub async fn run_node(
             None
         };
 
+    // ── Stranded learner promotion (operator-driven clusters) ───────────
+    // With static peers the formation task above promotes learners itself.
+    let _learner_promotion_handle = if config.cluster.enabled
+        && app_state.raft.is_some()
+        && cluster.as_ref().is_some_and(|c| c.peer_addrs.is_empty())
+    {
+        let state_ref = app_state.clone();
+        let promotion_node_id = config.cluster.node_id;
+        let rx = service_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            raft_formation::run_stranded_learner_promotion(state_ref, promotion_node_id, rx).await;
+        }))
+    } else {
+        None
+    };
+
     // ── Leader-driven replication lag monitor ─────────────────────────────
     // Only the Raft leader actively monitors followers for data divergence
     // and triggers re-sync on lagging nodes.

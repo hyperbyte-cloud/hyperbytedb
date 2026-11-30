@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use crate::adapters::http::router::AppState;
 use crate::domain::cluster::membership::{NodeInfo, NodeState};
 use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
 use openraft::BasicNode;
+use openraft::ChangeMembers;
 use openraft::RaftMetrics;
 
 /// Voters the formation keeps: the bootstrap node and up to four others;
@@ -205,11 +206,129 @@ pub async fn run_raft_cluster_formation(
     }
 }
 
+/// How often the leader of an operator-driven cluster looks for learners
+/// that nothing promoted.
+const STRANDED_LEARNER_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The learners to promote on this pass of
+/// [`run_stranded_learner_promotion`].
+///
+/// A learner is returned once an earlier pass also saw it as a learner and
+/// it has since replicated the log as it ended then, so an add-node still in
+/// flight gets a full interval to promote it itself. `reachable` are the
+/// nodes the leader's membership view allows to vote. `seen` carries each
+/// learner's log target between passes; start it empty, and clear it when
+/// leadership is lost.
+fn plan_stranded_promotion(
+    metrics: &RaftMetrics<u64, BasicNode>,
+    reachable: &BTreeSet<u64>,
+    seen: &mut BTreeMap<u64, u64>,
+) -> BTreeSet<u64> {
+    let membership = metrics.membership_config.membership();
+    // A joint config is a membership change still under way.
+    if membership.get_joint_config().len() != 1 {
+        seen.clear();
+        return BTreeSet::new();
+    }
+    let voters: BTreeSet<u64> = membership.voter_ids().collect();
+    let learners: BTreeSet<u64> = membership
+        .nodes()
+        .map(|(id, _)| *id)
+        .filter(|id| !voters.contains(id) && reachable.contains(id))
+        .collect();
+    seen.retain(|id, _| learners.contains(id));
+
+    let last = metrics.last_log_index.unwrap_or(0);
+    let mut promote = BTreeSet::new();
+    for id in learners {
+        let matched = metrics
+            .replication
+            .as_ref()
+            .and_then(|r| r.get(&id).copied().flatten())
+            .map(|l| l.index);
+        match seen.get(&id) {
+            Some(target) if matched.is_some_and(|m| m >= *target) => {
+                promote.insert(id);
+            }
+            // Behind: keep the old target, so a log that keeps growing
+            // cannot hold the learner back forever.
+            Some(_) => {}
+            None => {
+                seen.insert(id, last);
+            }
+        }
+    }
+    promote
+}
+
+/// Background task, on every node of an operator-driven cluster, that
+/// promotes learners left behind while this node is the Raft leader.
+///
+/// add-node appends the learner entry and then promotes it. A leader that
+/// crashes (or loses leadership, or fails the promotion) in between leaves
+/// an entry that can still commit. The operator sees the node listed and
+/// never calls add-node for it again, and a learner's `/health` stays 503,
+/// so without this the node never became Ready.
+pub async fn run_stranded_learner_promotion(
+    state: Arc<AppState>,
+    node_id: u64,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let (Some(raft), Some(membership)) = (state.raft.clone(), state.membership.clone()) else {
+        return;
+    };
+    let mut seen = BTreeMap::new();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(STRANDED_LEARNER_INTERVAL) => {}
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => return,
+        }
+
+        let metrics = raft.metrics().borrow().clone();
+        if metrics.current_leader != Some(node_id) {
+            seen.clear();
+            continue;
+        }
+        let reachable: BTreeSet<u64> = membership
+            .read()
+            .await
+            .nodes
+            .values()
+            .filter(|n| {
+                n.consecutive_misses == 0
+                    && matches!(
+                        n.state,
+                        NodeState::Active | NodeState::Syncing | NodeState::Joining
+                    )
+            })
+            .map(|n| n.node_id)
+            .collect();
+        let promote = plan_stranded_promotion(&metrics, &reachable, &mut seen);
+        if promote.is_empty() {
+            continue;
+        }
+        // Adds to whatever the voters are when it is applied, so it cannot
+        // undo a removal that raced this pass.
+        let change = ChangeMembers::AddVoterIds(promote.clone());
+        match raft.change_membership(change, false).await {
+            Ok(_) => tracing::info!(learners = ?promote, "promoted stranded raft learners"),
+            Err(e) => {
+                tracing::warn!(error = %e, learners = ?promote, "stranded learner promotion failed")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, LogId, Membership, StoredMembership};
-    use std::collections::{BTreeMap, BTreeSet};
 
     fn ids(v: &[u64]) -> BTreeSet<u64> {
         v.iter().copied().collect()
@@ -282,5 +401,33 @@ mod tests {
             plan_formation(&m, &ids(&[1, 2, 3, 4, 5, 6]), 1),
             FormationStep::default()
         );
+    }
+
+    #[test]
+    fn a_stranded_learner_is_promoted_on_the_second_pass() {
+        let m = metrics(&[1, 2], &[3], 7, &[(2, 7), (3, 7)]);
+        let mut seen = BTreeMap::new();
+        assert!(plan_stranded_promotion(&m, &ids(&[1, 2, 3]), &mut seen).is_empty());
+        assert_eq!(
+            plan_stranded_promotion(&m, &ids(&[1, 2, 3]), &mut seen),
+            ids(&[3])
+        );
+    }
+
+    #[test]
+    fn a_learner_behind_or_unreachable_is_not_promoted() {
+        let behind = metrics(&[1, 2], &[3], 7, &[(2, 7), (3, 4)]);
+        let mut seen = BTreeMap::new();
+        for _ in 0..2 {
+            assert!(plan_stranded_promotion(&behind, &ids(&[1, 2, 3]), &mut seen).is_empty());
+        }
+        // It only has to reach the log as first seen, not its growing end.
+        let caught_up = metrics(&[1, 2], &[3], 20, &[(2, 20), (3, 7)]);
+        assert_eq!(
+            plan_stranded_promotion(&caught_up, &ids(&[1, 2, 3]), &mut seen),
+            ids(&[3])
+        );
+        assert!(plan_stranded_promotion(&caught_up, &ids(&[1, 2]), &mut seen).is_empty());
+        assert!(seen.is_empty(), "an unreachable learner starts over");
     }
 }
