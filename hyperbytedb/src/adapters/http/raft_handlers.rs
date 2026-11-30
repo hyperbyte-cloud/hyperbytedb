@@ -11,7 +11,7 @@ use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 
 use crate::adapters::cluster::raft::TypeConfig;
 use crate::adapters::cluster::raft::types::ClusterRequest;
-use crate::application::cluster::catch_up::{ReadIndex, leader_read_index};
+use crate::application::cluster::catch_up::ReadIndex;
 
 use super::router::AppState;
 
@@ -112,7 +112,7 @@ pub async fn handle_read_index(State(state): State<Arc<AppState>>) -> impl IntoR
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    match leader_read_index(raft).await {
+    match state.catch_up.leader_read_index(raft).await {
         Ok(index) => json_ok(ReadIndex { index }),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
