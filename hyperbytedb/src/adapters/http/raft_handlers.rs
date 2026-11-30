@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
@@ -167,29 +167,6 @@ pub async fn handle_change_membership(
     }
 }
 
-/// 200 once this node has applied log `index`; 503 if it has not shortly.
-pub async fn handle_wait_applied(
-    State(state): State<Arc<AppState>>,
-    Path(index): Path<u64>,
-) -> impl IntoResponse {
-    let raft = match get_raft(&state) {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    match raft
-        .wait(Some(std::time::Duration::from_secs(2)))
-        .applied_index_at_least(Some(index), "wait-applied request")
-        .await
-    {
-        Ok(_) => StatusCode::OK.into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
 /// Submit a ClusterRequest through Raft consensus.
 pub async fn handle_client_write(
     State(state): State<Arc<AppState>>,
@@ -200,11 +177,7 @@ pub async fn handle_client_write(
         Err(e) => return e.into_response(),
     };
     match raft.client_write(req).await {
-        Ok(resp) => {
-            let mut data = resp.data;
-            data.log_index = Some(resp.log_id.index);
-            json_ok(data)
-        }
+        Ok(resp) => json_ok(resp.data),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
