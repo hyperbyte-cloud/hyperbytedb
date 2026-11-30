@@ -3660,6 +3660,7 @@ async fn write_series_as_points(
                                 target_node_ids: Some(targets),
                                 region_id: Some(region.region_id),
                                 version,
+                                applied_index: 0,
                             },
                         )
                         .await?;
@@ -3704,6 +3705,7 @@ async fn write_series_as_points(
                     // Unsharded SELECT..INTO: no region scoping.
                     region_id: None,
                     version,
+                    applied_index: 0,
                 },
             )
             .await?;

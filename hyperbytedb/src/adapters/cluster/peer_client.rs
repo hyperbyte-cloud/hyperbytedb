@@ -1,17 +1,19 @@
 use bytes::Bytes;
 use metrics::{counter, histogram};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::adapters::cluster::cluster_auth::ClusterAuth;
 use crate::adapters::cluster::hinted_handoff::HintedHandoff;
+use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::adapters::cluster::replication_log::ReplicationLog;
 use crate::domain::cluster::membership::{ClusterMembership, SharedMembership};
 use crate::domain::cluster::replication_wire::{
-    HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE, HTTP_HEADER_PRECISION, HTTP_HEADER_REGION,
-    HTTP_HEADER_REPLICATED, HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC, HTTP_HEADER_VERSION,
+    HTTP_HEADER_APPLIED_INDEX, HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE,
+    HTTP_HEADER_PRECISION, HTTP_HEADER_REGION, HTTP_HEADER_REPLICATED,
+    HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC, HTTP_HEADER_VERSION,
     LINE_PROTOCOL_MEDIA_TYPE_V1, REPLICATE_BATCH_MEDIA_TYPE_V1, ReplicateBatchPart,
     ReplicateBatchResponse, ReplicatePartOutcome, ReplicationHintPayload, encode_replicate_batch,
 };
@@ -27,6 +29,8 @@ pub struct PeerClient {
     membership: SharedMembership,
     replication_log: Arc<ReplicationLog>,
     hinted_handoff: Option<Arc<HintedHandoff>>,
+    /// Set once Raft has started; see [`Self::set_raft`].
+    raft: OnceLock<HyperbytedbRaft>,
     /// One client per HTTP/2 connection to keep to each peer: each has its
     /// own pool, so each holds its own connection.
     clients: Vec<PeerHttpClient>,
@@ -133,6 +137,7 @@ impl PeerClient {
             membership,
             replication_log,
             hinted_handoff: None,
+            raft: OnceLock::new(),
             clients: vec![client],
             cluster_auth,
             next_client: std::sync::atomic::AtomicUsize::new(0),
@@ -151,6 +156,21 @@ impl PeerClient {
     pub fn with_hinted_handoff(mut self, hh: Arc<HintedHandoff>) -> Self {
         self.hinted_handoff = Some(hh);
         self
+    }
+
+    /// Stamp writes with this node's applied Raft index from now on. The first
+    /// call wins.
+    pub fn set_raft(&self, raft: HyperbytedbRaft) {
+        let _ = self.raft.set(raft);
+    }
+
+    /// The Raft index this node has applied, 0 without Raft. A write being
+    /// replicated follows every schema change up to it.
+    fn applied_index(&self) -> u64 {
+        self.raft
+            .get()
+            .and_then(|r| r.metrics().borrow().last_applied)
+            .map_or(0, |id| id.index)
     }
 
     pub fn membership(&self) -> &SharedMembership {
@@ -281,6 +301,7 @@ impl PeerClient {
                         region_id: job.region_id,
                         body: job.body.clone(),
                         version: job.version,
+                        applied_index: job.applied_index,
                     };
                     match per_peer.iter_mut().find(|(id, ..)| *id == peer_id) {
                         Some((.., parts)) => parts.push(part),
@@ -419,6 +440,7 @@ impl PeerClient {
                 precision: part.precision,
                 line_body: part.body,
                 version: part.version,
+                applied_index: part.applied_index,
             };
             if let Err(e) = hh.enqueue_hint(peer_id, &hint) {
                 tracing::error!(peer_id, error = %e, "failed to enqueue hinted handoff");
@@ -443,6 +465,7 @@ impl PeerClient {
                     precision: part.precision.clone(),
                     line_body: part.body.clone(),
                     version: part.version,
+                    applied_index: part.applied_index,
                 };
                 let ctx = self.peer_replicate_ctx(
                     peer_id,
@@ -514,8 +537,9 @@ impl PeerClient {
     /// for each replication peer instead of being dropped.
     pub fn replicate_write(
         self: &Arc<Self>,
-        batch: OutboundReplicationBatch,
+        mut batch: OutboundReplicationBatch,
     ) -> Result<(), HyperbytedbError> {
+        batch.applied_index = self.applied_index();
         self.start_outbound_processor();
         let outbox_id = self.replication_log.outbox_put(&batch)?;
         // Counted before it is queued: the processor may take it at once.
@@ -632,6 +656,7 @@ impl PeerClient {
             precision: batch.precision.clone(),
             line_body: batch.body.clone(),
             version: batch.version,
+            applied_index: batch.applied_index,
         };
 
         for peer_id in peers {
@@ -660,10 +685,11 @@ impl PeerClient {
     /// [`Self::recover_outbox`].
     pub async fn replicate_write_sync(
         self: &Arc<Self>,
-        batch: OutboundReplicationBatch,
+        mut batch: OutboundReplicationBatch,
         min_acks: usize,
         ack_timeout: Duration,
     ) -> Result<(), HyperbytedbError> {
+        batch.applied_index = self.applied_index();
         let start = std::time::Instant::now();
         let peers = self
             .resolve_replication_peers_async(batch.target_node_ids.as_deref())
@@ -686,6 +712,7 @@ impl PeerClient {
             precision: batch.precision.clone(),
             line_body: batch.body.clone(),
             version: batch.version,
+            applied_index: batch.applied_index,
         };
 
         // Acquire one shared inflight permit for this fan-out round so sync
@@ -893,6 +920,9 @@ impl PeerClient {
                     .body(body);
                 if p.version != 0 {
                     req = req.header(HTTP_HEADER_VERSION, p.version.to_string());
+                }
+                if p.applied_index != 0 {
+                    req = req.header(HTTP_HEADER_APPLIED_INDEX, p.applied_index.to_string());
                 }
                 if let Some(ref prec) = p.precision {
                     req = req.header(HTTP_HEADER_PRECISION, prec);
@@ -1149,7 +1179,8 @@ fn coalesce_ok(
     b: &OutboundReplicationBatch,
     max_body: usize,
 ) -> bool {
-    if a.database != b.database
+    if a.applied_index != b.applied_index
+        || a.database != b.database
         || a.retention_policy != b.retention_policy
         || a.precision != b.precision
     {
@@ -1244,6 +1275,12 @@ impl PeerReplicateCtx {
                 .body(self.body.clone());
             if self.hint_payload.version != 0 {
                 req = req.header(HTTP_HEADER_VERSION, self.hint_payload.version.to_string());
+            }
+            if self.hint_payload.applied_index != 0 {
+                req = req.header(
+                    HTTP_HEADER_APPLIED_INDEX,
+                    self.hint_payload.applied_index.to_string(),
+                );
             }
             if let Some(region_id) = self.region_id {
                 req = req.header(HTTP_HEADER_REGION, region_id.to_string());
@@ -1357,6 +1394,7 @@ mod coalesce_tests {
             target_node_ids: targets,
             region_id: None,
             version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1467,6 +1505,7 @@ mod replicate_batch_tests {
             region_id: Some(region),
             body: format!("cpu,host=r{region} v=1").into_bytes(),
             version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1481,6 +1520,7 @@ mod replicate_batch_tests {
             target_node_ids: Some(targets),
             region_id: Some(region),
             version: 0,
+            applied_index: 0,
         }
     }
 

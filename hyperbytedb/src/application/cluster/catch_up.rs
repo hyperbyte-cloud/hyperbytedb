@@ -96,6 +96,18 @@ impl CatchUpGate {
     }
 }
 
+/// Whether this node has applied `index`, waiting a short while if not.
+///
+/// For a replicated write: a node that is behind would take it into its stale
+/// view, and a `DROP DATABASE` it applies afterwards would purge rows written
+/// after that drop. The sender retries, then hints, a refused write.
+pub async fn applied_through(raft: &HyperbytedbRaft, index: u64) -> bool {
+    raft.wait(Some(TIMEOUT))
+        .applied_index_at_least(Some(index), "replicated write")
+        .await
+        .is_ok()
+}
+
 fn refused(reason: String) -> HyperbytedbError {
     metrics::counter!("hyperbytedb_write_refused_behind_total").increment(1);
     HyperbytedbError::ClusterUnavailable(format!(

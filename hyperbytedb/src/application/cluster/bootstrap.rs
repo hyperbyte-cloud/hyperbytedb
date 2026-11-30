@@ -21,6 +21,8 @@ pub struct ClusterBootstrap {
     pub peer_addrs: Vec<String>,
     /// This node's runtime settings, for `SET`s that arrive by Raft or sync.
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
+    /// Filled by the Raft store as it applies `DROP DATABASE`.
+    pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
 }
 
 impl ClusterBootstrap {
@@ -99,6 +101,7 @@ impl ClusterBootstrap {
             hinted_handoff: hh,
             peer_addrs,
             runtime_settings,
+            dropped_databases: Default::default(),
         })
     }
 
@@ -271,7 +274,8 @@ impl ClusterBootstrap {
             .with_mv_service(mv_service)
             .with_points_sink(points_sink)
             .with_wal(wal)
-            .with_runtime_settings(self.runtime_settings.clone());
+            .with_runtime_settings(self.runtime_settings.clone())
+            .with_dropped_databases(self.dropped_databases.clone());
         if let Some((map, cache)) = shard_map {
             raft_store = raft_store.with_shard_map(map, cache);
         }

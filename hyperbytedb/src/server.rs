@@ -217,6 +217,15 @@ pub async fn run_node(
         None => None,
     };
 
+    if let Some(c) = &cluster {
+        app_state.dropped_databases = c.dropped_databases.clone();
+    }
+
+    // Replicated writes carry the applied index their receiver must reach.
+    if let (Some(raft), Some(pc)) = (&raft_instance, &peer_client) {
+        pc.set_raft(raft.clone());
+    }
+
     // Wire Raft to PeerQueryService for consensus-based schema replication
     if let (Some(raft), Some(pqs)) = (&raft_instance, &peer_query_service_ref) {
         pqs.set_raft(raft.clone());

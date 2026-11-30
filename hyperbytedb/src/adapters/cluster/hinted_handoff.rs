@@ -241,6 +241,7 @@ mod tests {
             precision: None,
             line_body: b"cpu,host=h v=1".to_vec(),
             version: 0,
+            applied_index: 0,
         }
     }
 

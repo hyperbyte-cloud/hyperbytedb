@@ -144,6 +144,8 @@ pub struct AppState {
     /// here (see `ping::rollup_wait_expired`). One per node, like
     /// [`Self::sync_trigger_in_progress`] (it was a process-wide `static`).
     pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
+    /// Applied `DROP DATABASE`s, for refusing replicated rows they cover.
+    pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
 }
 
 impl AppState {

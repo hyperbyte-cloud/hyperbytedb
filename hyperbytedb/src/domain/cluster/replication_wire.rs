@@ -5,6 +5,11 @@
 /// read it.
 pub const HTTP_HEADER_VERSION: &str = "X-Hyperbytedb-Version";
 
+/// Header carrying the Raft index the origin had applied when it took a
+/// replicated write. The receiver applies that far before it takes the write.
+/// Older peers neither send nor read it.
+pub const HTTP_HEADER_APPLIED_INDEX: &str = "X-Hyperbytedb-Applied-Index";
+
 /// `Content-Type` for replicated writes: same body encoding as `POST /write`.
 pub const LINE_PROTOCOL_MEDIA_TYPE_V1: &str = "application/vnd.hyperbytedb.replicate+line.v1";
 
@@ -35,6 +40,8 @@ pub struct ReplicationHintPayload {
     pub line_body: Vec<u8>,
     /// The origin's row version; 0 for none.
     pub version: u64,
+    /// [`HTTP_HEADER_APPLIED_INDEX`] for this write; 0 for none.
+    pub applied_index: u64,
 }
 
 impl ReplicationHintPayload {
@@ -82,6 +89,7 @@ impl ReplicationHintPayload {
         out.extend_from_slice(&self.line_body);
         // After the body, where older decoders do not look.
         out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.applied_index.to_le_bytes());
         Ok(out)
     }
 
@@ -200,8 +208,13 @@ impl ReplicationHintPayload {
         let version = data[i..]
             .first_chunk::<8>()
             .map_or(0, |v| u64::from_le_bytes(*v));
+        let applied_index = data
+            .get(i + 8..)
+            .and_then(|rest| rest.first_chunk::<8>())
+            .map_or(0, |v| u64::from_le_bytes(*v));
         Ok(Self {
             version,
+            applied_index,
             database,
             retention_policy,
             precision,
@@ -229,6 +242,10 @@ pub struct ReplicateBatchPart {
     /// [`encode_replicate_batch`].
     #[serde(skip)]
     pub version: u64,
+    /// [`HTTP_HEADER_APPLIED_INDEX`] for this part; 0 for none. Sent like
+    /// `version`.
+    #[serde(skip)]
+    pub applied_index: u64,
 }
 
 /// Every queued replication part bound for one peer, in one request.
@@ -257,18 +274,26 @@ pub fn encode_replicate_batch(
     let mut out = bincode::serialize(&(origin_node, parts))?;
     let versions: Vec<u64> = parts.iter().map(|p| p.version).collect();
     bincode::serialize_into(&mut out, &versions)?;
+    let applied: Vec<u64> = parts.iter().map(|p| p.applied_index).collect();
+    bincode::serialize_into(&mut out, &applied)?;
     Ok(out)
 }
 
 /// Inverse of [`encode_replicate_batch`]; a request from a sender without
-/// versions leaves them 0.
+/// versions or applied indexes leaves them 0.
 pub fn decode_replicate_batch(body: &[u8]) -> Result<ReplicateBatchRequest, bincode::Error> {
     let mut rest = body;
     let mut req: ReplicateBatchRequest = bincode::deserialize_from(&mut rest)?;
     if !rest.is_empty() {
-        let versions: Vec<u64> = bincode::deserialize(rest)?;
+        let versions: Vec<u64> = bincode::deserialize_from(&mut rest)?;
         for (part, version) in req.parts.iter_mut().zip(versions) {
             part.version = version;
+        }
+    }
+    if !rest.is_empty() {
+        let applied: Vec<u64> = bincode::deserialize(rest)?;
+        for (part, applied_index) in req.parts.iter_mut().zip(applied) {
+            part.applied_index = applied_index;
         }
     }
     Ok(req)
@@ -305,6 +330,7 @@ mod version_tests {
             region_id: Some(3),
             body: b"cpu v=1 1".to_vec(),
             version: 99,
+            applied_index: 7,
         };
         let body = encode_replicate_batch(1, std::slice::from_ref(&part)).unwrap();
         assert_eq!(decode_replicate_batch(&body).unwrap().parts, vec![part]);
@@ -325,15 +351,13 @@ mod version_tests {
             precision: None,
             line_body: b"cpu v=1 1".to_vec(),
             version: 99,
+            applied_index: 7,
         };
         let bytes = hint.encode_hint_value().unwrap();
-        assert_eq!(
-            ReplicationHintPayload::decode_hint_value(&bytes)
-                .unwrap()
-                .version,
-            99
-        );
-        let old = ReplicationHintPayload::decode_hint_value(&bytes[..bytes.len() - 8]).unwrap();
-        assert_eq!((old.version, old.line_body), (0, hint.line_body));
+        let kept = ReplicationHintPayload::decode_hint_value(&bytes).unwrap();
+        assert_eq!((kept.version, kept.applied_index), (99, 7));
+        let old = ReplicationHintPayload::decode_hint_value(&bytes[..bytes.len() - 16]).unwrap();
+        assert_eq!((old.version, old.applied_index), (0, 0));
+        assert_eq!(old.line_body, hint.line_body);
     }
 }
