@@ -8,9 +8,10 @@ use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
 
 /// Polls membership state periodically: when a previously-disconnected
 /// peer transitions to Active, drain the hinted handoff queue for that peer
-/// and trigger a WAL catch-up on the reconnected node. Hints queued for a
-/// peer that never went away (the outbound replication queue was full) are
-/// drained too, one drain per peer at a time.
+/// and trigger a WAL catch-up on the reconnected node. Any other queued hints
+/// are drained too, one drain per peer at a time: those for a peer that never
+/// went away (the outbound replication queue was full), and those for a peer
+/// that answers but is not Active.
 pub async fn run_hinted_handoff_watcher(
     self_id: u64,
     peer_client: Arc<PeerClient>,
@@ -87,16 +88,36 @@ pub async fn run_hinted_handoff_watcher(
                 // never replayed: its copy silently stayed incomplete, and on
                 // n3 a scale-up that moved primacy onto such copies hid 1.3M
                 // of 90M points from queries.
-                for (node_id, _addr, state) in &current_nodes {
-                    if *state != NodeState::Active || peer_client.pending_hints(*node_id) == 0 {
+                //
+                // A peer that is not Active is replayed to as well, once it
+                // answers. One whose sync failed reports `needs_sync` and is
+                // never readmitted while it does, so waiting for Active left
+                // the writes it missed queued here for good.
+                for (node_id, addr, state) in &current_nodes {
+                    // Same targets as live replication (`replication_peers`).
+                    if matches!(state, NodeState::Decommissioning | NodeState::Leaving)
+                        || peer_client.pending_hints(*node_id) == 0
+                    {
                         continue;
                     }
                     if !draining.lock().unwrap_or_else(|p| p.into_inner()).insert(*node_id) {
                         continue;
                     }
                     let (pc, nid, draining) = (peer_client.clone(), *node_id, draining.clone());
+                    let ping = (*state != NodeState::Active)
+                        .then(|| sync_client.get(format!("http://{addr}/ping")));
                     tokio::spawn(async move {
-                        pc.drain_hints_for_peer(nid).await;
+                        // A drain rewrites what it could not send, so a peer
+                        // that is down is only pinged.
+                        let reachable = match ping {
+                            Some(ping) => {
+                                matches!(ping.send().await, Ok(r) if r.status().is_success())
+                            }
+                            None => true,
+                        };
+                        if reachable {
+                            pc.drain_hints_for_peer(nid).await;
+                        }
                         draining.lock().unwrap_or_else(|p| p.into_inner()).remove(&nid);
                     });
                 }
@@ -179,6 +200,88 @@ mod tests {
         );
         // The peer is Active from the first tick on, so the reconnect branch
         // never fires; queue the hints after the watcher has seen it.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let watcher = tokio::spawn(super::run_hinted_handoff_watcher(
+            1,
+            pc.clone(),
+            membership,
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for i in 0..3 {
+            let hint = ReplicationHintPayload {
+                database: "db".into(),
+                retention_policy: "autogen".into(),
+                precision: None,
+                line_body: format!("cpu,host=h{i} v=1 1").into_bytes(),
+                version: 0,
+                applied_index: 0,
+            };
+            hh.enqueue_hint(2, &hint).unwrap();
+        }
+        for _ in 0..40 {
+            if hh.pending_count(2).unwrap() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let _ = tx.send(true);
+        watcher.abort();
+        assert_eq!(hh.pending_count(2).unwrap(), 0, "hints left queued");
+        assert_eq!(replayed.load(Ordering::SeqCst), 3);
+    }
+
+    /// Hints for a peer that answers but is held `Disconnected` (it reports
+    /// `needs_sync`) are replayed, not left until it is readmitted.
+    #[tokio::test]
+    async fn hints_for_a_reachable_disconnected_peer_are_replayed() {
+        let replayed = Arc::new(AtomicUsize::new(0));
+        let seen = replayed.clone();
+        let app = axum::Router::new()
+            .route("/ping", axum::routing::get(|| async {}))
+            .route(
+                "/internal/replicate",
+                axum::routing::post(move || {
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut m = ClusterMembership::new();
+        m.add_node(NodeInfo {
+            node_id: 2,
+            addr,
+            state: NodeState::Disconnected,
+            joined_at: 0,
+            last_heartbeat: 0,
+            needs_sync: false,
+            consecutive_misses: 0,
+        });
+        let membership = new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+        let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+        let pc = Arc::new(
+            PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership.clone(),
+                log,
+                3,
+                64,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone()),
+        );
+        // The peer never turns Active, so the reconnect branch never fires.
         let (tx, rx) = tokio::sync::watch::channel(false);
         let watcher = tokio::spawn(super::run_hinted_handoff_watcher(
             1,
