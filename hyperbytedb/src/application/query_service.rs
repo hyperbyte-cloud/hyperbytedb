@@ -9,7 +9,7 @@ use crate::application::line_protocol::encode_points_to_line_protocol;
 use crate::application::materialized_view_service::MaterializedViewService;
 use crate::application::replication_dispatch::dispatch_outbound_replication;
 use crate::application::shard_metadata_scatter::{
-    scatter_series_keys, scatter_tag_keys, scatter_tag_values,
+    scatter_measurement_meta, scatter_series_keys, scatter_tag_keys, scatter_tag_values,
 };
 use crate::application::shard_peer_resolution::{RegionTargetRole, ScatterKind};
 use crate::application::shard_query::inject_region_series_id_predicate;
@@ -2701,14 +2701,23 @@ async fn execute_sharded_measurement_query(
         }
     };
 
-    let measurement_meta = svc.metadata.get_measurement(db, rp, measurement).await?;
+    // A node records a measurement only when rows for it land there, so a
+    // coordinator without it asks the region owners.
+    let measurement_meta =
+        scatter_measurement_meta(ctx, svc.metadata.as_ref(), db, rp, measurement).await?;
     let is_materialized_dest = measurement_meta.as_ref().is_some_and(|m| m.materialized);
 
-    let (column_mapping, mapping_inferred) =
-        match svc.column_mapping_for(db, rp, measurement).await? {
-            Some(mapping) => (Some(mapping), false),
-            None => (Some(inferred_mapping_from_select(stmt)), true),
-        };
+    // Every region runs the SQL built here. From the statement alone, `SELECT
+    // *` named no tags and rows came back without them.
+    let local_mapping = svc.column_mapping_for(db, rp, measurement).await?;
+    let (column_mapping, mapping_inferred) = match local_mapping.or_else(|| {
+        measurement_meta
+            .as_ref()
+            .map(ColumnMapping::from_measurement_meta)
+    }) {
+        Some(mapping) => (Some(mapping), false),
+        None => (Some(inferred_mapping_from_select(stmt)), true),
+    };
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
     let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(stmt, &tag_keys);
     let tombstones = svc.metadata.list_tombstones(db, rp, measurement).await?;
