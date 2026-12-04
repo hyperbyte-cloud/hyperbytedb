@@ -8,13 +8,14 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use metrics::{counter, gauge};
 
+use crate::application::cluster::catch_up;
 use crate::application::replication_apply::ReplicationApplyError;
 use crate::domain::cluster::membership::{ClusterMembership, NodeInfo, NodeState};
 use crate::domain::cluster::replication_wire::{
-    HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE, HTTP_HEADER_PRECISION, HTTP_HEADER_REGION,
-    HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC, LINE_PROTOCOL_MEDIA_TYPE_V1,
-    REPLICATE_BATCH_MEDIA_TYPE_V1, ReplicateBatchPart, ReplicateBatchRequest,
-    ReplicateBatchResponse, ReplicatePartOutcome,
+    HTTP_HEADER_APPLIED_INDEX, HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE,
+    HTTP_HEADER_PRECISION, HTTP_HEADER_REGION, HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC,
+    HTTP_HEADER_VERSION, LINE_PROTOCOL_MEDIA_TYPE_V1, REPLICATE_BATCH_MEDIA_TYPE_V1,
+    ReplicateBatchPart, ReplicateBatchResponse, ReplicatePartOutcome, decode_replicate_batch,
 };
 use crate::domain::cluster::sync::{
     JoinRequest, JoinResponse, LeaveRequest, LeaveResponse, MetadataEntry, MetadataSnapshot,
@@ -175,7 +176,38 @@ pub async fn handle_replicate_write(
         .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
-    let rx = match queue.try_enqueue(database, retention_policy, precision, body, origin_node_id) {
+    let version = headers
+        .get(HTTP_HEADER_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let applied_index = headers
+        .get(HTTP_HEADER_APPLIED_INDEX)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if let Err(refusal) = await_origins_schema(&state, applied_index).await {
+        return refusal;
+    }
+    if state
+        .dropped_databases
+        .dropped_after(&database, applied_index)
+    {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "ack_seq": 0})),
+        );
+    }
+
+    let rx = match queue.try_enqueue(
+        database,
+        retention_policy,
+        precision,
+        body,
+        origin_node_id,
+        version,
+    ) {
         Ok(rx) => rx,
         Err(ReplicationApplyError::QueueFull) => {
             counter!("hyperbytedb_replication_apply_queue_full_total").increment(1);
@@ -230,24 +262,51 @@ pub async fn handle_replicate_write(
     }
 }
 
+/// Refuse a replicated write, retryably, until this node has applied the Raft
+/// index its origin had (see [`catch_up::applied_through`]). A write without
+/// one (0), or a node without Raft, has nothing to wait for.
+async fn await_origins_schema(
+    state: &AppState,
+    index: u64,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(raft) = state.raft.as_ref().filter(|_| index != 0) else {
+        return Ok(());
+    };
+    if catch_up::applied_through(raft, index).await {
+        return Ok(());
+    }
+    counter!(
+        "hyperbytedb_replicate_rejected_total",
+        "reason" => "behind_origin"
+    )
+    .increment(1);
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": format!("not yet applied log index {index}")})),
+    ))
+}
+
 /// Apply-queue groups for one [`ReplicateBatchRequest`]: parts that share a
-/// database, retention policy, precision and encoding are applied as one job,
-/// so a batch of many small region parts costs one WAL append per group
-/// rather than one per part.
+/// database, retention policy, precision, encoding and version are applied as
+/// one job, so a batch of many small region parts of one write costs one WAL
+/// append rather than one per part.
 struct ReplicateApplyGroup {
     database: String,
     retention_policy: String,
     precision: Option<String>,
+    version: u64,
     parts: Vec<usize>,
     body: Vec<u8>,
 }
 
 /// Sort the parts of a replicate batch into apply groups. `is_peer(region)`
-/// says whether this node may accept a part for `region`; a part that fails
+/// says whether this node may accept a part for `region`; `is_dropped`, whether
+/// a later `DROP DATABASE` covers it; a part that fails
 /// it is answered `NotARegionPeer` and joins no group.
 fn group_replicate_parts(
     parts: Vec<ReplicateBatchPart>,
     is_peer: impl Fn(u64) -> bool,
+    is_dropped: impl Fn(&ReplicateBatchPart) -> bool,
 ) -> (Vec<ReplicatePartOutcome>, Vec<ReplicateApplyGroup>) {
     let mut outcomes = vec![ReplicatePartOutcome::Accepted; parts.len()];
     let mut groups: Vec<ReplicateApplyGroup> = Vec::new();
@@ -263,11 +322,16 @@ fn group_replicate_parts(
             outcomes[i] = ReplicatePartOutcome::NotARegionPeer;
             continue;
         }
+        // Accepted and discarded: the sender has nothing more to deliver.
+        if is_dropped(&part) {
+            continue;
+        }
         let binary = crate::application::line_protocol::is_binary_points(&part.body);
         let group = groups.iter_mut().find(|g| {
             g.database == part.database
                 && g.retention_policy == part.retention_policy
                 && g.precision == part.precision
+                && g.version == part.version
                 && crate::application::line_protocol::is_binary_points(&g.body) == binary
         });
         match group {
@@ -282,6 +346,7 @@ fn group_replicate_parts(
                 database: part.database,
                 retention_policy: part.retention_policy,
                 precision: part.precision,
+                version: part.version,
                 parts: vec![i],
                 body: part.body,
             }),
@@ -297,7 +362,7 @@ pub async fn handle_replicate_batch(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let req: ReplicateBatchRequest = match bincode::deserialize(&body) {
+    let req = match decode_replicate_batch(&body) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -321,6 +386,11 @@ pub async fn handle_replicate_batch(
         )
             .into_response();
     };
+    // The whole request waits for its newest part; a refused sender retries.
+    let applied_index = req.parts.iter().map(|p| p.applied_index).max().unwrap_or(0);
+    if let Err(refusal) = await_origins_schema(&state, applied_index).await {
+        return refusal.into_response();
+    }
 
     // Same narrow region check as the single-part path: refuse only a part
     // for a region this node is known not to hold.
@@ -329,11 +399,19 @@ pub async fn handle_replicate_batch(
         None => None,
     };
     let node_id = state.node_id;
-    let (mut outcomes, groups) = group_replicate_parts(req.parts, |region_id| {
-        map.as_ref()
-            .and_then(|m| crate::application::shard_routing::region_by_id(m, region_id))
-            .is_none_or(|r| r.peers.contains(&node_id))
-    });
+    let (mut outcomes, groups) = group_replicate_parts(
+        req.parts,
+        |region_id| {
+            map.as_ref()
+                .and_then(|m| crate::application::shard_routing::region_by_id(m, region_id))
+                .is_none_or(|r| r.peers.contains(&node_id))
+        },
+        |part| {
+            state
+                .dropped_databases
+                .dropped_after(&part.database, part.applied_index)
+        },
+    );
     let refused = outcomes
         .iter()
         .filter(|o| **o == ReplicatePartOutcome::NotARegionPeer)
@@ -353,6 +431,7 @@ pub async fn handle_replicate_batch(
             g.precision,
             Bytes::from(g.body),
             req.origin_node,
+            g.version,
         ) {
             Ok(_) => continue,
             Err(ReplicationApplyError::QueueFull) => {
@@ -670,6 +749,7 @@ pub async fn handle_sync_wal(
                     retention_policy: entry.retention_policy,
                     points: entry.points,
                     origin_node_id: entry.origin_node_id,
+                    version: entry.version,
                 })
                 .collect();
 
@@ -1073,6 +1153,8 @@ mod replicate_batch_tests {
             precision: None,
             region_id: region,
             body: body.to_vec(),
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1088,7 +1170,7 @@ mod replicate_batch_tests {
             part("a", None, b"cpu v=5"),
             part("", Some(5), b"cpu v=6"),
         ];
-        let (outcomes, groups) = group_replicate_parts(parts, |region| region != 7);
+        let (outcomes, groups) = group_replicate_parts(parts, |region| region != 7, |_| false);
         assert_eq!(outcomes[1], ReplicatePartOutcome::NotARegionPeer);
         assert!(matches!(outcomes[6], ReplicatePartOutcome::Failed(_)));
         let shape: Vec<(&str, Vec<usize>)> = groups

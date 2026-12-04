@@ -134,12 +134,15 @@ impl HintedHandoff {
         Ok(())
     }
 
-    /// Read and delete up to `batch_size` hints for `peer_id`, FIFO order.
-    pub fn drain(
+    /// Read up to `batch_size` hints for `peer_id`, FIFO order, each with its
+    /// key. A hint stays queued until [`Self::remove`] is called once the peer
+    /// has it: deleting it before the send lost it for good if this node
+    /// stopped mid-send.
+    pub fn peek(
         &self,
         peer_id: u64,
         batch_size: usize,
-    ) -> Result<Vec<ReplicationHintPayload>, HyperbytedbError> {
+    ) -> Result<Vec<(Vec<u8>, ReplicationHintPayload)>, HyperbytedbError> {
         let cf = self
             .db
             .cf_handle(HH_CF)
@@ -153,7 +156,7 @@ impl HintedHandoff {
         );
 
         let mut results = Vec::new();
-        let mut keys_to_delete = Vec::new();
+        let mut invalid = Vec::new();
 
         for item in iter {
             if results.len() >= batch_size {
@@ -164,39 +167,65 @@ impl HintedHandoff {
                     break;
                 }
                 match ReplicationHintPayload::decode_hint_value(&value) {
-                    Ok(rec) => {
-                        results.push(rec);
-                        keys_to_delete.push(key.to_vec());
-                    }
+                    Ok(rec) => results.push((key.to_vec(), rec)),
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
                             "removing invalid or legacy hinted handoff entry"
                         );
-                        keys_to_delete.push(key.to_vec());
+                        invalid.push(key.to_vec());
                     }
                 }
             }
         }
 
-        let mut deleted = 0u64;
-        for key in &keys_to_delete {
-            match self.db.delete_cf(&cf, key) {
-                Ok(()) => deleted += 1,
-                Err(e) => tracing::warn!(error = %e, "failed to delete drained hint"),
+        for key in &invalid {
+            if let Err(e) = self.remove(peer_id, key) {
+                tracing::warn!(error = %e, "failed to delete invalid hint");
             }
-        }
-        self.release(peer_id, deleted);
-
-        if !results.is_empty() {
-            metrics::counter!(
-                "hyperbytedb_hinted_handoff_drained_total",
-                "peer_id" => peer_id.to_string()
-            )
-            .increment(results.len() as u64);
         }
 
         Ok(results)
+    }
+
+    /// Delete a delivered hint, by the key [`Self::peek`] returned.
+    pub fn remove(&self, peer_id: u64, key: &[u8]) -> Result<(), HyperbytedbError> {
+        let cf = self
+            .db
+            .cf_handle(HH_CF)
+            .ok_or_else(|| HyperbytedbError::Internal("hinted_handoff CF not found".into()))?;
+        self.db
+            .delete_cf(&cf, key)
+            .map_err(|e| HyperbytedbError::Internal(format!("delete hint: {e}").into()))?;
+        self.release(peer_id, 1);
+        metrics::counter!(
+            "hyperbytedb_hinted_handoff_drained_total",
+            "peer_id" => peer_id.to_string()
+        )
+        .increment(1);
+        Ok(())
+    }
+
+    /// Move an undelivered hint to the back of `peer_id`'s queue, so one the
+    /// peer keeps refusing does not hold up the rest. Atomic, and takes no
+    /// extra slot under the cap.
+    pub fn requeue(
+        &self,
+        peer_id: u64,
+        key: &[u8],
+        payload: &ReplicationHintPayload,
+    ) -> Result<(), HyperbytedbError> {
+        let cf = self
+            .db
+            .cf_handle(HH_CF)
+            .ok_or_else(|| HyperbytedbError::Internal("hinted_handoff CF not found".into()))?;
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put_cf(&cf, hh_key(peer_id, seq), payload.encode_hint_value()?);
+        batch.delete_cf(&cf, key);
+        self.db
+            .write(batch)
+            .map_err(|e| HyperbytedbError::Internal(format!("requeue hint: {e}").into()))
     }
 
     fn release(&self, peer_id: u64, n: u64) {
@@ -227,6 +256,18 @@ mod tests {
     use super::*;
     use crate::adapters::cluster::replication_log::ReplicationLog;
 
+    /// Peek and remove, as a delivery that always succeeds does.
+    fn drain(hh: &HintedHandoff, peer_id: u64, n: usize) -> Vec<ReplicationHintPayload> {
+        let batch = hh.peek(peer_id, n).unwrap();
+        batch
+            .into_iter()
+            .map(|(key, hint)| {
+                hh.remove(peer_id, &key).unwrap();
+                hint
+            })
+            .collect()
+    }
+
     fn tmp_hh() -> (HintedHandoff, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let repl = ReplicationLog::open(dir.path()).unwrap();
@@ -240,6 +281,8 @@ mod tests {
             retention_policy: "autogen".to_string(),
             precision: None,
             line_body: b"cpu,host=h v=1".to_vec(),
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -255,7 +298,7 @@ mod tests {
                 hh.enqueue_hint(7, &make_payload("db")).unwrap();
             }
             hh.enqueue_hint(9, &make_payload("db")).unwrap();
-            hh.drain(9, 10).unwrap();
+            drain(&hh, 9, 10);
             hh.enqueue_hint(9, &make_payload("db")).unwrap();
         }
         let hh = HintedHandoff::new(repl.db().clone(), 3).unwrap();
@@ -266,7 +309,7 @@ mod tests {
             hh.enqueue_hint(7, &make_payload("db")).is_err(),
             "the cap still holds after reopen"
         );
-        hh.drain(7, 2).unwrap();
+        drain(&hh, 7, 2);
         assert_eq!(hh.pending_count(7).unwrap(), 1);
         hh.enqueue_hint(7, &make_payload("db")).unwrap();
     }
@@ -279,7 +322,7 @@ mod tests {
         assert_eq!(hh.pending_count(2).unwrap(), 2);
         assert_eq!(hh.total_pending().unwrap(), 2);
 
-        let drained = hh.drain(2, 10).unwrap();
+        let drained = drain(&hh, 2, 10);
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].database, "db1");
         assert_eq!(drained[1].database, "db2");
@@ -294,9 +337,31 @@ mod tests {
             hh.enqueue_hint(3, &make_payload(&format!("db{i}")))
                 .unwrap();
         }
-        let batch = hh.drain(3, 2).unwrap();
+        let batch = drain(&hh, 3, 2);
         assert_eq!(batch.len(), 2);
         assert_eq!(hh.pending_count(3).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_hint_stays_until_removed_and_requeue_moves_it_to_the_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let repl = ReplicationLog::open(dir.path()).unwrap();
+        {
+            let hh = HintedHandoff::new(repl.db().clone(), 2).unwrap();
+            hh.enqueue_hint(2, &make_payload("first")).unwrap();
+            hh.enqueue_hint(2, &make_payload("second")).unwrap();
+            assert_eq!(hh.peek(2, 10).unwrap().len(), 2);
+        }
+        // Read but never removed: still there after a restart.
+        let hh = HintedHandoff::new(repl.db().clone(), 2).unwrap();
+        assert_eq!(hh.pending_count(2).unwrap(), 2);
+        let (key, hint) = hh.peek(2, 1).unwrap().remove(0);
+        // A full queue still takes the requeue.
+        hh.requeue(2, &key, &hint).unwrap();
+        assert_eq!(hh.pending_count(2).unwrap(), 2);
+        let order: Vec<String> = drain(&hh, 2, 10).into_iter().map(|h| h.database).collect();
+        assert_eq!(order, ["second", "first"]);
+        assert_eq!(hh.pending_count(2).unwrap(), 0);
     }
 
     #[test]
@@ -307,7 +372,7 @@ mod tests {
         assert_eq!(hh.pending_count(1).unwrap(), 1);
         assert_eq!(hh.pending_count(2).unwrap(), 1);
 
-        let d1 = hh.drain(1, 10).unwrap();
+        let d1 = drain(&hh, 1, 10);
         assert_eq!(d1.len(), 1);
         assert_eq!(hh.pending_count(2).unwrap(), 1);
     }

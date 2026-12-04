@@ -88,6 +88,8 @@ pub struct AppState {
     pub replication_log: Option<Arc<ReplicationLog>>,
     pub drain_service: Option<Arc<DrainService>>,
     pub raft: Option<HyperbytedbRaft>,
+    /// Refuses data writes until a restarted node has caught up.
+    pub catch_up: Arc<crate::application::cluster::catch_up::CatchUpGate>,
     pub auth_enabled: bool,
     /// This node's runtime settings (`SET`, `SHOW SETTINGS`).
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
@@ -142,6 +144,17 @@ pub struct AppState {
     /// here (see `ping::rollup_wait_expired`). One per node, like
     /// [`Self::sync_trigger_in_progress`] (it was a process-wide `static`).
     pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
+    /// Applied `DROP DATABASE`s, for refusing replicated rows they cover.
+    pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+}
+
+impl AppState {
+    /// Wait until this node may store a client write; see
+    /// [`CatchUpGate`](crate::application::cluster::catch_up::CatchUpGate).
+    pub async fn confirm_caught_up(&self) -> Result<(), crate::error::HyperbytedbError> {
+        let client = self.peer_client.as_ref().map(|pc| pc.http_client());
+        self.catch_up.confirm(self.raft.as_ref(), client).await
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -351,6 +364,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/cluster/raft/change-membership",
                 post(raft_handlers::handle_change_membership),
+            )
+            .route(
+                "/internal/raft/read-index",
+                get(raft_handlers::handle_read_index),
             )
             .route(
                 "/cluster/raft/client-write",

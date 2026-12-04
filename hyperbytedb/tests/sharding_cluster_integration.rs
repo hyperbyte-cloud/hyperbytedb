@@ -2517,6 +2517,18 @@ async fn a_node_without_a_copy_answers_metadata_and_time_queries() {
             node.url
         );
     }
+
+    // `SELECT *` names no tags or fields, so the node without a copy has to
+    // learn them from the owner.
+    for node in [&n1, &n2] {
+        let resp = query_parsed(&client, &node.url, "sharddb", "SELECT * FROM mem").await;
+        let result = &resp.results[0];
+        assert!(result.error.is_none(), "{}: {:?}", node.url, result.error);
+        let series = &result.series.as_ref().expect("series")[0];
+        let mut columns = series.columns.clone();
+        columns.sort();
+        assert_eq!(columns, ["free", "host", "time", "used"], "{}", node.url);
+    }
 }
 
 /// A write for a database that no longer exists must not leave series

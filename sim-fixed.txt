@@ -1,0 +1,17 @@
+# Seeds whose violation class a factory fix removed: one "seed class" per line.
+# scripts/regressions.sh in hyperbytedb-sim fails if the class comes back.
+# scripts/weekly.sh merge appends here. Do not edit by hand.
+50 I1 LostAck
+685 I3 Divergence
+1173 I1 LostAck
+520 I3 Divergence
+1224 I4 SchemaMismatch
+591 I9 NotLive
+867 I1 LostAck
+1118 I3 Divergence
+260 I3 Divergence
+313 I3 Divergence
+421 I9 NotLive
+1454 I3 Divergence
+1000000087 I10 QueryMismatch
+1000000092 I10 QueryMismatch
