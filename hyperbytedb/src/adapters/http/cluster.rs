@@ -212,11 +212,11 @@ async fn add_node(state: Arc<AppState>, req: AddNodeRequest) -> Response {
     //
     // The leader keeps each member's replication progress for as long as it
     // is a member. A node that comes back under the same id with an empty
-    // disk (its PVC was deleted on scale-down) contradicts that progress, and
-    // openraft 0.9 does not support it ("log reversion"): the leader sent it
-    // logs without a snapshot, and the node crashed on its first apply.
-    // Removing it resets its progress; the learner add below then starts it
-    // from a snapshot.
+    // disk (its PVC was deleted on scale-down) contradicts that progress. The
+    // leader restarts replication when it sees the conflict
+    // (`loosen-follower-log-revert`), but a node already fed logs it could not
+    // apply has a dead Raft core. Removing it resets its progress; the learner
+    // add below then starts it from a snapshot.
     //
     // Only on proof of loss: the node's own log ends before what the leader
     // already replicated to it. The operator also calls add-node for a node

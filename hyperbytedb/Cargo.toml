@@ -91,7 +91,11 @@ sha2 = "0.10"
 crc32fast = "1"
 
 # Raft consensus
-openraft = { version = "0.9", features = ["serde"] }
+# `loosen-follower-log-revert`: a member that comes back under its id with an
+# empty disk (its PVC replaced) is replicated to again. Without it the leader
+# trips an assert on the reverted log, or in release builds never sends the
+# node what it lost.
+openraft = { version = "0.9", features = ["serde", "loosen-follower-log-revert"] }
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
