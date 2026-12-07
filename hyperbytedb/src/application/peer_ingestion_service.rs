@@ -667,6 +667,19 @@ impl PeerIngestionService {
                     }
                 }
                 Err(e) => {
+                    // The database was dropped after these writes were
+                    // queued: nothing can ever receive them, and entries that
+                    // retry forever keep a decommissioning node from retiring.
+                    if matches!(self.metadata.get_database(&head.db).await, Ok(None)) {
+                        tracing::warn!(db = %head.db, error = %e, "queued forwards for a dropped database; dropping");
+                        counter!("hyperbytedb_forward_queue_dropped_total", "reason" => "database_dropped")
+                            .increment(seqs.len() as u64);
+                        if let Err(ce) = queue.complete(seqs.clone(), None).await {
+                            tracing::warn!(error = %ce, "forward queue complete failed");
+                            queue.release(&seqs, now + forward_backoff_ms(head.attempts));
+                        }
+                        continue;
+                    }
                     // Not even partitioned (e.g. the shard map could not be
                     // read): leave the entries on disk and try again later.
                     tracing::warn!(error = %e, "could not deliver queued forwards; will retry");
