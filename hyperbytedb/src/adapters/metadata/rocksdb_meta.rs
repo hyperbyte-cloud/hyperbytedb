@@ -269,6 +269,10 @@ fn user_prefix() -> Vec<u8> {
     b"user:".to_vec()
 }
 
+fn user_dropped_key(username: &str) -> Vec<u8> {
+    format!("dropped-user:{username}").into_bytes()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DbValue {
     database: Database,
@@ -586,6 +590,30 @@ where
             e,
         ))
     })?
+}
+
+impl RocksDbMetadata {
+    async fn write_user_dropped_mark(
+        &self,
+        username: &str,
+        dropped: bool,
+    ) -> Result<(), HyperbytedbError> {
+        let rdb = self.db.clone();
+        let key = user_dropped_key(username);
+        meta_blocking(move || {
+            let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
+                HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            if dropped {
+                rdb.put_cf(&cf, key, b"1")
+            } else {
+                rdb.delete_cf(&cf, key)
+            }
+            .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1970,9 +1998,13 @@ impl MetadataPort for RocksDbMetadata {
     async fn drop_user(&self, username: &str) -> Result<(), HyperbytedbError> {
         let rdb = self.db.clone();
         let key = user_key(username);
+        let dropped = user_dropped_key(username);
         meta_blocking(move || {
             let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
                 HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            rdb.put_cf(&cf, &dropped, b"1").map_err(|e| {
+                HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
             })?;
             rdb.delete_cf(&cf, key).map_err(|e| {
                 HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
@@ -1982,6 +2014,29 @@ impl MetadataPort for RocksDbMetadata {
         .await?;
         self.user_cache.write().remove(username);
         Ok(())
+    }
+
+    async fn note_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError> {
+        self.write_user_dropped_mark(username, true).await
+    }
+
+    async fn user_was_dropped(&self, username: &str) -> Result<bool, HyperbytedbError> {
+        let rdb = self.db.clone();
+        let key = user_dropped_key(username);
+        meta_blocking(move || {
+            let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
+                HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            Ok(rdb
+                .get_cf(&cf, key)
+                .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?
+                .is_some())
+        })
+        .await
+    }
+
+    async fn clear_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError> {
+        self.write_user_dropped_mark(username, false).await
     }
 
     async fn get_user(&self, username: &str) -> Result<Option<StoredUser>, HyperbytedbError> {

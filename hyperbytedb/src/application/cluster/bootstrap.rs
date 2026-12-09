@@ -330,7 +330,11 @@ impl ClusterBootstrap {
             "raft consensus engine initialized"
         );
 
-        if config.node_id == 1 {
+        // Node 1 forms the cluster on a genuinely empty install. A pod that
+        // comes back on a new PVC has an empty log too, and initializing
+        // again makes a second one-voter group. The marker lives beside the
+        // data directory, so deleting the volume does not delete it.
+        if config.node_id == 1 && !cluster_already_bootstrapped(&config.raft_dir) {
             use std::collections::BTreeMap;
             let mut members = BTreeMap::new();
             members.insert(
@@ -339,9 +343,49 @@ impl ClusterBootstrap {
             );
             if let Err(e) = raft.initialize(members).await {
                 tracing::debug!(error = %e, "raft already initialized (expected on restart)");
+            } else if let Err(e) = remember_cluster_bootstrapped(&config.raft_dir) {
+                tracing::warn!(error = %e, "could not record that this cluster has been bootstrapped");
             }
         }
 
         Ok(raft)
+    }
+}
+
+/// `raft_dir` is `<data>/raft`. The marker is `<data>.bootstrapped`, beside
+/// the data directory, so a wiped volume leaves it in place.
+pub(crate) fn bootstrap_marker(raft_dir: &str) -> Option<std::path::PathBuf> {
+    let raft = std::path::Path::new(raft_dir);
+    let data = raft.parent()?;
+    let root = data.parent()?;
+    let name = data.file_name()?.to_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(root.join(format!("{name}.bootstrapped")))
+}
+
+fn cluster_already_bootstrapped(raft_dir: &str) -> bool {
+    bootstrap_marker(raft_dir).is_some_and(|path| path.is_file())
+}
+
+fn remember_cluster_bootstrapped(raft_dir: &str) -> std::io::Result<()> {
+    let Some(path) = bootstrap_marker(raft_dir) else {
+        return Ok(());
+    };
+    std::fs::write(path, b"1")
+}
+
+#[cfg(test)]
+mod bootstrap_marker_tests {
+    use super::bootstrap_marker;
+
+    #[test]
+    fn the_marker_is_outside_the_data_directory() {
+        let path = bootstrap_marker("/var/lib/hyperbytedb/raft").unwrap();
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/var/lib/hyperbytedb.bootstrapped")
+        );
     }
 }
