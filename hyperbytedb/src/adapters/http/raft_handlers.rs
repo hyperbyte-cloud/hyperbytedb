@@ -11,6 +11,7 @@ use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 
 use crate::adapters::cluster::raft::TypeConfig;
 use crate::adapters::cluster::raft::types::ClusterRequest;
+use crate::application::cluster::catch_up::{ReadIndex, leader_read_index};
 
 use super::router::AppState;
 
@@ -102,6 +103,23 @@ pub async fn handle_raft_metrics(State(state): State<Arc<AppState>>) -> impl Int
     };
     let metrics = raft.metrics().borrow().clone();
     json_ok(metrics)
+}
+
+/// The commit index a follower must apply before it takes a write. 503 unless
+/// this node leads.
+pub async fn handle_read_index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let raft = match get_raft(&state) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    match leader_read_index(raft).await {
+        Ok(index) => json_ok(ReadIndex { index }),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
 }
 
 /// Add a learner node to the Raft cluster.

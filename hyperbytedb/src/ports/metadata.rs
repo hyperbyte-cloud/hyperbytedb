@@ -12,6 +12,10 @@ pub use crate::domain::user::StoredUser;
 
 #[async_trait]
 pub trait MetadataPort: Send + Sync {
+    /// Rises whenever measurement or series registrations are removed, so
+    /// that callers caching "already registered" know to forget it.
+    fn registration_epoch(&self) -> u64;
+
     // Database operations
     async fn create_database(&self, name: &str) -> Result<(), HyperbytedbError>;
     async fn create_database_with(
@@ -323,6 +327,11 @@ pub trait MetadataPort: Send + Sync {
         user: &crate::domain::user::StoredUser,
     ) -> Result<(), HyperbytedbError>;
     async fn drop_user(&self, username: &str) -> Result<(), HyperbytedbError>;
+    /// A dropped user must not come back from a peer's metadata snapshot.
+    /// `create_user` clears it, so a later CREATE USER is a new user.
+    async fn note_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError>;
+    async fn user_was_dropped(&self, username: &str) -> Result<bool, HyperbytedbError>;
+    async fn clear_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError>;
     async fn get_user(&self, username: &str) -> Result<Option<StoredUser>, HyperbytedbError>;
     async fn list_users(&self) -> Result<Vec<String>, HyperbytedbError>;
 

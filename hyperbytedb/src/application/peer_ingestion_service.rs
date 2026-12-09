@@ -667,6 +667,19 @@ impl PeerIngestionService {
                     }
                 }
                 Err(e) => {
+                    // The database was dropped after these writes were
+                    // queued: nothing can ever receive them, and entries that
+                    // retry forever keep a decommissioning node from retiring.
+                    if matches!(self.metadata.get_database(&head.db).await, Ok(None)) {
+                        tracing::warn!(db = %head.db, error = %e, "queued forwards for a dropped database; dropping");
+                        counter!("hyperbytedb_forward_queue_dropped_total", "reason" => "database_dropped")
+                            .increment(seqs.len() as u64);
+                        if let Err(ce) = queue.complete(seqs.clone(), None).await {
+                            tracing::warn!(error = %ce, "forward queue complete failed");
+                            queue.release(&seqs, now + forward_backoff_ms(head.attempts));
+                        }
+                        continue;
+                    }
                     // Not even partitioned (e.g. the shard map could not be
                     // read): leave the entries on disk and try again later.
                     tracing::warn!(error = %e, "could not deliver queued forwards; will retry");
@@ -776,6 +789,7 @@ impl PeerIngestionService {
             )
             .await?;
             stage.lap("local_metadata");
+            let version = self.wal.reserve_version(all_local.len() as u64);
             let wal_seq = append_points_with_prepared(
                 self.wal.as_ref(),
                 self.sink.as_ref(),
@@ -784,6 +798,7 @@ impl PeerIngestionService {
                 all_local,
                 self.node_id,
                 self.max_points_per_request,
+                version,
             )
             .await?;
             stage.lap("local_wal");
@@ -797,6 +812,8 @@ impl PeerIngestionService {
                     wal_seq,
                     target_node_ids: Some(targets),
                     region_id: Some(region_id),
+                    version,
+                    applied_index: 0,
                 })
                 .await?;
             }
@@ -918,6 +935,7 @@ impl IngestionPort for PeerIngestionService {
                     precision_val,
                 )?;
 
+            let version = self.wal.reserve_version(wire.values.len() as u64);
             let wal_seq = append_columnar_with_prepared(
                 self.wal.as_ref(),
                 self.sink.as_ref(),
@@ -928,6 +946,7 @@ impl IngestionPort for PeerIngestionService {
                     precision,
                     origin_node_id: self.node_id,
                     max_points_per_request: self.max_points_per_request,
+                    version,
                 },
             )
             .await?;
@@ -948,6 +967,8 @@ impl IngestionPort for PeerIngestionService {
                     wal_seq,
                     target_node_ids: None,
                     region_id: None,
+                    version,
+                    applied_index: 0,
                 })
                 .await;
             return result;
@@ -1043,6 +1064,7 @@ impl IngestionPort for PeerIngestionService {
         histogram!("hyperbytedb_ingest_metadata_register_seconds").record((t3 - t2).as_secs_f64());
 
         let point_count = points.len() as u64;
+        let version = self.wal.reserve_version(point_count);
         let wal_seq = append_points_with_prepared(
             self.wal.as_ref(),
             self.sink.as_ref(),
@@ -1051,6 +1073,7 @@ impl IngestionPort for PeerIngestionService {
             points,
             self.node_id,
             self.max_points_per_request,
+            version,
         )
         .await?;
 
@@ -1069,6 +1092,8 @@ impl IngestionPort for PeerIngestionService {
             wal_seq,
             target_node_ids: None,
             region_id: None,
+            version,
+            applied_index: 0,
         })
         .await?;
         partial.map_or(Ok(()), Err)

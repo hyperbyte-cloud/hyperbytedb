@@ -217,6 +217,15 @@ pub async fn run_node(
         None => None,
     };
 
+    if let Some(c) = &cluster {
+        app_state.dropped_databases = c.dropped_databases.clone();
+    }
+
+    // Replicated writes carry the applied index their receiver must reach.
+    if let (Some(raft), Some(pc)) = (&raft_instance, &peer_client) {
+        pc.set_raft(raft.clone());
+    }
+
     // Wire Raft to PeerQueryService for consensus-based schema replication
     if let (Some(raft), Some(pqs)) = (&raft_instance, &peer_query_service_ref) {
         pqs.set_raft(raft.clone());
@@ -241,6 +250,21 @@ pub async fn run_node(
     } else {
         None
     };
+
+    // Batches acked but not yet sent when this node last stopped become
+    // hints, which the watcher above delivers. Retried until peers are known.
+    if let Some(pc) = &peer_client {
+        let pc = pc.clone();
+        let mut rx = service_shutdown_rx.clone();
+        tokio::spawn(async move {
+            while !pc.recover_outbox().await {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = rx.changed() => break,
+                }
+            }
+        });
+    }
 
     if config.cluster.anti_entropy_enabled {
         tracing::warn!(
@@ -488,6 +512,22 @@ pub async fn run_node(
         } else {
             None
         };
+
+    // ── Stranded learner promotion (operator-driven clusters) ───────────
+    // With static peers the formation task above promotes learners itself.
+    let _learner_promotion_handle = if config.cluster.enabled
+        && app_state.raft.is_some()
+        && cluster.as_ref().is_some_and(|c| c.peer_addrs.is_empty())
+    {
+        let state_ref = app_state.clone();
+        let promotion_node_id = config.cluster.node_id;
+        let rx = service_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            raft_formation::run_stranded_learner_promotion(state_ref, promotion_node_id, rx).await;
+        }))
+    } else {
+        None
+    };
 
     // ── Leader-driven replication lag monitor ─────────────────────────────
     // Only the Raft leader actively monitors followers for data divergence

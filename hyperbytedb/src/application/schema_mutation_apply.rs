@@ -270,6 +270,7 @@ pub async fn create_user(
     password_hash: &str,
     admin: bool,
 ) -> Result<(), HyperbytedbError> {
+    metadata.clear_user_dropped(username).await?;
     match metadata.get_user(username).await? {
         Some(mut user) => {
             user.password_hash = password_hash.to_string();

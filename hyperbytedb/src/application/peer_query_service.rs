@@ -6,6 +6,7 @@ use openraft::error::ForwardToLeader;
 
 use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::adapters::cluster::raft::types::{ClusterRequest, ClusterResponse};
+use crate::application::cluster::catch_up::CatchUpGate;
 use crate::application::materialized_view_service::def_from_statement;
 use crate::application::predicate_sql::build_predicate_sql;
 use crate::application::query_service::check_authorization;
@@ -43,6 +44,8 @@ pub struct PeerQueryService {
     shard_routing: std::sync::OnceLock<Arc<ShardRoutingContext>>,
     /// For schema mutations forwarded to the Raft leader.
     raft_client: PeerHttpClient,
+    /// For `SELECT INTO`, a client write that arrives as a query.
+    catch_up: CatchUpGate,
 }
 
 impl PeerQueryService {
@@ -62,6 +65,7 @@ impl PeerQueryService {
             raft: std::sync::OnceLock::new(),
             membership: std::sync::OnceLock::new(),
             shard_routing: std::sync::OnceLock::new(),
+            catch_up: CatchUpGate::default(),
         }
     }
 
@@ -633,6 +637,15 @@ impl QueryService for PeerQueryService {
             .filter(|s| !s.is_empty())
             .collect();
         let stmts = crate::timeseriesql::parse(query)?;
+
+        if stmts
+            .iter()
+            .any(|s| matches!(s, Statement::Select(select) if select.into.is_some()))
+        {
+            self.catch_up
+                .confirm(self.raft.get(), Some(&self.raft_client))
+                .await?;
+        }
 
         if !stmts.iter().any(is_cluster_mutation) {
             return self

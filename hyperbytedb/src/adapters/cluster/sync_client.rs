@@ -430,8 +430,14 @@ impl SyncClient {
         } else if let Some(username) = entry.key.strip_prefix("user:") {
             let user: StoredUser = serde_json::from_slice(&entry.value)
                 .map_err(|e| HyperbytedbError::Metadata(format!("parse user: {e}").into()))?;
-            // Whole, so a node that syncs keeps every user's grants.
-            self.metadata.put_user(username, &user).await?;
+            // A peer that has not applied DROP USER yet must not put the
+            // user back on a node that already has.
+            if self.metadata.user_was_dropped(username).await? {
+                tracing::info!(user = username, "skipping metadata sync of a dropped user");
+            } else {
+                // Whole, so a node that syncs keeps every user's grants.
+                self.metadata.put_user(username, &user).await?;
+            }
         } else if entry.key.starts_with("tombstone:") {
             let parts: Vec<&str> = entry.key.splitn(5, ':').collect();
             if parts.len() == 5 {
@@ -559,6 +565,7 @@ impl SyncClient {
             entry.points.clone(),
             entry.origin_node_id,
             self.max_points_per_request,
+            entry.version,
         )
         .await?;
         Ok(())

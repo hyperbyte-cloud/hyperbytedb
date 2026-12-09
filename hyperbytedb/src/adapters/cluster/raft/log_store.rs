@@ -22,6 +22,7 @@ use crate::application::materialized_view_service::MaterializedViewService;
 use crate::application::schema_mutation_apply::{self, SchemaMutationDeps};
 use crate::application::shard_routing::ShardRoutingContext;
 use crate::domain::cluster::membership::{NodeInfo, NodeState, SharedMembership};
+use crate::domain::cluster::types::MutationRequest;
 use crate::domain::sharding::ShardLocationCache;
 use crate::ports::metadata::MetadataPort;
 use crate::ports::points_sink::PointsSinkPort;
@@ -29,7 +30,7 @@ use crate::ports::sharding::ShardMapPort;
 use crate::ports::wal::WalPort;
 
 use super::TypeConfig;
-use super::state_machine::StateMachineData;
+use super::state_machine::{DroppedDatabases, StateMachineData};
 use super::types::{ClusterRequest, ClusterResponse};
 
 const CF_META: &str = "meta";
@@ -161,6 +162,7 @@ pub struct RaftStore {
     shard_location_cache: Option<Arc<ShardLocationCache>>,
     shard_routing: Option<Arc<ShardRoutingContext>>,
     runtime_settings: Option<Arc<crate::application::runtime_settings::RuntimeSettings>>,
+    dropped: DroppedDatabases,
 }
 
 impl RaftStore {
@@ -246,7 +248,16 @@ impl RaftStore {
             shard_location_cache: None,
             shard_routing: None,
             runtime_settings: None,
+            dropped: DroppedDatabases::default(),
         })
+    }
+
+    /// Publish applied `DROP DATABASE` indexes, recovered ones included, to
+    /// `dropped`.
+    pub fn with_dropped_databases(mut self, dropped: DroppedDatabases) -> Self {
+        dropped.replace(&self.sm.dropped_databases);
+        self.dropped = dropped;
+        self
     }
 
     /// Hydrate the live data-plane `SharedMembership` from the openraft
@@ -578,6 +589,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
             shard_location_cache: self.shard_location_cache.clone(),
             shard_routing: self.shard_routing.clone(),
             runtime_settings: self.runtime_settings.clone(),
+            dropped: self.dropped.clone(),
         }
     }
 
@@ -700,6 +712,16 @@ impl RaftStorage<TypeConfig> for RaftStore {
                     responses.push(ClusterResponse::success());
                 }
                 EntryPayload::Normal(req) => {
+                    // Whatever the outcome: a replay after a crash finds the
+                    // database already gone.
+                    if let ClusterRequest::SchemaMutation(mutation) = req
+                        && let MutationRequest::DropDatabase(name) = mutation.as_ref()
+                    {
+                        self.sm
+                            .dropped_databases
+                            .insert(name.clone(), entry.log_id.index);
+                        self.dropped.record(name, entry.log_id.index);
+                    }
                     let resp = self.apply_request(req.clone()).await;
                     responses.push(resp);
                 }
@@ -750,6 +772,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
             shard_location_cache: self.shard_location_cache.clone(),
             shard_routing: self.shard_routing.clone(),
             runtime_settings: self.runtime_settings.clone(),
+            dropped: self.dropped.clone(),
         }
     }
 
@@ -822,6 +845,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
         .map_err(storage_io_err)??;
 
         self.sm = sm_data.clone();
+        self.dropped.replace(&self.sm.dropped_databases);
         self.last_purged_log_id = meta.last_log_id;
 
         // Writer precedence: a snapshot carries the LEADER'S membership view.
@@ -1210,6 +1234,7 @@ mod tests {
             last_applied_log: Some(LogId::new(LeaderId::new(8, 1), 21)),
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: ClusterMembership::new(),
+            dropped_databases: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1250,6 +1275,7 @@ mod tests {
             last_applied_log: Some(LogId::new(LeaderId::new(8, 1), 21)),
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: app_mem,
+            dropped_databases: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1372,6 +1398,7 @@ mod tests {
             last_applied_log: Some(LogId::new(LeaderId::new(8, 1), 21)),
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: app_mem,
+            dropped_databases: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1399,6 +1426,7 @@ mod tests {
             last_applied_log: Some(LogId::new(LeaderId::new(8, 1), 21)),
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086")]),
             cluster_membership: ClusterMembership::new(),
+            dropped_databases: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 

@@ -1,19 +1,21 @@
 use bytes::Bytes;
 use metrics::{counter, histogram};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::adapters::cluster::cluster_auth::ClusterAuth;
 use crate::adapters::cluster::hinted_handoff::HintedHandoff;
+use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::adapters::cluster::replication_log::ReplicationLog;
 use crate::domain::cluster::membership::{ClusterMembership, SharedMembership};
 use crate::domain::cluster::replication_wire::{
-    HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE, HTTP_HEADER_PRECISION, HTTP_HEADER_REGION,
-    HTTP_HEADER_REPLICATED, HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC,
+    HTTP_HEADER_APPLIED_INDEX, HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE,
+    HTTP_HEADER_PRECISION, HTTP_HEADER_REGION, HTTP_HEADER_REPLICATED,
+    HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC, HTTP_HEADER_VERSION,
     LINE_PROTOCOL_MEDIA_TYPE_V1, REPLICATE_BATCH_MEDIA_TYPE_V1, ReplicateBatchPart,
-    ReplicateBatchResponse, ReplicatePartOutcome, ReplicationHintPayload,
+    ReplicateBatchResponse, ReplicatePartOutcome, ReplicationHintPayload, encode_replicate_batch,
 };
 use crate::domain::cluster::types::{
     MutationReplicateRequest, MutationReplicateResponse, MutationRequest,
@@ -27,6 +29,8 @@ pub struct PeerClient {
     membership: SharedMembership,
     replication_log: Arc<ReplicationLog>,
     hinted_handoff: Option<Arc<HintedHandoff>>,
+    /// Set once Raft has started; see [`Self::set_raft`].
+    raft: OnceLock<HyperbytedbRaft>,
     /// One client per HTTP/2 connection to keep to each peer: each has its
     /// own pool, so each holds its own connection.
     clients: Vec<PeerHttpClient>,
@@ -36,8 +40,9 @@ pub struct PeerClient {
     node_id: u64,
     node_addr: String,
     max_retries: u32,
-    outbound_tx: tokio::sync::mpsc::Sender<OutboundReplicationBatch>,
-    outbound_rx: Mutex<Option<tokio::sync::mpsc::Receiver<OutboundReplicationBatch>>>,
+    /// Each batch with its outbox entry's id.
+    outbound_tx: tokio::sync::mpsc::Sender<(u64, OutboundReplicationBatch)>,
+    outbound_rx: Mutex<Option<tokio::sync::mpsc::Receiver<(u64, OutboundReplicationBatch)>>>,
     outbound_started: AtomicBool,
     batch_semaphore: Arc<Semaphore>,
     max_coalesce_body_bytes: usize,
@@ -46,6 +51,24 @@ pub struct PeerClient {
     /// the others ran on in spawned tasks that the exit simply dropped, so
     /// those peers never got the write, nor a hint for it.
     inflight: Arc<InFlight>,
+    /// Peers whose hints are being drained. Two drains of one queue would
+    /// read the same hints.
+    draining: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
+
+/// Marks a peer's hint drain as running until dropped.
+struct DrainGuard<'a> {
+    draining: &'a std::sync::Mutex<std::collections::HashSet<u64>>,
+    peer_id: u64,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.draining
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.peer_id);
+    }
 }
 
 /// A count of replication work not yet done, and a wake-up when it is all done.
@@ -125,13 +148,14 @@ impl PeerClient {
         let depth = outbound_queue_depth.max(1);
         let client = peer_http_client(&cluster_auth);
         let (outbound_tx, outbound_rx) =
-            tokio::sync::mpsc::channel::<OutboundReplicationBatch>(depth);
+            tokio::sync::mpsc::channel::<(u64, OutboundReplicationBatch)>(depth);
         let inflight = max_inflight_batches.max(1);
 
         Self {
             membership,
             replication_log,
             hinted_handoff: None,
+            raft: OnceLock::new(),
             clients: vec![client],
             cluster_auth,
             next_client: std::sync::atomic::AtomicUsize::new(0),
@@ -144,12 +168,28 @@ impl PeerClient {
             batch_semaphore: Arc::new(Semaphore::new(inflight)),
             max_coalesce_body_bytes: max_coalesce_body_bytes.max(1024),
             inflight: Arc::default(),
+            draining: Default::default(),
         }
     }
 
     pub fn with_hinted_handoff(mut self, hh: Arc<HintedHandoff>) -> Self {
         self.hinted_handoff = Some(hh);
         self
+    }
+
+    /// Stamp writes with this node's applied Raft index from now on. The first
+    /// call wins.
+    pub fn set_raft(&self, raft: HyperbytedbRaft) {
+        let _ = self.raft.set(raft);
+    }
+
+    /// The Raft index this node has applied, 0 without Raft. A write being
+    /// replicated follows every schema change up to it.
+    fn applied_index(&self) -> u64 {
+        self.raft
+            .get()
+            .and_then(|r| r.metrics().borrow().last_applied)
+            .map_or(0, |id| id.index)
     }
 
     pub fn membership(&self) -> &SharedMembership {
@@ -220,17 +260,19 @@ impl PeerClient {
 
     async fn outbound_loop(
         self: Arc<Self>,
-        mut rx: tokio::sync::mpsc::Receiver<OutboundReplicationBatch>,
+        mut rx: tokio::sync::mpsc::Receiver<(u64, OutboundReplicationBatch)>,
     ) {
-        while let Some(first) = rx.recv().await {
+        while let Some((first_id, first)) = rx.recv().await {
             // Each job was counted when queued; this round's guard releases
             // them once sent (or hinted).
             // Take everything already queued, up to one request's worth.
             let mut bytes = first.body.len();
             let mut jobs = vec![first];
+            let mut outbox_ids = vec![first_id];
             while bytes < self.max_coalesce_body_bytes && jobs.len() < MAX_PARTS_PER_ROUND {
                 match rx.try_recv() {
-                    Ok(next) => {
+                    Ok((id, next)) => {
+                        outbox_ids.push(id);
                         bytes = bytes.saturating_add(next.body.len());
                         jobs.push(next);
                     }
@@ -250,6 +292,10 @@ impl PeerClient {
             let this = Arc::clone(&self);
             tokio::spawn(async move {
                 this.replicate_round(jobs).await;
+                // Every peer has these now, or has a durable hint for them.
+                for id in outbox_ids {
+                    this.replication_log.outbox_remove(id);
+                }
                 drop(permit);
                 drop(queued);
             });
@@ -273,6 +319,8 @@ impl PeerClient {
                         precision: job.precision.clone(),
                         region_id: job.region_id,
                         body: job.body.clone(),
+                        version: job.version,
+                        applied_index: job.applied_index,
                     };
                     match per_peer.iter_mut().find(|(id, ..)| *id == peer_id) {
                         Some((.., parts)) => parts.push(part),
@@ -305,9 +353,7 @@ impl PeerClient {
         let mut delay = Duration::from_secs(1);
         loop {
             attempts += 1;
-            // Wire-identical to `ReplicateBatchRequest` (bincode writes a
-            // struct as its fields in order) without cloning every body.
-            let body = match bincode::serialize(&(self.node_id, &parts)) {
+            let body = match encode_replicate_batch(self.node_id, &parts) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::error!(peer_id, error = %e, "encode replicate batch");
@@ -412,6 +458,8 @@ impl PeerClient {
                 retention_policy: part.retention_policy,
                 precision: part.precision,
                 line_body: part.body,
+                version: part.version,
+                applied_index: part.applied_index,
             };
             if let Err(e) = hh.enqueue_hint(peer_id, &hint) {
                 tracing::error!(peer_id, error = %e, "failed to enqueue hinted handoff");
@@ -435,6 +483,8 @@ impl PeerClient {
                     retention_policy: part.retention_policy.clone(),
                     precision: part.precision.clone(),
                     line_body: part.body.clone(),
+                    version: part.version,
+                    applied_index: part.applied_index,
                 };
                 let ctx = self.peer_replicate_ctx(
                     peer_id,
@@ -500,19 +550,23 @@ impl PeerClient {
     }
 
     /// Fan out a line-protocol batch to all active peers (bounded queue + coalescing worker).
+    /// The batch is written to the outbox first, and stays there until it is
+    /// sent or hinted: see [`Self::recover_outbox`].
     /// Non-blocking: if the outbound queue is full, batches are enqueued to hinted-handoff
     /// for each replication peer instead of being dropped.
     pub fn replicate_write(
         self: &Arc<Self>,
-        batch: OutboundReplicationBatch,
+        mut batch: OutboundReplicationBatch,
     ) -> Result<(), HyperbytedbError> {
+        batch.applied_index = self.applied_index();
         self.start_outbound_processor();
+        let outbox_id = self.replication_log.outbox_put(&batch)?;
         // Counted before it is queued: the processor may take it at once.
         // Released by the round that sends it ([`Self::outbound_loop`]).
         std::mem::forget(self.inflight.track(1));
-        match self.outbound_tx.try_send(batch) {
+        match self.outbound_tx.try_send((outbox_id, batch)) {
             Ok(()) => Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full((_, batch))) => {
                 // Not queued after all: held instead until it is hinted.
                 let queued = InFlightGuard {
                     inflight: Arc::clone(&self.inflight),
@@ -527,12 +581,15 @@ impl PeerClient {
                 }
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    if let Err(e) = this.enqueue_batch_to_hinted_handoff(batch).await {
-                        tracing::error!(
-                            error = %e,
-                            "replication outbound queue full and hinted handoff enqueue failed"
-                        );
-                        counter!("hyperbytedb_replication_queue_drops_total").increment(1);
+                    match this.enqueue_batch_to_hinted_handoff(batch).await {
+                        Ok(()) => this.replication_log.outbox_remove(outbox_id),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "replication outbound queue full and hinted handoff enqueue failed"
+                            );
+                            counter!("hyperbytedb_replication_queue_drops_total").increment(1);
+                        }
                     }
                     drop(queued);
                 });
@@ -549,6 +606,41 @@ impl PeerClient {
                     "replication outbound queue closed".into(),
                 ))
             }
+        }
+    }
+
+    /// Turn the batches an earlier process had not finished sending into
+    /// hints. A peer that already got one gets it again.
+    ///
+    /// False when it must be called again: no peer is known yet, or a hint
+    /// could not be written.
+    pub async fn recover_outbox(self: &Arc<Self>) -> bool {
+        let mut after = 0u64;
+        loop {
+            let (id, batch) = match self.replication_log.next_recoverable_outbox_entry(after) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return true,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to read replication outbox");
+                    return false;
+                }
+            };
+            // Resolving against an empty membership would drop the entry.
+            if self
+                .membership
+                .read()
+                .await
+                .replication_peers(self.node_id)
+                .is_empty()
+            {
+                return false;
+            }
+            if let Err(e) = self.enqueue_batch_to_hinted_handoff(batch).await {
+                tracing::error!(error = %e, "failed to hint a recovered replication batch");
+                return false;
+            }
+            self.replication_log.outbox_remove(id);
+            after = id;
         }
     }
 
@@ -582,6 +674,8 @@ impl PeerClient {
             retention_policy: batch.retention_policy.clone(),
             precision: batch.precision.clone(),
             line_body: batch.body.clone(),
+            version: batch.version,
+            applied_index: batch.applied_index,
         };
 
         for peer_id in peers {
@@ -604,12 +698,17 @@ impl PeerClient {
     ///   keep running for the same reason.
     /// - When there are no active peers (single-node cluster) or `min_acks`
     ///   resolves to 0, returns `Ok(())` immediately.
+    ///
+    /// The batch stays in the outbox until every peer's task has finished, so
+    /// a node that stops first hints it on restart: see
+    /// [`Self::recover_outbox`].
     pub async fn replicate_write_sync(
         self: &Arc<Self>,
-        batch: OutboundReplicationBatch,
+        mut batch: OutboundReplicationBatch,
         min_acks: usize,
         ack_timeout: Duration,
     ) -> Result<(), HyperbytedbError> {
+        batch.applied_index = self.applied_index();
         let start = std::time::Instant::now();
         let peers = self
             .resolve_replication_peers_async(batch.target_node_ids.as_deref())
@@ -631,6 +730,8 @@ impl PeerClient {
             retention_policy: batch.retention_policy.clone(),
             precision: batch.precision.clone(),
             line_body: batch.body.clone(),
+            version: batch.version,
+            applied_index: batch.applied_index,
         };
 
         // Acquire one shared inflight permit for this fan-out round so sync
@@ -647,6 +748,11 @@ impl PeerClient {
                 ));
             }
         };
+
+        // The quorum is not every peer: a retrying send owes its peer the
+        // batch, and only a hint at the end of the retries records that.
+        let outbox_id = self.replication_log.outbox_put(&batch)?;
+        let unfinished = Arc::new(std::sync::atomic::AtomicUsize::new(peers.len()));
 
         // Spawn one per-peer task; each gets its own oneshot to deliver an ack.
         // We collect successes via a select_all loop so we can return as soon
@@ -671,8 +777,15 @@ impl PeerClient {
             // Held until this peer acks or its hint is written, which may be
             // after this write has returned to the client.
             let sending = self.inflight.track(1);
+            let unfinished = Arc::clone(&unfinished);
+            let replication_log = Arc::clone(&self.replication_log);
             tokio::spawn(async move {
                 let res = ctx.run().await;
+                // Counted here, not on drop: a task killed mid-send must
+                // leave the entry behind.
+                if unfinished.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    replication_log.outbox_remove(outbox_id);
+                }
                 let _ = tx.send(res);
                 drop(sending);
             });
@@ -783,7 +896,9 @@ impl PeerClient {
     }
 
     /// Drain all queued hinted-handoff writes for `peer_id`, replaying
-    /// them in FIFO order. Writes that still fail are re-enqueued.
+    /// them in FIFO order. A write leaves the queue only once the peer has
+    /// accepted it; writes that still fail move to the back. Returns at once
+    /// if a drain for this peer is already running.
     pub async fn drain_hints_for_peer(&self, peer_id: u64) {
         let hh = match &self.hinted_handoff {
             Some(hh) => hh.clone(),
@@ -798,11 +913,24 @@ impl PeerClient {
             }
         };
 
+        if !self
+            .draining
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer_id)
+        {
+            return;
+        }
+        let _guard = DrainGuard {
+            draining: &self.draining,
+            peer_id,
+        };
+
         tracing::debug!(peer_id = peer_id, "draining hinted handoff queue");
         let mut total_replayed = 0u64;
 
         loop {
-            let batch = match hh.drain(peer_id, 100) {
+            let batch = match hh.peek(peer_id, 100) {
                 Ok(b) if b.is_empty() => break,
                 Ok(b) => b,
                 Err(e) => {
@@ -812,8 +940,7 @@ impl PeerClient {
             };
 
             let url = format!("http://{}/internal/replicate", peer_addr);
-            for i in 0..batch.len() {
-                let p = &batch[i];
+            for (i, (key, p)) in batch.iter().enumerate() {
                 let body = Bytes::copy_from_slice(&p.line_body);
                 let mut req = self
                     .http_client()
@@ -824,6 +951,12 @@ impl PeerClient {
                     .header(HTTP_HEADER_RETENTION_POLICY, &p.retention_policy)
                     .header(HTTP_HEADER_ORIGIN_NODE, self.node_id.to_string())
                     .body(body);
+                if p.version != 0 {
+                    req = req.header(HTTP_HEADER_VERSION, p.version.to_string());
+                }
+                if p.applied_index != 0 {
+                    req = req.header(HTTP_HEADER_APPLIED_INDEX, p.applied_index.to_string());
+                }
                 if let Some(ref prec) = p.precision {
                     req = req.header(HTTP_HEADER_PRECISION, prec);
                 }
@@ -832,17 +965,22 @@ impl PeerClient {
                 match result {
                     Ok(resp) if resp.status().is_success() => {
                         total_replayed += 1;
+                        if let Err(e) = hh.remove(peer_id, key) {
+                            // It would be read again at once.
+                            tracing::error!(error = %e, "failed to remove delivered hint");
+                            return;
+                        }
                     }
                     _ => {
-                        for hint in batch.iter().skip(i) {
-                            if let Err(e) = hh.enqueue_hint(peer_id, hint) {
+                        for (key, hint) in batch.iter().skip(i) {
+                            if let Err(e) = hh.requeue(peer_id, key, hint) {
                                 tracing::error!(error = %e, "failed to re-enqueue hint");
                             }
                         }
                         tracing::warn!(
                             peer_id = peer_id,
                             replayed = total_replayed,
-                            "peer unreachable during drain, re-enqueued remaining"
+                            "peer unreachable during drain, keeping remaining"
                         );
                         return;
                     }
@@ -1079,7 +1217,8 @@ fn coalesce_ok(
     b: &OutboundReplicationBatch,
     max_body: usize,
 ) -> bool {
-    if a.database != b.database
+    if a.applied_index != b.applied_index
+        || a.database != b.database
         || a.retention_policy != b.retention_policy
         || a.precision != b.precision
     {
@@ -1090,6 +1229,10 @@ fn coalesce_ok(
     // on the wire as a header describing the WHOLE body. Merging across
     // regions would make that header a lie about half the rows.
     if a.region_id != b.region_id {
+        return false;
+    }
+    // A body has one version, and each write has its own.
+    if a.version != b.version {
         return false;
     }
     // A merged body is one encoding or the other: frames and line protocol
@@ -1168,6 +1311,15 @@ impl PeerReplicateCtx {
                 .header(HTTP_HEADER_RETENTION_POLICY, &self.retention_policy)
                 .header(HTTP_HEADER_ORIGIN_NODE, self.origin_node.to_string())
                 .body(self.body.clone());
+            if self.hint_payload.version != 0 {
+                req = req.header(HTTP_HEADER_VERSION, self.hint_payload.version.to_string());
+            }
+            if self.hint_payload.applied_index != 0 {
+                req = req.header(
+                    HTTP_HEADER_APPLIED_INDEX,
+                    self.hint_payload.applied_index.to_string(),
+                );
+            }
             if let Some(region_id) = self.region_id {
                 req = req.header(HTTP_HEADER_REGION, region_id.to_string());
             }
@@ -1279,6 +1431,8 @@ mod coalesce_tests {
             wal_seq,
             target_node_ids: targets,
             region_id: None,
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1388,6 +1542,8 @@ mod replicate_batch_tests {
             precision: None,
             region_id: Some(region),
             body: format!("cpu,host=r{region} v=1").into_bytes(),
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1401,6 +1557,8 @@ mod replicate_batch_tests {
             wal_seq: region,
             target_node_ids: Some(targets),
             region_id: Some(region),
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1565,6 +1723,172 @@ mod replicate_batch_tests {
         assert_eq!(hh.pending_count(3).unwrap(), 1, "the region's replica");
         assert_eq!(hh.pending_count(2).unwrap(), 0, "not a replica of region 2");
         assert_eq!(hh.pending_count(4).unwrap(), 0, "not a replica of region 2");
+    }
+
+    /// A node killed with acked batches still unsent hints them when it
+    /// starts again.
+    #[tokio::test]
+    async fn batches_unsent_at_a_crash_are_hinted_after_restart() {
+        let mut m = ClusterMembership::new();
+        for id in 2..=3 {
+            m.add_node(node(id, "127.0.0.1:1"));
+        }
+        let membership = crate::domain::cluster::membership::new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let open = |membership: SharedMembership| {
+            let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+            let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+            let pc = PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership,
+                log,
+                3,
+                8,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone());
+            (Arc::new(pc), hh)
+        };
+        {
+            let (pc, _hh) = open(membership.clone());
+            // No consumer: the process dies with the batch still queued.
+            pc.outbound_started.store(true, Ordering::SeqCst);
+            PeerClient::replicate_write(&pc, job(1, vec![3])).unwrap();
+        }
+
+        let empty = crate::domain::cluster::membership::new_shared(ClusterMembership::new());
+        let (pc, hh) = open(empty);
+        assert!(!pc.recover_outbox().await, "no peers known yet");
+        assert_eq!(hh.total_pending().unwrap(), 0);
+        drop((pc, hh));
+
+        let (pc, hh) = open(membership);
+        assert!(pc.recover_outbox().await);
+        assert_eq!(hh.pending_count(3).unwrap(), 1);
+        assert_eq!(hh.pending_count(2).unwrap(), 0, "not one of its targets");
+        assert!(pc.recover_outbox().await);
+        assert_eq!(hh.total_pending().unwrap(), 1, "hinted once");
+    }
+
+    /// A node that stops while a drain's send is unanswered still has the
+    /// hint when it starts again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hint_being_sent_when_the_drain_dies_is_kept() {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let seen = reached.clone();
+        let hung = serve(axum::Router::new().route(
+            "/internal/replicate",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.notify_one();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }),
+        ))
+        .await;
+        let mut m = ClusterMembership::new();
+        m.add_node(node(2, &hung));
+        let membership = crate::domain::cluster::membership::new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+        let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+        let pc = Arc::new(
+            PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership,
+                log,
+                3,
+                8,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone()),
+        );
+        hh.enqueue_hint(
+            2,
+            &ReplicationHintPayload {
+                database: "db".into(),
+                retention_policy: "autogen".into(),
+                precision: None,
+                line_body: b"cpu v=1 1".to_vec(),
+                version: 1,
+                applied_index: 0,
+            },
+        )
+        .unwrap();
+
+        let drain = {
+            let pc = pc.clone();
+            tokio::spawn(async move { pc.drain_hints_for_peer(2).await })
+        };
+        reached.notified().await;
+        // A second drain leaves the queue to the running one.
+        pc.drain_hints_for_peer(2).await;
+        drain.abort();
+        let _ = drain.await;
+
+        assert_eq!(hh.pending_count(2).unwrap(), 1);
+        assert_eq!(hh.peek(2, 10).unwrap().len(), 1);
+    }
+
+    /// A quorum write returns before a down peer's retries end. A node killed
+    /// in that window hints the batch when it starts again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quorum_write_unhinted_at_a_crash_is_hinted_after_restart() {
+        let up = serve(axum::Router::new().route(
+            "/internal/replicate",
+            axum::routing::post(|| async { axum::http::StatusCode::OK }),
+        ))
+        .await;
+        let mut m = ClusterMembership::new();
+        m.add_node(node(2, &up));
+        m.add_node(node(3, "127.0.0.1:1"));
+        let membership = crate::domain::cluster::membership::new_shared(m);
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let log = Arc::new(ReplicationLog::open(dir.path()).unwrap());
+            let hh = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+            let pc = PeerClient::new(
+                1,
+                "127.0.0.1:1".into(),
+                membership.clone(),
+                log,
+                5,
+                8,
+                2,
+                1 << 20,
+                Default::default(),
+            )
+            .with_hinted_handoff(hh.clone());
+            (Arc::new(pc), hh)
+        };
+        // The runtime is the process: dropping it kills the retrying send.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let (pc, hh) = open();
+                    pc.replicate_write_sync(job(1, vec![3, 2]), 1, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    assert_eq!(hh.total_pending().unwrap(), 0, "still retrying node 3");
+                });
+            });
+        });
+
+        // The killed runtime's connections release the store as they drop.
+        let (pc, hh) = open();
+        assert!(pc.recover_outbox().await);
+        assert_eq!(hh.pending_count(3).unwrap(), 1);
     }
 
     /// Shutdown waits on sends to a down peer. Backing off 1 s, 2 s, 4 s,

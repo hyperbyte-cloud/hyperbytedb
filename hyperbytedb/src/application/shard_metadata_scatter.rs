@@ -110,8 +110,9 @@ async fn fetch_remote_metadata_bounded(
 
 /// This node's schema for the measurement or, when it has none, the schemas
 /// of the serving regions' owners merged. With sharding a node has a
-/// measurement only once rows for it land there, and CREATE MATERIALIZED
-/// VIEW needs the schema on the node that takes the statement.
+/// measurement only once rows for it land there, and SELECT and CREATE
+/// MATERIALIZED VIEW need the schema on the node that takes the statement.
+/// A learner of a region is not an owner yet, so it asks too.
 pub async fn scatter_measurement_meta(
     ctx: &ShardRoutingContext,
     metadata: &dyn MetadataPort,
@@ -127,7 +128,7 @@ pub async fn scatter_measurement_meta(
         .location_cache
         .serving_regions(&map, db, rp, measurement)
         .iter()
-        .filter(|region| !region.peers.contains(&ctx.node_id))
+        .filter(|region| !region.is_serving_peer(ctx.node_id))
         .cloned()
         .collect();
     let parts = fetch_remote_metadata_bounded(

@@ -107,7 +107,7 @@ type SeriesByMeasurement = HashMap<String, BTreeMap<u64, BTreeMap<String, String
 /// schemas and tag values have already been persisted so that
 /// `prepare_batch_metadata` can return immediately with zero I/O when
 /// nothing has changed (the common steady-state case).
-pub struct IngestSchemaCache {
+struct RegisteredSchema {
     /// (db, rp, measurement) → hash of (field_types, tag_keys) for schema identity.
     schema: RwLock<HashMap<u64, u64, FastHash>>,
     /// Set of hashed (db, measurement, tag_key, tag_value) tuples already persisted.
@@ -128,6 +128,13 @@ fn fast_hasher() -> foldhash::fast::FoldHasher<'static> {
     STATE.build_hasher()
 }
 
+/// The ingest hot path's record of what is already registered, valid for one
+/// [`MetadataPort::registration_epoch`]. A drop removes registrations, and a
+/// cache that outlived it would skip re-registering a recreated name.
+pub struct IngestSchemaCache {
+    current: RwLock<(u64, Arc<RegisteredSchema>)>,
+}
+
 impl Default for IngestSchemaCache {
     fn default() -> Self {
         Self::new()
@@ -136,6 +143,35 @@ impl Default for IngestSchemaCache {
 
 impl IngestSchemaCache {
     pub fn new() -> Self {
+        Self {
+            current: RwLock::new((0, Arc::new(RegisteredSchema::new()))),
+        }
+    }
+
+    /// What is registered as of `epoch`. A batch keeps the returned set for
+    /// its whole run, so what it marks after a later drop is discarded too.
+    fn at_epoch(&self, epoch: u64) -> Arc<RegisteredSchema> {
+        {
+            let current = self.current.read();
+            if current.0 == epoch {
+                return Arc::clone(&current.1);
+            }
+        }
+        let mut current = self.current.write();
+        if current.0 < epoch {
+            *current = (epoch, Arc::new(RegisteredSchema::new()));
+        }
+        if current.0 == epoch {
+            Arc::clone(&current.1)
+        } else {
+            // Read before a newer drop: share nothing with later batches.
+            Arc::new(RegisteredSchema::new())
+        }
+    }
+}
+
+impl RegisteredSchema {
+    fn new() -> Self {
         Self {
             schema: RwLock::new(HashMap::with_capacity_and_hasher(256, FastHash::default())),
             tags: RwLock::new(HashSet::with_capacity_and_hasher(4096, FastHash::default())),
@@ -452,6 +488,8 @@ pub async fn prepare_columnar_metadata(
     limits: &IngestCardinalityLimits,
     schema_cache: Option<&IngestSchemaCache>,
 ) -> Result<(), HyperbytedbError> {
+    let schema_cache = schema_cache.map(|c| c.at_epoch(metadata.registration_epoch()));
+    let schema_cache = schema_cache.as_deref();
     let mut field_types: HashMap<String, u8> = HashMap::with_capacity(1);
     field_types.insert(batch.field.clone(), 0); // Float64
 
@@ -473,7 +511,7 @@ pub async fn prepare_columnar_metadata(
             .tags
             .iter()
             .filter_map(|(k, v)| {
-                let h = IngestSchemaCache::hash_tag(db, rp, &batch.measurement, k, v);
+                let h = RegisteredSchema::hash_tag(db, rp, &batch.measurement, k, v);
                 if !sc.is_tag_known_by_hash(h) {
                     Some((h,))
                 } else {
@@ -487,7 +525,7 @@ pub async fn prepare_columnar_metadata(
                 .tags
                 .iter()
                 .filter(|(k, v)| {
-                    let h = IngestSchemaCache::hash_tag(db, rp, &batch.measurement, k, v);
+                    let h = RegisteredSchema::hash_tag(db, rp, &batch.measurement, k, v);
                     novel_hashes.iter().any(|(nh,)| *nh == h)
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -579,15 +617,7 @@ pub async fn prepare_columnar_metadata(
         let novel_hashes: Vec<(u64,)> = batch
             .tags
             .iter()
-            .map(|(k, v)| {
-                (IngestSchemaCache::hash_tag(
-                    db,
-                    rp,
-                    &batch.measurement,
-                    k,
-                    v,
-                ),)
-            })
+            .map(|(k, v)| (RegisteredSchema::hash_tag(db, rp, &batch.measurement, k, v),))
             .collect();
         sc.mark_tags(&novel_hashes);
     }
@@ -706,6 +736,8 @@ pub async fn prepare_batch_metadata(
     limits: &IngestCardinalityLimits,
     schema_cache: Option<&IngestSchemaCache>,
 ) -> Result<(), HyperbytedbError> {
+    let schema_cache = schema_cache.map(|c| c.at_epoch(metadata.registration_epoch()));
+    let schema_cache = schema_cache.as_deref();
     // Series registration short-circuit: steady-state batches whose series are
     // all already known skip the RocksDB registration round-trip entirely.
     // Unknown subsets register per measurement; registration is an idempotent
@@ -794,7 +826,7 @@ pub async fn prepare_batch_metadata(
                 .iter()
                 .flat_map(|p| {
                     p.tags.iter().filter_map(move |(k, v)| {
-                        let h = IngestSchemaCache::hash_tag(db, rp, &p.measurement, k, v);
+                        let h = RegisteredSchema::hash_tag(db, rp, &p.measurement, k, v);
                         if !sc.is_tag_known_by_hash(h) {
                             Some((h,))
                         } else {
@@ -812,7 +844,7 @@ pub async fn prepare_batch_metadata(
                 let mut batch: Vec<(String, String)> = Vec::new();
                 for point in fresh.iter().filter(|pt| pt.measurement == *meas_name) {
                     for (k, v) in &point.tags {
-                        let h = IngestSchemaCache::hash_tag(db, rp, &point.measurement, k, v);
+                        let h = RegisteredSchema::hash_tag(db, rp, &point.measurement, k, v);
                         if novel_set.contains(&h) && seen.insert((k.clone(), v.clone())) {
                             batch.push((k.clone(), v.clone()));
                         }
@@ -938,7 +970,7 @@ pub async fn prepare_batch_metadata(
             .flat_map(|p| {
                 p.tags
                     .iter()
-                    .map(move |(k, v)| (IngestSchemaCache::hash_tag(db, rp, &p.measurement, k, v),))
+                    .map(move |(k, v)| (RegisteredSchema::hash_tag(db, rp, &p.measurement, k, v),))
             })
             .collect();
         sc.mark_tags(&novel_hashes);
@@ -966,6 +998,36 @@ mod tests {
                 .collect(),
             timestamp: ts,
             series_id_cache: Default::default(),
+        }
+    }
+
+    /// A recreated database is registered again, though the same cache saw
+    /// its first life: DROP DATABASE takes the tables to drop from these.
+    #[tokio::test]
+    async fn a_dropped_database_is_registered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta: Arc<dyn MetadataPort> = Arc::new(RocksDbMetadata::open(dir.path()).unwrap());
+        let cache = IngestSchemaCache::new();
+        let limits = IngestCardinalityLimits::unlimited();
+        let points = [point("m", &[("v", FieldValue::Integer(1))], 1)];
+        for life in 0..2 {
+            meta.create_database("db").await.unwrap();
+            prepare_batch_metadata(&meta, "db", "autogen", &points, &limits, Some(&cache))
+                .await
+                .unwrap();
+            assert_eq!(
+                meta.list_measurements_for_rp("db", "autogen")
+                    .await
+                    .unwrap(),
+                ["m"],
+                "life {life}"
+            );
+            assert_eq!(
+                meta.list_series("db", "autogen", "m").await.unwrap().len(),
+                1,
+                "life {life}"
+            );
+            meta.drop_database("db").await.unwrap();
         }
     }
 
@@ -1118,20 +1180,21 @@ mod tests {
                 "host={h} must be persisted"
             );
         }
-        let tag_hash = |h: &str| IngestSchemaCache::hash_tag("db", "autogen", "cpu", "host", h);
-        assert!(cache.is_tag_known_by_hash(tag_hash("b")));
+        let tag_hash = |h: &str| RegisteredSchema::hash_tag("db", "autogen", "cpu", "host", h);
+        let registered = cache.at_epoch(meta.registration_epoch());
+        assert!(registered.is_tag_known_by_hash(tag_hash("b")));
 
         // Known series only: no point is fresh, so no tag is looked at. Drop
         // the tag cache to prove it: a re-check would now see "unknown".
-        cache.tags.write().clear();
+        registered.tags.write().clear();
         let again = [host("a", 4), host("b", 5)];
-        let (unknown, fresh) = cache.unknown_series_by_measurement("db", "autogen", &again);
+        let (unknown, fresh) = registered.unknown_series_by_measurement("db", "autogen", &again);
         assert!(unknown.is_empty() && fresh.is_empty());
         prepare_batch_metadata(&meta, "db", "autogen", &again, &limits, Some(&cache))
             .await
             .unwrap();
         assert!(
-            !cache.is_tag_known_by_hash(tag_hash("a")),
+            !registered.is_tag_known_by_hash(tag_hash("a")),
             "known series must not trigger tag work"
         );
     }
@@ -1140,9 +1203,9 @@ mod tests {
     /// cached.
     #[test]
     fn all_tags_known_needs_every_tag_value() {
-        let cache = IngestSchemaCache::new();
+        let cache = RegisteredSchema::new();
         let known = point("cpu", &[("v", FieldValue::Float(1.0))], 1);
-        cache.mark_tags(&[(IngestSchemaCache::hash_tag("db", "rp", "cpu", "host", "h"),)]);
+        cache.mark_tags(&[(RegisteredSchema::hash_tag("db", "rp", "cpu", "host", "h"),)]);
         assert!(cache.all_tags_known("db", "rp", &[&known]));
 
         let mut other = point("cpu", &[("v", FieldValue::Float(1.0))], 2);
