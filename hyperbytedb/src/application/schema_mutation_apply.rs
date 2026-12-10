@@ -224,7 +224,22 @@ async fn apply_schema_mutation_inner(
             Ok(())
         }
         MutationRequest::DropMeasurement { database, rp, name } => {
-            metadata.delete_measurement(&database, &rp, &name).await
+            metadata.delete_measurement(&database, &rp, &name).await?;
+            // The coordinator drops the rows it holds; a replica must too.
+            if let Some(wal) = wal {
+                wal.purge_measurement(&database, &rp, &name).await?;
+            }
+            if let Some(sink) = points_sink {
+                if let Err(e) = sink.drop_measurement(&database, &rp, &name).await {
+                    tracing::warn!(
+                        db = %database,
+                        measurement = %name,
+                        error = %e,
+                        "failed to drop chDB native table for replicated DROP MEASUREMENT"
+                    );
+                }
+            }
+            Ok(())
         }
         MutationRequest::Grant {
             username,

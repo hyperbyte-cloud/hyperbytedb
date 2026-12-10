@@ -1293,6 +1293,9 @@ async fn execute_statement(
                 svc.metadata.get_default_rp(db).await?
             };
             svc.metadata.delete_measurement(db, &rp, name).await?;
+            // Acked writes the flush has not reached yet would otherwise be
+            // flushed after the drop and bring the table back.
+            svc.wal.purge_measurement(db, &rp, name).await?;
             if let Some(ctx) = svc.shard_routing.as_ref() {
                 scatter_delete_to_regions(ctx, svc.metadata.as_ref(), db, &rp, name, "").await?;
             }
