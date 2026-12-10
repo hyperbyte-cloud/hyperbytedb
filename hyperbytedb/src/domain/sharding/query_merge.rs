@@ -1004,6 +1004,23 @@ fn merge_values(
             pick_by_time(left, right, left_row, right_row, columns, &time_col, false)
         }
         ColumnMerge::EarliestTime | ColumnMerge::LatestTime => {
+            // A region with no rows answers the selector's time as the epoch
+            // beside a NULL value; it must not win over a region with rows.
+            if let Some(value_col) = columns
+                .get(col_idx)
+                .and_then(|c| c.strip_suffix("__sel_time"))
+                && let Some(vi) = columns.iter().position(|c| c == value_col)
+            {
+                let empty = |row: &[Value], t: &Value| {
+                    json_time_nanos(t)
+                        .is_some_and(|t| row.get(vi).is_some_and(|v| empty_selector_partial(v, t)))
+                };
+                match (empty(left_row, left), empty(right_row, right)) {
+                    (true, false) => return Ok(right.clone()),
+                    (false, true) => return Ok(left.clone()),
+                    _ => {}
+                }
+            }
             let (l, r) = (json_sortable_time(left), json_sortable_time(right));
             let right_wins = match rule {
                 ColumnMerge::EarliestTime => r < l,
@@ -1047,6 +1064,12 @@ fn rule_is_max(rule: ColumnMerge) -> bool {
     matches!(rule, ColumnMerge::TimeOfMax)
 }
 
+/// A region with no rows in the window still answers a selector's partial:
+/// chDB gives `argMin`/`argMax` NULL and `min`/`max(time)` the epoch.
+fn empty_selector_partial(value: &Value, time_nanos: i64) -> bool {
+    value.is_null() && time_nanos == 0
+}
+
 fn pick_by_time(
     left: &Value,
     right: &Value,
@@ -1061,8 +1084,10 @@ fn pick_by_time(
     };
     // Selection times arrive as chDB DateTime64 text, not numbers: compared
     // with json_as_i64 every pick kept the left region's value.
-    let lt = json_time_nanos(left_row.get(time_idx).ok_or_else(ragged_merge_row)?);
-    let rt = json_time_nanos(right_row.get(time_idx).ok_or_else(ragged_merge_row)?);
+    let lt = json_time_nanos(left_row.get(time_idx).ok_or_else(ragged_merge_row)?)
+        .filter(|&t| !empty_selector_partial(left, t));
+    let rt = json_time_nanos(right_row.get(time_idx).ok_or_else(ragged_merge_row)?)
+        .filter(|&t| !empty_selector_partial(right, t));
     Ok(match (lt, rt) {
         (Some(a), Some(b)) if a == b => left.clone(),
         (Some(a), Some(b)) if pick_min && a <= b => left.clone(),
@@ -2044,6 +2069,57 @@ mod tests {
         .expect("merge");
         let row = &merged.results[0].series.as_ref().unwrap()[0].values[0];
         assert_eq!(row[1], json!(99));
+    }
+
+    /// A region with no rows in the window still answers one row: chDB gives
+    /// `argMin` NULL and `min(time)` the epoch. That partial must not win
+    /// the earliest-time merge over a region that has rows (seeds
+    /// 3000000106, 3000000149: `first()` answered `[epoch, null]`).
+    #[test]
+    fn an_empty_region_never_wins_first() {
+        let stmt = SelectStatement {
+            fields: vec![Field {
+                expr: Expr::Call(FunctionCall {
+                    name: "first".into(),
+                    args: vec![Expr::Identifier("value".into())],
+                }),
+                alias: None,
+            }],
+            into: None,
+            from: vec![],
+            condition: None,
+            group_by: None,
+            order_by: None,
+            limit: None,
+            offset: None,
+            slimit: None,
+            soffset: None,
+            fill: None,
+            timezone: None,
+        };
+        let plan = prepare_sharded_region_query(&stmt).unwrap();
+        let partial = |value: Value, sel_time: &str| {
+            QueryResponse::single(
+                0,
+                vec![SeriesResult {
+                    name: "cpu".into(),
+                    tags: None,
+                    columns: vec!["first".into(), "first__sel_time".into()],
+                    values: vec![vec![value, json!(sel_time)]],
+                    partial: None,
+                }],
+            )
+        };
+        let empty = || partial(Value::Null, "1970-01-01 00:00:00.000000000");
+        let full = || partial(json!(42.5), "2023-11-14 22:13:20.000000000");
+
+        for parts in [vec![empty(), full()], vec![full(), empty()]] {
+            let merged = merge_sharded_query_results(parts, &stmt, Some(&plan)).expect("merge");
+            let series = &merged.results[0].series.as_ref().unwrap()[0];
+            let col = |name: &str| series.columns.iter().position(|c| c == name).unwrap();
+            assert_eq!(series.values[0][col("first")], json!(42.5));
+            assert_eq!(series.values[0][col("time")], json!("2023-11-14T22:13:20Z"));
+        }
     }
 
     #[test]
