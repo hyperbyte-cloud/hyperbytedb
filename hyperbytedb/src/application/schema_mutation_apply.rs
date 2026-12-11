@@ -224,6 +224,18 @@ async fn apply_schema_mutation_inner(
             Ok(())
         }
         MutationRequest::DropMeasurement { database, rp, name } => {
+            // With Raft this apply is all that runs for the statement, so the
+            // views over the measurement have to be dropped here.
+            if let Some(mv) = mv_service
+                && let Err(e) = mv.drop_for_source_measurement(&database, &name).await
+            {
+                tracing::warn!(
+                    db = %database,
+                    measurement = %name,
+                    error = %e,
+                    "failed to cascade-drop materialized views for source measurement"
+                );
+            }
             metadata.delete_measurement(&database, &rp, &name).await?;
             // The coordinator drops the rows it holds; a replica must too.
             if let Some(wal) = wal {
@@ -384,5 +396,117 @@ mod drop_space_tests {
             })
         );
         assert_eq!(drop_space_for(&MutationRequest::DropUser("u".into())), None);
+    }
+}
+
+#[cfg(test)]
+mod drop_measurement_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use super::{SchemaMutationDeps, apply_schema_mutation};
+    use crate::adapters::metadata::rocksdb_meta::RocksDbMetadata;
+    use crate::application::materialized_view_service::MaterializedViewService;
+    use crate::domain::cluster::types::MutationRequest;
+    use crate::domain::materialized_view::MaterializedViewDef;
+    use crate::domain::point::Point;
+    use crate::error::HyperbytedbError;
+    use crate::ports::metadata::MetadataPort;
+    use crate::ports::points_sink::{PointsSinkPort, WriteAck};
+    use crate::ports::query::{ArrowBatchStream, QueryPort, empty_arrow_stream};
+
+    struct NoChdb;
+
+    #[async_trait]
+    impl PointsSinkPort for NoChdb {
+        async fn write_points(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _origins: &[u64],
+            _ingest_seq_base: u64,
+            points: &[Point],
+        ) -> Result<WriteAck, HyperbytedbError> {
+            Ok(WriteAck {
+                min_time: 0,
+                max_time: 0,
+                row_count: points.len(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl QueryPort for NoChdb {
+        async fn execute_sql(&self, _sql: &str) -> Result<String, HyperbytedbError> {
+            Ok(String::new())
+        }
+
+        async fn execute_sql_arrow(
+            &self,
+            _sql: &str,
+        ) -> Result<ArrowBatchStream, HyperbytedbError> {
+            Ok(empty_arrow_stream())
+        }
+    }
+
+    fn view(name: &str, source: &str) -> MaterializedViewDef {
+        MaterializedViewDef {
+            name: name.into(),
+            database: "d".into(),
+            query_text: String::new(),
+            source_db: "d".into(),
+            source_rp: "autogen".into(),
+            source_measurement: source.into(),
+            dest_db: "d".into(),
+            dest_rp: "autogen".into(),
+            dest_measurement: format!("{name}_out"),
+            ch_fact_mv_name: format!("{name}_fact"),
+            ch_series_mv_name: format!("{name}_series"),
+            created_at: String::new(),
+            backfill_on_create: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replicated_drop_measurement_drops_the_views_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata: Arc<dyn MetadataPort> = Arc::new(RocksDbMetadata::open(dir.path()).unwrap());
+        metadata.create_database("d").await.unwrap();
+        for def in [view("over_cpu", "cpu"), view("over_mem", "mem")] {
+            metadata
+                .store_materialized_view("d", &def.name, &def)
+                .await
+                .unwrap();
+        }
+        let mv = MaterializedViewService::new(metadata.clone(), Arc::new(NoChdb), Arc::new(NoChdb));
+
+        apply_schema_mutation(
+            SchemaMutationDeps {
+                metadata: &metadata,
+                mv_service: Some(&mv),
+                points_sink: None,
+                wal: None,
+                shard_routing: None,
+                runtime_settings: None,
+            },
+            MutationRequest::DropMeasurement {
+                database: "d".into(),
+                rp: "autogen".into(),
+                name: "cpu".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let left: Vec<String> = metadata
+            .list_materialized_views("d")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(left, vec!["over_mem".to_string()]);
     }
 }
