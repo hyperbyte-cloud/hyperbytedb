@@ -8,6 +8,7 @@ use metrics::{counter, histogram};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::adapters::cluster::raft::state_machine::DroppedDatabases;
 use crate::application::ingest_metadata::{
     IngestCardinalityLimits, IngestSchemaCache, prepare_batch_metadata,
 };
@@ -36,6 +37,8 @@ struct ApplyJob {
     body: Bytes,
     origin_node_id: u64,
     version: u64,
+    applied_index: u64,
+    dropped: DroppedDatabases,
     done: oneshot::Sender<Result<u64, String>>,
 }
 
@@ -169,6 +172,8 @@ impl ReplicationApplyQueue {
                         &job.body,
                         job.origin_node_id,
                         job.version,
+                        job.applied_index,
+                        &job.dropped,
                         &apply_ctx,
                         &sc,
                     )
@@ -224,6 +229,8 @@ impl ReplicationApplyQueue {
         body: Bytes,
         origin_node_id: u64,
         version: u64,
+        applied_index: u64,
+        dropped: DroppedDatabases,
     ) -> Result<oneshot::Receiver<Result<u64, String>>, ReplicationApplyError> {
         let (done, out) = oneshot::channel();
         let job = ApplyJob {
@@ -233,6 +240,8 @@ impl ReplicationApplyQueue {
             body,
             origin_node_id,
             version,
+            applied_index,
+            dropped,
             done,
         };
         match self.tx.try_send(job) {
@@ -291,6 +300,8 @@ async fn apply_batch(
     body: &[u8],
     origin_node_id: u64,
     version: u64,
+    applied_index: u64,
+    dropped: &DroppedDatabases,
     ctx: &ApplyContext,
     schema_cache: &IngestSchemaCache,
 ) -> Result<u64, HyperbytedbError> {
@@ -303,8 +314,21 @@ async fn apply_batch(
     verify_replication_peer(ctx, origin_node_id).await?;
 
     let t0 = std::time::Instant::now();
-    let points = parse_line_body_to_points_limited(body, precision, ctx.max_points_per_request)?;
+    let mut points =
+        parse_line_body_to_points_limited(body, precision, ctx.max_points_per_request)?;
     histogram!("hyperbytedb_replication_apply_parse_seconds").record(t0.elapsed().as_secs_f64());
+    // A DROP MEASUREMENT applied here after the origin took this write purged
+    // it at the origin; storing it would bring the measurement back.
+    if dropped.has_measurement_drops() {
+        points.retain(|p| {
+            !dropped.measurement_dropped_after(
+                database,
+                retention_policy,
+                &p.measurement,
+                applied_index,
+            )
+        });
+    }
     if points.is_empty() {
         return wal.last_sequence().await;
     }
@@ -366,4 +390,69 @@ async fn apply_batch(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::metadata::rocksdb_meta::RocksDbMetadata;
+    use crate::adapters::wal::rocksdb_wal::RocksDbWal;
+
+    /// A write the origin took before a DROP MEASUREMENT, delivered after this
+    /// node applied the drop, is not stored; its batch's other measurements,
+    /// and writes taken after the drop, are.
+    #[tokio::test]
+    async fn late_write_for_a_dropped_measurement_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata: Arc<dyn crate::ports::metadata::MetadataPort> =
+            Arc::new(RocksDbMetadata::open(dir.path().join("meta")).unwrap());
+        let wal: Arc<dyn WalPort> = Arc::new(RocksDbWal::open(dir.path().join("wal")).unwrap());
+        metadata.create_database("db").await.unwrap();
+        let queue = ReplicationApplyQueue::with_defaults(metadata, wal.clone());
+
+        let dropped = DroppedDatabases::default();
+        dropped.record_measurement("db", "autogen", "cpu", 10);
+
+        let send = |body: &'static str, applied_index: u64| {
+            let rx = queue
+                .try_enqueue(
+                    "db".into(),
+                    "autogen".into(),
+                    None,
+                    Bytes::from_static(body.as_bytes()),
+                    2,
+                    0,
+                    applied_index,
+                    dropped.clone(),
+                )
+                .ok()
+                .unwrap();
+            async move { rx.await.unwrap().unwrap() }
+        };
+        let stored = || async {
+            wal.read_from(0)
+                .await
+                .unwrap()
+                .into_iter()
+                .flat_map(|(_, e)| e.points)
+                .map(|p| (p.measurement, p.timestamp))
+                .collect::<Vec<_>>()
+        };
+
+        send("cpu v=1 1\nmem v=1 2", 9).await;
+        assert_eq!(stored().await, vec![("mem".to_string(), 2)]);
+
+        send("cpu v=1 3", 10).await;
+        send("cpu v=1 4", 0).await;
+        let mut got = stored().await;
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("cpu".to_string(), 3),
+                ("cpu".to_string(), 4),
+                ("mem".to_string(), 2)
+            ]
+        );
+    }
 }
