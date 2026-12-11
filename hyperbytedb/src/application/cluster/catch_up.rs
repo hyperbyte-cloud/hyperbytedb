@@ -10,11 +10,11 @@
 //! is out share the next one.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use openraft::ServerState;
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::error::HyperbytedbError;
@@ -32,18 +32,43 @@ pub struct ReadIndex {
 }
 
 /// One finished request for the read index.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Round {
     number: u64,
     result: Result<Option<u64>, String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CatchUpGate {
     /// Requests for the read index started so far.
     started: AtomicU64,
-    /// The last one finished. Held while a request is out.
-    last: Mutex<Option<Round>>,
+    /// Whether a request is out. Its starter clears it, even if cancelled.
+    in_flight: AtomicBool,
+    /// The last request finished. Every waiter wakes when it changes: a lock
+    /// handed to waiters one at a time queued every write behind the slowest
+    /// to be scheduled, and halved cluster write throughput.
+    done: watch::Sender<Option<Round>>,
+}
+
+impl Default for CatchUpGate {
+    fn default() -> Self {
+        Self {
+            started: AtomicU64::new(0),
+            in_flight: AtomicBool::new(false),
+            done: watch::Sender::new(None),
+        }
+    }
+}
+
+/// Clears [`CatchUpGate::in_flight`] and wakes the waiters, also when the
+/// request's starter is cancelled, so that one of them starts the next.
+struct InFlight<'a>(&'a CatchUpGate);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.store(false, Ordering::SeqCst);
+        self.0.done.send_modify(|_| {});
+    }
 }
 
 impl CatchUpGate {
@@ -78,21 +103,42 @@ impl CatchUpGate {
         fetch: impl Future<Output = Result<Option<u64>, String>>,
     ) -> Result<Option<u64>, String> {
         let seen = self.started.load(Ordering::SeqCst);
-        let mut last = self.last.lock().await;
-        if let Some(round) = last.as_ref()
-            && round.number > seen
-        {
-            return round.result.clone();
+        let mut done = self.done.subscribe();
+        let mut fetch = Some(fetch);
+        loop {
+            if let Some(round) = done.borrow_and_update().as_ref()
+                && round.number > seen
+            {
+                return round.result.clone();
+            }
+            if self
+                .in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let _in_flight = InFlight(self);
+                // A round may have finished since the check above.
+                if let Some(round) = self.done.borrow().as_ref()
+                    && round.number > seen
+                {
+                    return round.result.clone();
+                }
+                let Some(fetch) = fetch.take() else {
+                    return Err("read index requested twice".to_string());
+                };
+                let number = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+                let result = tokio::time::timeout(TIMEOUT, fetch)
+                    .await
+                    .unwrap_or_else(|_| Err("timed out asking the leader".to_string()));
+                self.done.send_replace(Some(Round {
+                    number,
+                    result: result.clone(),
+                }));
+                return result;
+            }
+            // The sender lives as long as `self`.
+            let _ = done.changed().await;
         }
-        let number = self.started.fetch_add(1, Ordering::SeqCst) + 1;
-        let result = tokio::time::timeout(TIMEOUT, fetch)
-            .await
-            .unwrap_or_else(|_| Err("timed out asking the leader".to_string()));
-        *last = Some(Round {
-            number,
-            result: result.clone(),
-        });
-        result
     }
 }
 
@@ -212,6 +258,74 @@ mod tests {
         assert_ne!(answers[0], 1);
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
         assert_eq!(gate.started.load(Ordering::SeqCst), 2);
+    }
+
+    /// A waiter that is not scheduled again must not hold up the others: under
+    /// write load the runtime is busy, and a lock handed to waiters one at a
+    /// time stalled every write behind the slowest to be polled.
+    #[tokio::test]
+    async fn an_unscheduled_waiter_does_not_hold_up_the_others() {
+        let gate = Arc::new(CatchUpGate::default());
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let first = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gate.shared_read_index(async {
+                    held.await.unwrap();
+                    Ok(Some(1))
+                })
+                .await
+            }
+        });
+        while gate_started(&gate) == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Arrives during round 1, is polled once, then never again.
+        let mut stalled = Box::pin(gate.shared_read_index(async { Ok(Some(7)) }));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        let other = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.shared_read_index(async { Ok(Some(2)) }).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), Ok(Some(1)));
+
+        let got = tokio::time::timeout(Duration::from_secs(1), other).await;
+        assert_eq!(
+            got.expect("held up by the stalled waiter").unwrap(),
+            Ok(Some(2))
+        );
+        drop(stalled);
+    }
+
+    /// A caller cancelled while its round is out (a client that disconnects)
+    /// must not leave the gate waiting on a round that will never finish.
+    #[tokio::test]
+    async fn a_cancelled_round_does_not_wedge_the_gate() {
+        let gate = Arc::new(CatchUpGate::default());
+        let wedged = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.shared_read_index(std::future::pending()).await }
+        });
+        while gate_started(&gate) == 0 {
+            tokio::task::yield_now().await;
+        }
+        wedged.abort();
+        let _ = wedged.await;
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.shared_read_index(async { Ok(Some(3)) }),
+        )
+        .await;
+        assert_eq!(got.expect("gate wedged"), Ok(Some(3)));
+    }
+
+    fn gate_started(gate: &CatchUpGate) -> u64 {
+        gate.started.load(Ordering::SeqCst)
     }
 
     #[tokio::test]
