@@ -207,6 +207,8 @@ pub async fn handle_replicate_write(
         body,
         origin_node_id,
         version,
+        applied_index,
+        state.dropped_databases.clone(),
     ) {
         Ok(rx) => rx,
         Err(ReplicationApplyError::QueueFull) => {
@@ -295,6 +297,9 @@ struct ReplicateApplyGroup {
     retention_policy: String,
     precision: Option<String>,
     version: u64,
+    /// The newest of its parts' indexes: a point is dropped only when a drop
+    /// covers even that, so a part is never refused for a drop it followed.
+    applied_index: u64,
     parts: Vec<usize>,
     body: Vec<u8>,
 }
@@ -340,6 +345,7 @@ fn group_replicate_parts(
                 // serves both encodings.
                 g.body.push(b'\n');
                 g.body.extend_from_slice(&part.body);
+                g.applied_index = g.applied_index.max(part.applied_index);
                 g.parts.push(i);
             }
             None => groups.push(ReplicateApplyGroup {
@@ -347,6 +353,7 @@ fn group_replicate_parts(
                 retention_policy: part.retention_policy,
                 precision: part.precision,
                 version: part.version,
+                applied_index: part.applied_index,
                 parts: vec![i],
                 body: part.body,
             }),
@@ -432,6 +439,8 @@ pub async fn handle_replicate_batch(
             Bytes::from(g.body),
             req.origin_node,
             g.version,
+            g.applied_index,
+            state.dropped_databases.clone(),
         ) {
             Ok(_) => continue,
             Err(ReplicationApplyError::QueueFull) => {

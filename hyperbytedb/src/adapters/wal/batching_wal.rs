@@ -324,6 +324,17 @@ impl WalPort for BatchingWal {
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
         self.inner.purge_database(database).await
     }
+
+    async fn purge_measurement(
+        &self,
+        database: &str,
+        retention_policy: &str,
+        measurement: &str,
+    ) -> Result<(), HyperbytedbError> {
+        self.inner
+            .purge_measurement(database, retention_policy, measurement)
+            .await
+    }
 }
 
 #[cfg(test)]
