@@ -23,3 +23,4 @@
 3000000106 I10 QueryMismatch
 3000000149 I10 QueryMismatch
 3000000046 I4 SchemaMismatch
+3000000006 I6 Resurrected
