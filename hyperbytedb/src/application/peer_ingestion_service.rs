@@ -460,6 +460,13 @@ impl PeerIngestionService {
         forward: &std::collections::HashMap<u64, Vec<crate::domain::point::Point>>,
         results: &mut [(u64, Result<(), HyperbytedbError>)],
     ) {
+        // `sync_quorum` promises a 2xx means a majority of each region's
+        // replicas hold the write. A held forward is in the coordinator's
+        // queue and at most the primary's WAL, so reporting it as success
+        // breaks that promise; let the failure reach the client instead.
+        if self.replication.mode == ReplicationMode::SyncQuorum {
+            return;
+        }
         let Some(queue) = self.forward_queue.as_ref() else {
             return;
         };
