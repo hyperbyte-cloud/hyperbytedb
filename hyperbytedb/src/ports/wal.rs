@@ -105,6 +105,20 @@ pub trait WalPort: Send + Sync {
         Ok(())
     }
 
+    /// Remove every unflushed point of one measurement (`DROP MEASUREMENT`)
+    /// from the durable WAL and the prepared-slot cache, so a flush after the
+    /// drop does not create the table again. Other measurements in the same
+    /// entries stay.
+    async fn purge_measurement(
+        &self,
+        database: &str,
+        retention_policy: &str,
+        measurement: &str,
+    ) -> Result<(), HyperbytedbError> {
+        let _ = (database, retention_policy, measurement);
+        Ok(())
+    }
+
     /// Flush (fsync) the RocksDB WAL to physical media.
     /// Default no-op for non-RocksDB implementations.
     async fn flush_wal(&self) -> Result<(), HyperbytedbError> {

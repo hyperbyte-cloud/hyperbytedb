@@ -248,6 +248,22 @@ fn persist_full_map(db: &DB, map: &ShardMap) -> Result<(), HyperbytedbError> {
         .map_err(|e| HyperbytedbError::Storage(e.to_string().into()))
 }
 
+/// Persist only the global counters (`map_version`, `next_region_id`).
+fn persist_meta(db: &DB, map: &ShardMap) -> Result<(), HyperbytedbError> {
+    let meta = serde_json::to_vec(&PersistedShardMapMeta {
+        map_version: map.map_version,
+        next_region_id: map.next_region_id,
+    })
+    .map_err(|e| {
+        HyperbytedbError::ShardMap(crate::error::ChainedError::with_context(
+            "shard map meta serialize",
+            e,
+        ))
+    })?;
+    db.put(META_KEY, meta)
+        .map_err(|e| HyperbytedbError::Storage(e.to_string().into()))
+}
+
 /// Atomically persist the global counters plus the one space an op touched.
 fn persist_space(
     db: &DB,
@@ -367,6 +383,11 @@ impl ShardMapPort for RocksDbShardMap {
         for key in &changed {
             persist_space(&self.db, &map, key)?;
         }
+        // Every op moves `map_version`; one that touched no space still has
+        // to put it on disk, since Raft will not redeliver it after a restart.
+        if changed.is_empty() {
+            persist_meta(&self.db, &map)?;
+        }
         *self.cache.write() = Arc::new(map.clone());
         Ok(map)
     }
@@ -452,6 +473,37 @@ mod tests {
         let map = reopened.snapshot().await.unwrap();
         assert!(map.space("db", "rp", "cpu").is_some());
         assert_eq!(map.next_region_id, 2);
+    }
+
+    /// An op that touches no space still moves `map_version`, and Raft will
+    /// not redeliver it after a restart: the version has to be on disk, or a
+    /// reopened node reports an older map than it served (seed 2000000711).
+    #[tokio::test]
+    async fn an_op_that_changes_no_space_persists_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let before_restart = {
+            let sm = RocksDbShardMap::open(dir.path(), true).unwrap();
+            sm.apply_op(ShardMapOp::BootstrapMeasurement {
+                key: MeasurementKey::new("db", "rp", "cpu"),
+                region: region(1, 0, u64::MAX),
+            })
+            .await
+            .unwrap();
+            sm.apply_op(ShardMapOp::DropSpace {
+                db: "other".into(),
+                rp: None,
+                measurement: None,
+            })
+            .await
+            .unwrap()
+            .map_version
+        };
+
+        let reopened = RocksDbShardMap::open(dir.path(), true).unwrap();
+        let map = reopened.snapshot().await.unwrap();
+        assert_eq!(before_restart, 2);
+        assert_eq!(map.map_version, before_restart);
+        assert!(map.space("db", "rp", "cpu").is_some());
     }
 
     #[tokio::test]

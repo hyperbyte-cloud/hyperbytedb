@@ -789,6 +789,69 @@ impl WalPort for RocksDbWal {
             ))
         })?
     }
+    async fn purge_measurement(
+        &self,
+        database: &str,
+        retention_policy: &str,
+        measurement: &str,
+    ) -> Result<(), HyperbytedbError> {
+        self.arrow_cache
+            .purge_measurement(database, retention_policy, measurement);
+        let db = self.db.clone();
+        let wal_format = self.wal_format;
+        let database = database.to_string();
+        let retention_policy = retention_policy.to_string();
+        let measurement = measurement.to_string();
+        tokio::task::spawn_blocking(move || {
+            let wal_cf = db
+                .cf_handle(WAL_CF)
+                .ok_or_else(|| HyperbytedbError::Wal("wal column family not found".into()))?;
+
+            let mut batch = WriteBatch::default();
+            let iter = db.iterator_cf_opt(
+                &wal_cf,
+                rocksdb::ReadOptions::default(),
+                IteratorMode::Start,
+            );
+            for item in iter {
+                let (key, value) = item.map_err(|e| {
+                    HyperbytedbError::Wal(crate::error::ChainedError::from_error(e))
+                })?;
+                if key.len() != 8 {
+                    continue;
+                }
+                let (slot, mut entry) = wal_ipc::decode_wal_value(wal_format, &value)?;
+                if entry.database != database || entry.retention_policy != retention_policy {
+                    continue;
+                }
+                let before = entry.points.len();
+                entry.points.retain(|p| p.measurement != measurement);
+                let slot = slot.map(|mut s| {
+                    s.measurements.retain(|m| m.measurement != measurement);
+                    s
+                });
+                let slot_changed = slot.is_some() && entry.points.len() != before;
+                if entry.points.len() == before && !slot_changed {
+                    continue;
+                }
+                let bytes = wal_ipc::encode_wal_value(wal_format, slot.as_ref(), &entry)?;
+                batch.put_cf(&wal_cf, key, bytes);
+            }
+            if !batch.is_empty() {
+                db.write(batch).map_err(|e| {
+                    HyperbytedbError::Wal(crate::error::ChainedError::from_error(e))
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            HyperbytedbError::Wal(crate::error::ChainedError::with_context(
+                "WAL purge task panicked",
+                e,
+            ))
+        })?
+    }
 }
 
 #[cfg(test)]
