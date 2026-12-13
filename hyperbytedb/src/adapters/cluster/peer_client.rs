@@ -31,6 +31,9 @@ pub struct PeerClient {
     hinted_handoff: Option<Arc<HintedHandoff>>,
     /// Set once Raft has started; see [`Self::set_raft`].
     raft: OnceLock<HyperbytedbRaft>,
+    /// The measurement drops this node's Raft has applied, for filtering
+    /// writes held across a drop. Set with the Raft handle.
+    dropped: OnceLock<crate::adapters::cluster::raft::state_machine::DroppedDatabases>,
     /// One client per HTTP/2 connection to keep to each peer: each has its
     /// own pool, so each holds its own connection.
     clients: Vec<PeerHttpClient>,
@@ -156,6 +159,7 @@ impl PeerClient {
             replication_log,
             hinted_handoff: None,
             raft: OnceLock::new(),
+            dropped: OnceLock::new(),
             clients: vec![client],
             cluster_auth,
             next_client: std::sync::atomic::AtomicUsize::new(0),
@@ -185,11 +189,34 @@ impl PeerClient {
 
     /// The Raft index this node has applied, 0 without Raft. A write being
     /// replicated follows every schema change up to it.
-    fn applied_index(&self) -> u64 {
+    pub fn applied_index(&self) -> u64 {
         self.raft
             .get()
             .and_then(|r| r.metrics().borrow().last_applied)
             .map_or(0, |id| id.index)
+    }
+
+    /// Share the applied-drop record with writes this node holds for later.
+    pub fn set_dropped(
+        &self,
+        dropped: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    ) {
+        let _ = self.dropped.set(dropped);
+    }
+
+    /// Whether `measurement` was dropped after a write this node accepted at
+    /// `applied_index`. False without a record or for index 0 (unknown).
+    #[must_use]
+    pub fn measurement_dropped_after(
+        &self,
+        database: &str,
+        rp: &str,
+        measurement: &str,
+        applied_index: u64,
+    ) -> bool {
+        self.dropped
+            .get()
+            .is_some_and(|d| d.measurement_dropped_after(database, rp, measurement, applied_index))
     }
 
     pub fn membership(&self) -> &SharedMembership {
