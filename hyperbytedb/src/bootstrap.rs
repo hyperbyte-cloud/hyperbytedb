@@ -607,6 +607,21 @@ pub async fn build_services_with(
         );
     }
 
+    // Sharded nodes store a schema only from rows that land on them, so new
+    // keys are shared with every peer (see `schema_gossip`).
+    let schema_gossip = match peer_client.as_ref() {
+        Some(pc) if config.sharding.enabled => {
+            let gossip = crate::adapters::cluster::schema_gossip::SchemaGossip::new(
+                config.cluster.node_id,
+                pc.membership().clone(),
+                pc.http_client().clone(),
+            );
+            metadata.set_schema_listener(Arc::new(gossip.clone()));
+            Some(gossip)
+        }
+        _ => None,
+    };
+
     let app_state = AppState {
         ingestion: ingestion_service,
         query: query_service,
@@ -645,6 +660,7 @@ pub async fn build_services_with(
         wal_batcher_alive,
         disk_read_only: disk_read_only.clone(),
         sharding_enabled: config.sharding.enabled,
+        schema_gossip,
         shard_map: Some(shard_map),
         shard_location_cache,
         shard_routing,

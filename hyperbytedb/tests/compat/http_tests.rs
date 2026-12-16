@@ -146,6 +146,7 @@ impl HttpTestContext {
             wal_batcher_alive: None,
             disk_read_only: None,
             sharding_enabled: false,
+            schema_gossip: None,
             shard_map: None,
             shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
             shard_routing: None,

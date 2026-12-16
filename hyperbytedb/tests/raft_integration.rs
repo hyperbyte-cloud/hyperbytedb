@@ -216,6 +216,7 @@ async fn start_cluster_node_with_listener(
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -537,6 +538,7 @@ async fn test_cluster_endpoints_without_peers() {
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,

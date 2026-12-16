@@ -134,6 +134,7 @@ fn setup(dir: &tempfile::TempDir) -> (Arc<AppState>, Arc<FlushServiceImpl>) {
         shard_write_admission: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -236,6 +237,7 @@ async fn test_auth_blocks_unauthenticated() {
         shard_write_admission: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -367,6 +369,7 @@ async fn test_cardinality_limit() {
         shard_write_admission: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -533,6 +536,7 @@ async fn test_metrics_endpoint() {
         shard_write_admission: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -887,6 +891,7 @@ async fn admission_app(permits: usize) -> (tempfile::TempDir, Arc<AppState>) {
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -1062,6 +1067,7 @@ async fn test_rate_limiter_refills_and_denies() {
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -1236,6 +1242,7 @@ async fn test_cross_database_on_clause_requires_authorization() {
         shard_write_admission: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,

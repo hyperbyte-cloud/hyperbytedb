@@ -721,6 +721,60 @@ pub async fn handle_sync_manifest(State(state): State<Arc<AppState>>) -> impl In
     }
 }
 
+/// A peer's measurement schema with a key it learned
+/// (`adapters::cluster::schema_gossip`). It is merged into this node's schema
+/// and the chDB table gets the columns, so a query this node coordinates names
+/// every field the cluster stores, not only those of rows that landed here.
+pub async fn handle_schema_announcement(
+    State(state): State<Arc<AppState>>,
+    Json(announcement): Json<crate::domain::cluster::sync::SchemaAnnouncement>,
+) -> impl IntoResponse {
+    match apply_schema_announcement(&state, &announcement).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_schema_announcement(
+    state: &AppState,
+    announcement: &crate::domain::cluster::sync::SchemaAnnouncement,
+) -> Result<(), crate::error::HyperbytedbError> {
+    let (db, rp) = (&announcement.database, &announcement.retention_policy);
+    let incoming = &announcement.measurement;
+    // Known first: storing it below must not send it on again.
+    if let Some(gossip) = &state.schema_gossip {
+        gossip.mark_known(db, rp, incoming);
+    }
+    if state.metadata.get_database(db).await?.is_none() {
+        // Not created here yet; the schema comes with the next metadata sync.
+        return Ok(());
+    }
+    let mut merged = match state
+        .metadata
+        .get_measurement(db, rp, &incoming.name)
+        .await?
+    {
+        Some(local) => local,
+        None => crate::domain::measurement::MeasurementMeta {
+            name: incoming.name.clone(),
+            materialized: incoming.materialized,
+            materialized_rp: incoming.materialized_rp.clone(),
+            ..Default::default()
+        },
+    };
+    if merged.merge_schema(incoming) {
+        state.metadata.register_measurement(db, rp, &merged).await?;
+    }
+    state
+        .points_sink
+        .ensure_measurement_schema(db, rp, &merged)
+        .await
+}
+
 /// Stream the full metadata snapshot as JSON.
 pub async fn handle_sync_metadata(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // Read before the entries: they then reflect at least this index, which

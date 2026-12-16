@@ -126,6 +126,8 @@ pub struct AppState {
     /// Set when `[disk] enabled`; `true` when free space is below readonly threshold.
     pub disk_read_only: Option<Arc<AtomicBool>>,
     pub sharding_enabled: bool,
+    /// Shares new measurement keys with peers (sharded clusters only).
+    pub schema_gossip: Option<Arc<crate::adapters::cluster::schema_gossip::SchemaGossip>>,
     pub shard_map: Option<Arc<dyn ShardMapPort>>,
     pub shard_location_cache: Arc<ShardLocationCache>,
     pub shard_routing: Option<Arc<ShardRoutingContext>>,
@@ -289,6 +291,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
         if state.sharding_enabled {
             cluster_router = cluster_router
+                .route(
+                    "/internal/schema",
+                    post(peer_handlers::handle_schema_announcement),
+                )
                 .route(
                     "/internal/shard/bootstrap",
                     post(shard_handlers::handle_shard_bootstrap),
