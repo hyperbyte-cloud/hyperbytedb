@@ -241,15 +241,15 @@ async fn apply_schema_mutation_inner(
             if let Some(wal) = wal {
                 wal.purge_measurement(&database, &rp, &name).await?;
             }
-            if let Some(sink) = points_sink {
-                if let Err(e) = sink.drop_measurement(&database, &rp, &name).await {
-                    tracing::warn!(
-                        db = %database,
-                        measurement = %name,
-                        error = %e,
-                        "failed to drop chDB native table for replicated DROP MEASUREMENT"
-                    );
-                }
+            if let Some(sink) = points_sink
+                && let Err(e) = sink.drop_measurement(&database, &rp, &name).await
+            {
+                tracing::warn!(
+                    db = %database,
+                    measurement = %name,
+                    error = %e,
+                    "failed to drop chDB native table for replicated DROP MEASUREMENT"
+                );
             }
             Ok(())
         }

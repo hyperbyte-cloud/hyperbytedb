@@ -444,14 +444,19 @@ impl SyncClient {
                 let db = parts[1];
                 let rp = parts[2];
                 let meas = parts[3];
+                let id = parts[4];
                 let predicate = std::str::from_utf8(&entry.value).map_err(|e| {
                     HyperbytedbError::Metadata(
                         format!("invalid UTF-8 in tombstone value for {db}/{rp}/{meas}: {e}")
                             .into(),
                     )
                 })?;
+                // Under the peer's id: a resync then overwrites the tombstone
+                // instead of adding a copy. Copies doubled with every sync
+                // between two nodes, and every copy is a predicate the
+                // query engine splices into each query on the measurement.
                 self.metadata
-                    .store_tombstone(db, rp, meas, predicate)
+                    .import_tombstone(db, rp, meas, id, predicate)
                     .await?;
             }
         } else if entry.key.starts_with("cq:") {
