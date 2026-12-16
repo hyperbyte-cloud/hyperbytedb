@@ -71,36 +71,145 @@ pub async fn apply_transfer_push(
         .filter(|b| !b.is_empty())
         .ok_or_else(|| HyperbytedbError::ShardMap("transfer push missing body".into()))?;
 
-    let points = parse_line_body_to_points_limited(body, None, max_points)?;
-    let filtered: Vec<_> = points
+    let rows = decode_transfer_body(body, max_points)?;
+    let (versions, points): (Vec<u64>, Vec<Point>) = rows
         .into_iter()
-        .filter(|p| {
+        .filter(|(_, p)| {
             let sid = series_id_for_point(p);
             sid >= req.start && sid < req.end
         })
-        .collect();
+        .unzip();
 
-    let applied = filtered.len() as u64;
-    if filtered.is_empty() {
+    let applied = points.len() as u64;
+    if points.is_empty() {
         return Ok(0);
     }
 
     let limits = IngestCardinalityLimits::unlimited();
-    prepare_batch_metadata(metadata, &req.db, &req.rp, &filtered, &limits, None).await?;
+    prepare_batch_metadata(metadata, &req.db, &req.rp, &points, &limits, None).await?;
 
-    append_points_with_prepared(
-        wal.as_ref(),
-        sink,
-        &req.db,
-        &req.rp,
-        filtered,
-        req.source_node_id,
-        max_points,
-        0,
-    )
-    .await?;
+    // Each run of consecutive versions is one WAL entry stored under its own
+    // version, so a row keeps the `ingest_seq` it has on the node it came
+    // from. Stamping the whole push with a new version made a stale row
+    // outrank a newer write that replication had already delivered here.
+    let mut run: Vec<Point> = Vec::new();
+    let mut run_version = 0u64;
+    let mut prev = 0u64;
+    for (v, p) in versions.into_iter().zip(points) {
+        let continues = !run.is_empty() && v == prev.wrapping_add(1) && v != 0;
+        let unversioned_run = !run.is_empty() && v == 0 && prev == 0;
+        if !run.is_empty() && !continues && !unversioned_run {
+            append_points_with_prepared(
+                wal.as_ref(),
+                sink,
+                &req.db,
+                &req.rp,
+                std::mem::take(&mut run),
+                req.source_node_id,
+                max_points,
+                run_version,
+            )
+            .await?;
+        }
+        if run.is_empty() {
+            run_version = v;
+        }
+        run.push(p);
+        prev = v;
+    }
+    if !run.is_empty() {
+        append_points_with_prepared(
+            wal.as_ref(),
+            sink,
+            &req.db,
+            &req.rp,
+            run,
+            req.source_node_id,
+            max_points,
+            run_version,
+        )
+        .await?;
+    }
 
     Ok(applied)
+}
+
+/// First line of a push body whose rows carry versions. It is a line
+/// protocol comment, so a node that predates it skips it and stores the rows
+/// as before (each under a fresh version).
+const VERSIONS_LINE: &str = "#hb-versions";
+
+/// Encode a chunk of `(version, point)` rows for a transfer push. A version is
+/// the `ingest_seq` the row has where it is exported from (0: none known).
+/// The rows are plain line protocol, sorted by version, after one comment
+/// line of `first:count` runs: row `i` of a run has version `first + i`, or 0
+/// for a run with `first` 0. Without any version the comment is left out.
+fn encode_versioned_body(mut rows: Vec<(u64, Point)>) -> Result<Vec<u8>, HyperbytedbError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    rows.sort_by_key(|(v, _)| *v);
+    let mut runs: Vec<(u64, u32)> = Vec::new();
+    for (i, (v, _)) in rows.iter().enumerate() {
+        let extends = runs.last().is_some_and(|&(first, count)| {
+            let prev = rows[i - 1].0;
+            if first == 0 {
+                *v == 0
+            } else {
+                *v == prev + 1 && count < u32::MAX
+            }
+        });
+        match runs.last_mut() {
+            Some((_, count)) if extends => *count += 1,
+            _ => runs.push((*v, 1)),
+        }
+    }
+    let points: Vec<Point> = rows.into_iter().map(|(_, p)| p).collect();
+    let body = encode_points_to_line_protocol(&points, Precision::Nanosecond)?;
+    if runs.iter().all(|&(first, _)| first == 0) {
+        return Ok(body);
+    }
+    let mut out = String::from(VERSIONS_LINE);
+    for (first, count) in runs {
+        out.push_str(&format!(" {first}:{count}"));
+    }
+    out.push('\n');
+    let mut out = out.into_bytes();
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Inverse of [`encode_versioned_body`]. A body without the versions line (a
+/// push from a node that predates it) gives every row version 0.
+fn decode_transfer_body(
+    body: &[u8],
+    max_points: usize,
+) -> Result<Vec<(u64, Point)>, HyperbytedbError> {
+    let bad = |what: &str| HyperbytedbError::ShardMap(format!("transfer body: {what}").into());
+    let Some(rest) = body.strip_prefix(VERSIONS_LINE.as_bytes()) else {
+        let points = parse_line_body_to_points_limited(body, None, max_points)?;
+        return Ok(points.into_iter().map(|p| (0, p)).collect());
+    };
+    let newline = rest
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| bad("versions line without rows"))?;
+    let header = std::str::from_utf8(&rest[..newline]).map_err(|_| bad("versions line"))?;
+    let mut versions: Vec<u64> = Vec::new();
+    for run in header.split_ascii_whitespace() {
+        let (first, count) = run.split_once(':').ok_or_else(|| bad("version run"))?;
+        let first: u64 = first.parse().map_err(|_| bad("version run"))?;
+        let count: usize = count.parse().map_err(|_| bad("version run"))?;
+        if max_points > 0 && versions.len() + count > max_points {
+            return Err(bad("more points than one request may carry"));
+        }
+        versions.extend((0..count as u64).map(|i| if first == 0 { 0 } else { first + i }));
+    }
+    let points = parse_line_body_to_points_limited(&rest[newline + 1..], None, max_points)?;
+    if points.len() != versions.len() {
+        return Err(bad("versions line and rows differ in number"));
+    }
+    Ok(versions.into_iter().zip(points).collect())
 }
 
 pub async fn apply_transfer(
@@ -191,7 +300,7 @@ pub async fn export_region_points_from_wal_chunked(
     skip_wal_through: u64,
 ) -> Result<(Vec<u8>, usize, WalExportCursor), HyperbytedbError> {
     let max_points = max_points.max(1);
-    let mut points: Vec<Point> = Vec::new();
+    let mut points: Vec<(u64, Point)> = Vec::new();
     let mut next = cursor;
 
     loop {
@@ -200,7 +309,8 @@ pub async fn export_region_points_from_wal_chunked(
             .await?;
         // Only an empty page is the log tail; reads stop early to bound memory.
         if page.is_empty() {
-            return Ok((encode_wal_chunk(&points)?, points.len(), next));
+            let count = points.len();
+            return Ok((encode_versioned_body(points)?, count, next));
         }
         let page_start = next;
 
@@ -228,7 +338,8 @@ pub async fn export_region_points_from_wal_chunked(
                 0
             };
             let mut consumed_here = 0usize;
-            for p in entry.points.into_iter() {
+            let entry_version = entry.version;
+            for (index, p) in entry.points.into_iter().enumerate() {
                 if p.measurement != key.measurement {
                     continue;
                 }
@@ -241,13 +352,20 @@ pub async fn export_region_points_from_wal_chunked(
                     consumed_here += 1;
                     continue;
                 }
-                points.push(p);
+                // Row `index` of a versioned entry is stored as `version + index`.
+                let version = if entry_version == 0 {
+                    0
+                } else {
+                    entry_version + index as u64
+                };
+                points.push((version, p));
                 consumed_here += 1;
                 if points.len() >= max_points {
                     // Split mid-entry: resume inside this same entry.
+                    let count = points.len();
                     return Ok((
-                        encode_wal_chunk(&points)?,
-                        points.len(),
+                        encode_versioned_body(points)?,
+                        count,
                         WalExportCursor {
                             from_seq: seq,
                             skip_points_in_head_entry: consumed_here,
@@ -271,13 +389,6 @@ pub async fn export_region_points_from_wal_chunked(
             ));
         }
     }
-}
-
-fn encode_wal_chunk(points: &[Point]) -> Result<Vec<u8>, HyperbytedbError> {
-    if points.is_empty() {
-        return Ok(Vec::new());
-    }
-    encode_points_to_line_protocol(points, Precision::Nanosecond)
 }
 
 /// Export the next chunk of flushed chDB rows for `[region.start, region.end)`.
@@ -510,6 +621,11 @@ pub async fn export_region_points_from_chdb(
             }
         }
 
+        let version = match obj.get("ingest_seq") {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::String(v)) => v.parse().unwrap_or(0),
+            _ => 0,
+        };
         let mut fields = BTreeMap::new();
         for field in &mapping.field_names {
             let phys = field_column_name(field);
@@ -524,23 +640,23 @@ pub async fn export_region_points_from_chdb(
             continue;
         }
 
-        points.push(Point {
-            measurement: key.measurement.clone(),
-            tags,
-            fields,
-            timestamp,
-            series_id_cache: Default::default(),
-        });
+        points.push((
+            version,
+            Point {
+                measurement: key.measurement.clone(),
+                tags,
+                fields,
+                timestamp,
+                series_id_cache: Default::default(),
+            },
+        ));
     }
 
-    let body = if points.is_empty() {
-        Vec::new()
-    } else {
-        encode_points_to_line_protocol(&points, Precision::Nanosecond)?
-    };
+    let count = points.len();
+    let body = encode_versioned_body(points)?;
     Ok(ExportChunk {
         body,
-        points: points.len(),
+        points: count,
         rows,
         next,
     })
@@ -1210,6 +1326,62 @@ pub async fn run_region_transfer(
 #[cfg(all(test, not(madsim)))]
 mod tests {
 
+    fn versioned_point(i: i64) -> Point {
+        Point {
+            measurement: "cpu".into(),
+            tags: [("host".to_string(), "h0".to_string())].into(),
+            fields: [(
+                "v".to_string(),
+                crate::domain::point::FieldValue::Float(i as f64),
+            )]
+            .into(),
+            timestamp: (i + 1) * 1_000_000_000,
+            series_id_cache: Default::default(),
+        }
+    }
+
+    /// Rows keep their versions through a push: runs of consecutive
+    /// versions, a lone version and unversioned rows.
+    #[test]
+    fn a_push_body_keeps_each_rows_version() {
+        let rows: Vec<(u64, Point)> = [(0, 0), (7, 1), (8, 2), (9, 3), (20, 4), (0, 5)]
+            .into_iter()
+            .map(|(v, i)| (v, versioned_point(i)))
+            .collect();
+        let body = encode_versioned_body(rows).unwrap();
+        assert!(body.starts_with(b"#hb-versions 0:2 7:3 20:1\n"));
+        let mut got: Vec<(u64, f64)> = decode_transfer_body(&body, 0)
+            .unwrap()
+            .into_iter()
+            .map(|(v, p)| match p.fields["v"] {
+                crate::domain::point::FieldValue::Float(f) => (v, f),
+                _ => unreachable!(),
+            })
+            .collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            got,
+            vec![(0, 0.0), (0, 5.0), (7, 1.0), (8, 2.0), (9, 3.0), (20, 4.0)]
+        );
+    }
+
+    /// A node that predates versioned pushes parses the same body as plain
+    /// line protocol: the versions line is a comment, and every row arrives.
+    #[test]
+    fn a_node_without_versions_still_reads_every_row() {
+        let rows: Vec<(u64, Point)> = (0..5)
+            .map(|i| (100 + i as u64, versioned_point(i)))
+            .collect();
+        let body = encode_versioned_body(rows).unwrap();
+        assert!(body.starts_with(b"#hb-versions"));
+        let points = parse_line_body_to_points_limited(&body, None, 0).unwrap();
+        assert_eq!(points.len(), 5);
+        // An unversioned push is plain line protocol, as before.
+        let plain = encode_versioned_body(vec![(0, versioned_point(1))]).unwrap();
+        assert!(!plain.starts_with(b"#"));
+        assert_eq!(decode_transfer_body(&plain, 0).unwrap().len(), 1);
+    }
+
     /// A rejection must carry WHY, not just a status code.
     ///
     /// The rehome handler serialises its cause into `{"error": ...}` and every
@@ -1369,7 +1541,7 @@ mod tests {
                 }
                 let lines: Vec<String> = String::from_utf8_lossy(&raw)
                     .lines()
-                    .filter(|l| !l.trim().is_empty())
+                    .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
                     .map(str::to_string)
                     .collect();
                 let n = lines.len();
@@ -1658,7 +1830,7 @@ mod tests {
                         .unwrap_or_default();
                     let lines = String::from_utf8_lossy(&raw)
                         .lines()
-                        .filter(|l| !l.trim().is_empty())
+                        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
                         .count() as u64;
                     seen.fetch_add(lines, Ordering::SeqCst);
                     axum::Json(serde_json::json!({ "applied": lines }))

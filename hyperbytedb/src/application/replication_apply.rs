@@ -178,6 +178,17 @@ impl ReplicationApplyQueue {
                         &sc,
                     )
                     .await;
+                    // An async sender was answered when the job was queued,
+                    // so this is the only record of a write this node lost.
+                    if let Err(ref e) = r {
+                        tracing::warn!(
+                            db = %job.database,
+                            origin_node_id = job.origin_node_id,
+                            version = job.version,
+                            error = %e,
+                            "replicated write not applied"
+                        );
+                    }
                     let _ = job.done.send(r.map_err(|e| e.to_string()));
                     drop(permit);
                 });

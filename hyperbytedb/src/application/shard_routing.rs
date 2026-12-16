@@ -12,7 +12,7 @@ use crate::adapters::cluster::raft::types::{ClusterRequest, ClusterResponse};
 use crate::adapters::sharding::rocksdb_shard_map::RocksDbShardMap;
 use crate::application::runtime::RegionWriteStats;
 use crate::application::shard_peer_resolution::{
-    RegionTargetRole, ScatterKind, active_region_peer_targets, is_serving_node, peer_addr,
+    RegionTargetRole, ScatterKind, is_serving_node, peer_addr, region_replication_peers,
     resolve_region_peers,
 };
 use crate::config::ShardingConfig;
@@ -952,7 +952,7 @@ pub async fn region_replication_targets(
     region: &ShardRegion,
 ) -> Vec<u64> {
     let membership = ctx.peer_client.membership().read().await;
-    active_region_peer_targets(region, ctx.node_id, &membership)
+    region_replication_peers(region, ctx.node_id, &membership)
 }
 
 /// Propose `op` to the Raft leader at `leader_addr`, over this node's pooled
