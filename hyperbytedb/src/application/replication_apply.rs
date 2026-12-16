@@ -221,6 +221,7 @@ impl ReplicationApplyQueue {
     }
 
     /// Non-blocking enqueue; await the returned receiver for WAL seq or error string.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_enqueue(
         &self,
         database: String,

@@ -466,6 +466,7 @@ impl PeerIngestionService {
     /// over 6 minutes of a rolling restart), and clients resent the regions
     /// that had landed. Only the byte cap applies here: these are not the
     /// writes `async_forward` would queue, but ones that would fail.
+    #[allow(clippy::too_many_arguments)]
     async fn hold_failed_forwards(
         &self,
         ctx: &ShardRoutingContext,
@@ -1200,6 +1201,7 @@ fn partial_write_error(
 /// land), or `None` once they have used up their attempts or cannot be
 /// encoded; either way they are dropped and counted.
 /// Queue `forward`'s points as one entry. False when they could not be.
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_forwards(
     queue: &dyn ForwardQueuePort,
     db: &str,
