@@ -221,6 +221,11 @@ pub async fn run_node(
         app_state.dropped_databases = c.dropped_databases.clone();
     }
 
+    // After the startup sync: the schemas it stored came from the peers.
+    if let Some(gossip) = &app_state.schema_gossip {
+        gossip.start(app_state.metadata.as_ref()).await;
+    }
+
     // Replicated writes carry the applied index their receiver must reach.
     if let (Some(raft), Some(pc)) = (&raft_instance, &peer_client) {
         pc.set_raft(raft.clone());

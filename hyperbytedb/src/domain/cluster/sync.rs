@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use crate::domain::database::RetentionPolicy;
 use crate::domain::point::Point;
 
+/// A measurement schema a node sends its peers when it learns a key they may
+/// not have (`POST /internal/schema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaAnnouncement {
+    pub database: String,
+    pub retention_policy: String,
+    pub measurement: crate::domain::measurement::MeasurementMeta,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegionWatermark {
     pub region_id: u64,

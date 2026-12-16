@@ -324,6 +324,8 @@ pub struct RocksDbMetadata {
     cq_cache: RwLock<Option<Vec<ContinuousQueryDef>>>,
     /// MV list cache: all materialized views, invalidated on MV DDL.
     mv_cache: RwLock<Option<Vec<MaterializedViewDef>>>,
+    /// Told about each measurement schema stored with a change.
+    schema_listener: std::sync::OnceLock<Arc<dyn crate::ports::metadata::SchemaChangeListener>>,
 }
 
 impl RocksDbMetadata {
@@ -417,7 +419,23 @@ impl RocksDbMetadata {
             tombstone_cache: RwLock::new(HashMap::new()),
             cq_cache: RwLock::new(None),
             mv_cache: RwLock::new(None),
+            schema_listener: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Report every measurement schema this node stores with a change to
+    /// `listener` from now on. Set once.
+    pub fn set_schema_listener(
+        &self,
+        listener: Arc<dyn crate::ports::metadata::SchemaChangeListener>,
+    ) {
+        let _ = self.schema_listener.set(listener);
+    }
+
+    fn schema_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
+        if let Some(listener) = self.schema_listener.get() {
+            listener.measurement_changed(db, rp, meta);
+        }
     }
 
     fn tag_value_writer(&self) -> TagValueWriter {
@@ -1193,6 +1211,7 @@ impl MetadataPort for RocksDbMetadata {
         // Structural change. Bump for the same reason as the explicit
         // `meas_list_cache.remove(db)` above.
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.schema_changed(db, rp, measurement);
         Ok(())
     }
 
@@ -1924,6 +1943,9 @@ impl MetadataPort for RocksDbMetadata {
                 }
             }
             self.meas_list_cache.write().remove(db);
+            for (_, _, m) in &meas_updates {
+                self.schema_changed(db, rp, m);
+            }
         }
         Ok(())
     }
