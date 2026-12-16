@@ -348,6 +348,24 @@ pub async fn export_region_points_from_chdb(
         return Ok(empty);
     };
 
+    // A materialized view's destination holds each node's own rollup
+    // partials. Sent as points they land on the receiver as overwrites, not
+    // sums: a (series, time) with several partials arrives as several points
+    // and each field keeps its last, so a sum from one partial pairs with a
+    // count from another (seed 3000000432: idle_sum=-480 beside idle_count=0
+    // on n5 and n6). The scheduler never plans such a move, but it knows the
+    // views only as far as its own metadata has applied them, which a view
+    // dropped and created again leaves behind; the node holding the rows
+    // knows its own destination. Nothing to copy, as for no metadata.
+    if meta.materialized
+        && meta
+            .materialized_rp
+            .as_deref()
+            .is_none_or(|mr| mr == key.rp)
+    {
+        return Ok(empty);
+    }
+
     let mapping = ColumnMapping::from_measurement_meta(&meta);
     let fact = quoted_table_name(&key.db, &key.rp, &key.measurement);
     let series = quoted_series_table_name(&key.db, &key.rp, &key.measurement);
