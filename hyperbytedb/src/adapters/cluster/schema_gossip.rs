@@ -9,7 +9,9 @@
 //!
 //! `known` holds every key this node has stored, sent or been sent, so the
 //! write path pays one set lookup per changed schema and a key is sent once.
-//! It is warmed from local metadata at startup.
+//! It is warmed from local metadata at startup, and emptied when the
+//! metadata's registration epoch rises: a drop removed keys on every node,
+//! and a key written again must be sent again.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,11 +29,29 @@ use crate::ports::metadata::{MetadataPort, SchemaChangeListener};
 /// that misses it syncs the schema when it reconnects.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The keys known, as of one registration epoch.
+#[derive(Default)]
+struct Known {
+    epoch: u64,
+    keys: HashSet<String>,
+}
+
+impl Known {
+    /// The keys as of `epoch`: empty if it moved on (something was dropped).
+    fn at(&mut self, epoch: u64) -> &mut HashSet<String> {
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.keys.clear();
+        }
+        &mut self.keys
+    }
+}
+
 pub struct SchemaGossip {
     node_id: u64,
     membership: SharedMembership,
     client: PeerHttpClient,
-    known: parking_lot::Mutex<HashSet<String>>,
+    known: parking_lot::Mutex<Known>,
     /// Off until [`Self::start`]: the startup sync stores the peers' schemas,
     /// which must not be sent back to them.
     active: AtomicBool,
@@ -43,7 +63,7 @@ impl SchemaGossip {
             node_id,
             membership,
             client,
-            known: parking_lot::Mutex::new(HashSet::new()),
+            known: parking_lot::Mutex::new(Known::default()),
             active: AtomicBool::new(false),
         })
     }
@@ -74,14 +94,16 @@ impl SchemaGossip {
     }
 
     /// Record `meta`'s keys as known without sending them: a schema a peer
-    /// sent, or one this node held at startup.
-    pub fn mark_known(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
-        self.known.lock().extend(Self::keys(db, rp, meta));
+    /// sent, or one this node held at startup. `epoch` is the metadata's
+    /// registration epoch.
+    pub fn mark_known(&self, db: &str, rp: &str, meta: &MeasurementMeta, epoch: u64) {
+        self.known.lock().at(epoch).extend(Self::keys(db, rp, meta));
     }
 
     /// Mark every schema this node already stores as known, so a restart does
     /// not send them all again.
     pub async fn warm(&self, metadata: &dyn MetadataPort) -> Result<usize, HyperbytedbError> {
+        let epoch = metadata.registration_epoch();
         let mut count = 0;
         for database in metadata.list_databases().await? {
             for rp in &database.retention_policies {
@@ -93,7 +115,7 @@ impl SchemaGossip {
                         .get_measurement(&database.name, &rp.name, &name)
                         .await?
                     {
-                        self.mark_known(&database.name, &rp.name, &meta);
+                        self.mark_known(&database.name, &rp.name, &meta, epoch);
                         count += 1;
                     }
                 }
@@ -102,9 +124,11 @@ impl SchemaGossip {
         Ok(count)
     }
 
-    /// Whether `meta` has a key not yet known; marks them all known.
-    fn take_new(&self, db: &str, rp: &str, meta: &MeasurementMeta) -> bool {
-        let mut known = self.known.lock();
+    /// Whether `meta` has a key not yet known as of `epoch`; marks them all
+    /// known.
+    fn take_new(&self, db: &str, rp: &str, meta: &MeasurementMeta, epoch: u64) -> bool {
+        let mut guard = self.known.lock();
+        let known = guard.at(epoch);
         let mut new = false;
         for key in Self::keys(db, rp, meta) {
             new |= known.insert(key);
@@ -148,8 +172,8 @@ impl SchemaGossip {
 }
 
 impl SchemaChangeListener for Arc<SchemaGossip> {
-    fn measurement_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
-        if !self.active.load(Ordering::SeqCst) || !self.take_new(db, rp, meta) {
+    fn measurement_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta, epoch: u64) {
+        if !self.active.load(Ordering::SeqCst) || !self.take_new(db, rp, meta, epoch) {
             return;
         }
         metrics::counter!("hyperbytedb_schema_announcements_total").increment(1);
@@ -190,18 +214,34 @@ mod tests {
     #[test]
     fn a_key_is_sent_once() {
         let g = gossip();
-        assert!(g.take_new("db", "autogen", &meta(&["value"], &["host"])));
-        assert!(!g.take_new("db", "autogen", &meta(&["value"], &["host"])));
-        assert!(g.take_new("db", "autogen", &meta(&["value", "idle"], &["host"])));
+        assert!(g.take_new("db", "autogen", &meta(&["value"], &["host"]), 0));
+        assert!(!g.take_new("db", "autogen", &meta(&["value"], &["host"]), 0));
+        assert!(g.take_new("db", "autogen", &meta(&["value", "idle"], &["host"]), 0));
         // Another retention policy is another schema.
-        assert!(g.take_new("db", "other", &meta(&["value"], &["host"])));
+        assert!(g.take_new("db", "other", &meta(&["value"], &["host"]), 0));
+    }
+
+    /// A drop raises the registration epoch and forgets what was sent: a
+    /// measurement dropped and written again sends its keys again, since
+    /// the peers dropped them too (seed 3000000217: `free` never came back
+    /// to the coordinators after `DROP MEASUREMENT mem`).
+    #[test]
+    fn a_key_is_sent_again_after_a_drop() {
+        let g = gossip();
+        assert!(g.take_new("db", "autogen", &meta(&["free"], &["host"]), 0));
+        assert!(!g.take_new("db", "autogen", &meta(&["free"], &["host"]), 0));
+        assert!(g.take_new("db", "autogen", &meta(&["free"], &["host"]), 1));
+        assert!(!g.take_new("db", "autogen", &meta(&["free"], &["host"]), 1));
+        // A peer's schema marked known after the drop stays known.
+        g.mark_known("db", "autogen", &meta(&["used"], &[]), 2);
+        assert!(!g.take_new("db", "autogen", &meta(&["used"], &[]), 2));
     }
 
     /// A schema a peer sent is known, so storing it does not send it back.
     #[test]
     fn a_schema_from_a_peer_is_not_sent_back() {
         let g = gossip();
-        g.mark_known("db", "autogen", &meta(&["value", "idle"], &["host"]));
-        assert!(!g.take_new("db", "autogen", &meta(&["idle"], &["host"])));
+        g.mark_known("db", "autogen", &meta(&["value", "idle"], &["host"]), 0);
+        assert!(!g.take_new("db", "autogen", &meta(&["idle"], &["host"]), 0));
     }
 }

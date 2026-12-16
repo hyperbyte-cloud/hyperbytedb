@@ -747,7 +747,7 @@ async fn apply_schema_announcement(
     let incoming = &announcement.measurement;
     // Known first: storing it below must not send it on again.
     if let Some(gossip) = &state.schema_gossip {
-        gossip.mark_known(db, rp, incoming);
+        gossip.mark_known(db, rp, incoming, state.metadata.registration_epoch());
     }
     if state.metadata.get_database(db).await?.is_none() {
         // Not created here yet; the schema comes with the next metadata sync.

@@ -434,7 +434,7 @@ impl RocksDbMetadata {
 
     fn schema_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
         if let Some(listener) = self.schema_listener.get() {
-            listener.measurement_changed(db, rp, meta);
+            listener.measurement_changed(db, rp, meta, self.registration_epoch());
         }
     }
 

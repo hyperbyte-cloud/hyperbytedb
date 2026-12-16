@@ -15,7 +15,15 @@ pub use crate::domain::user::StoredUser;
 /// share new keys with every node, since a node otherwise learns a field only
 /// from rows that land on it.
 pub trait SchemaChangeListener: Send + Sync {
-    fn measurement_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta);
+    /// `registration_epoch` is [`MetadataPort::registration_epoch`] after
+    /// the change: when it has risen, something was dropped.
+    fn measurement_changed(
+        &self,
+        db: &str,
+        rp: &str,
+        meta: &MeasurementMeta,
+        registration_epoch: u64,
+    );
 }
 
 #[async_trait]
