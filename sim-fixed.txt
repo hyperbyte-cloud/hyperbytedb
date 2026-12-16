@@ -55,3 +55,4 @@
 3000000217 I4 SchemaMismatch
 3000000145 I3 Divergence
 3000000210 I10 QueryMismatch
+3000000241 I10 QueryMismatch
