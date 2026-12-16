@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use hyperbytedb::adapters::sharding::rocksdb_shard_map::RocksDbShardMap;
 use hyperbytedb::application::shard_peer_resolution::{
-    RegionTargetRole, active_region_peer_targets, is_active_peer, resolve_region_peers,
+    RegionTargetRole, is_active_peer, region_replication_peers, resolve_region_peers,
 };
 use hyperbytedb::application::shard_query::inject_region_series_id_predicate;
 use hyperbytedb::application::shard_query_routing::{RegionSelection, select_regions_for_query};
@@ -413,7 +413,7 @@ fn resolve_region_peers_skips_disconnected_primary() {
 }
 
 #[test]
-fn active_replication_targets_skip_disconnected_peers() {
+fn replication_targets_keep_disconnected_peers_to_hold_for() {
     let region = ShardRegion {
         region_id: 1,
         start: 0,
@@ -433,8 +433,10 @@ fn active_replication_targets_skip_disconnected_peers() {
         (2, NodeState::Active),
         (3, NodeState::Disconnected),
     ]);
-    let targets = active_region_peer_targets(&region, 1, &membership);
-    assert_eq!(targets, vec![2]);
+    // The down peer stays a target: the sender holds the write for it as a
+    // hint instead of leaving it out.
+    let targets = region_replication_peers(&region, 1, &membership);
+    assert_eq!(targets, vec![2, 3]);
 }
 
 #[test]
