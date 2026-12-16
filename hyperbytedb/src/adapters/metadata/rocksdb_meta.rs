@@ -2242,8 +2242,21 @@ impl MetadataPort for RocksDbMetadata {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError> {
-        let rdb = self.db.clone();
         let id = uuid::Uuid::new_v4().to_string();
+        self.import_tombstone(db, rp, measurement, &id, predicate_sql)
+            .await?;
+        Ok(id)
+    }
+
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError> {
+        let rdb = self.db.clone();
         let key = format!("tombstone:{}:{}:{}:{}", db, rp, measurement, id);
         let predicate = predicate_sql.as_bytes().to_vec();
         meta_blocking(move || {
@@ -2258,7 +2271,7 @@ impl MetadataPort for RocksDbMetadata {
         .await?;
         let tomb_key = format!("{}:{}:{}", db, rp, measurement);
         self.tombstone_cache.write().remove(&tomb_key);
-        Ok(id)
+        Ok(())
     }
 
     async fn list_tombstones(
@@ -2699,6 +2712,25 @@ impl MetadataPort for RocksDbMetadata {
 #[cfg(test)]
 mod series_range_tests {
     use super::*;
+
+    /// A tombstone imported from a peer keeps the peer's id, so importing it
+    /// again (every metadata resync does) leaves one copy, not two.
+    #[tokio::test]
+    async fn importing_a_tombstone_twice_keeps_one_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        let id = meta
+            .store_tombstone("db", "autogen", "m", "host = 'a'")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            meta.import_tombstone("db", "autogen", "m", &id, "host = 'a'")
+                .await
+                .unwrap();
+        }
+        let all = meta.list_tombstones("db", "autogen", "m").await.unwrap();
+        assert_eq!(all, vec![(id, "host = 'a'".to_string())]);
+    }
 
     /// A tag value already on disk is not new after a restart: rewriting
     /// host=a after one counted it again (SHOW TAG VALUES CARDINALITY 3 for

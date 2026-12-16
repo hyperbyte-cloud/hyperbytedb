@@ -363,6 +363,16 @@ pub trait MetadataPort: Send + Sync {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError>;
+    /// Store a tombstone under the id it already has on a peer. Importing the
+    /// same tombstone again overwrites it instead of adding a copy.
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError>;
     async fn list_tombstones(
         &self,
         db: &str,
