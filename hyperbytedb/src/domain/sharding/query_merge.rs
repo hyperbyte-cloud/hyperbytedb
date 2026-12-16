@@ -16,6 +16,11 @@ use crate::timeseriesql::ast::{
 };
 use crate::timeseriesql::to_clickhouse::{select_has_true_aggregate, select_output_field_name};
 
+/// Region-query calls for the earliest (latest) time of the rows that have
+/// the field; see `aggregates::translate_aggregate_call`.
+pub const VALUE_TIME_MIN: &str = "__value_time_min";
+pub const VALUE_TIME_MAX: &str = "__value_time_max";
+
 /// Coordinator-side merge refuses unbounded DISTINCT / series fan-in.
 const SHARD_MERGE_MAX_DISTINCT_SERIES: usize = 500_000;
 
@@ -311,22 +316,28 @@ fn rewrite_field_for_region(
                     field_with_call("count", &source, Some(count_col)),
                 ])
             }
+            // Two times per region: `__sel_time` over every row, which a lone
+            // selector reports as `time`, and `__val_time` over the rows
+            // with the field, which picks the value. A region whose newest
+            // row lacks the field must not win `last` with an older value.
             "FIRST" => {
-                let _source = aggregate_source_field_name(func)?;
+                let source = aggregate_source_field_name(func)?;
                 let time_col = format!("{output}__sel_time");
                 plan.first_partials.insert(output.clone(), time_col.clone());
                 Ok(vec![
                     field.clone(),
                     field_with_call("min", "time", Some(time_col)),
+                    field_with_call(VALUE_TIME_MIN, &source, Some(value_time_col(&output))),
                 ])
             }
             "LAST" => {
-                let _source = aggregate_source_field_name(func)?;
+                let source = aggregate_source_field_name(func)?;
                 let time_col = format!("{output}__sel_time");
                 plan.last_partials.insert(output.clone(), time_col.clone());
                 Ok(vec![
                     field.clone(),
                     field_with_call("max", "time", Some(time_col)),
+                    field_with_call(VALUE_TIME_MAX, &source, Some(value_time_col(&output))),
                 ])
             }
             "STDDEV" => {
@@ -375,6 +386,11 @@ fn rewrite_field_for_region(
 }
 
 /// Sum and count partial columns for aggregate `kind` producing `output`.
+/// The partial column of a FIRST/LAST output with the time of its value.
+fn value_time_col(output: &str) -> String {
+    format!("{output}__val_time")
+}
+
 fn partial_names(kind: &str, output: &str) -> (String, String) {
     (
         format!("__{kind}_sum_{output}"),
@@ -428,10 +444,12 @@ fn build_merge_rules(
     for (output, time_col) in &plan.first_partials {
         rules.insert(output.clone(), ColumnMerge::FirstByTime);
         rules.insert(time_col.clone(), ColumnMerge::EarliestTime);
+        rules.insert(value_time_col(output), ColumnMerge::EarliestTime);
     }
     for (output, time_col) in &plan.last_partials {
         rules.insert(output.clone(), ColumnMerge::LastByTime);
         rules.insert(time_col.clone(), ColumnMerge::LatestTime);
+        rules.insert(value_time_col(output), ColumnMerge::LatestTime);
     }
     for partial in plan.stddev_partials.values() {
         rules.insert(partial.sum_col.clone(), ColumnMerge::Sum);
@@ -995,21 +1013,19 @@ fn merge_values(
         }
         ColumnMerge::FirstByTime => {
             let col = columns.get(col_idx).ok_or_else(ragged_merge_row)?;
-            let time_col = format!("{col}__sel_time");
-            pick_by_time(left, right, left_row, right_row, columns, &time_col, true)
+            pick_by_time(left, right, left_row, right_row, columns, col, true)
         }
         ColumnMerge::LastByTime => {
             let col = columns.get(col_idx).ok_or_else(ragged_merge_row)?;
-            let time_col = format!("{col}__sel_time");
-            pick_by_time(left, right, left_row, right_row, columns, &time_col, false)
+            pick_by_time(left, right, left_row, right_row, columns, col, false)
         }
         ColumnMerge::EarliestTime | ColumnMerge::LatestTime => {
             // A region with no rows answers the selector's time as the epoch
             // beside a NULL value; it must not win over a region with rows.
-            if let Some(value_col) = columns
-                .get(col_idx)
-                .and_then(|c| c.strip_suffix("__sel_time"))
-                && let Some(vi) = columns.iter().position(|c| c == value_col)
+            if let Some(value_col) = columns.get(col_idx).and_then(|c| {
+                c.strip_suffix("__sel_time")
+                    .or_else(|| c.strip_suffix("__val_time"))
+            }) && let Some(vi) = columns.iter().position(|c| c == value_col)
             {
                 let empty = |row: &[Value], t: &Value| {
                     json_time_nanos(t)
@@ -1070,16 +1086,21 @@ fn empty_selector_partial(value: &Value, time_nanos: i64) -> bool {
     value.is_null() && time_nanos == 0
 }
 
+/// The FIRST/LAST value of the region whose value is earliest (latest),
+/// by `{col}__val_time`, or by `{col}__sel_time` when a part lacks it.
 fn pick_by_time(
     left: &Value,
     right: &Value,
     left_row: &[Value],
     right_row: &[Value],
     columns: &[String],
-    time_col: &str,
+    col: &str,
     pick_min: bool,
 ) -> Result<Value, HyperbytedbError> {
-    let Some(time_idx) = columns.iter().position(|c| c == time_col) else {
+    let position = |name: String| columns.iter().position(|c| *c == name);
+    let Some(time_idx) =
+        position(value_time_col(col)).or_else(|| position(format!("{col}__sel_time")))
+    else {
         return Ok(left.clone());
     };
     // Selection times arrive as chDB DateTime64 text, not numbers: compared
@@ -1238,9 +1259,9 @@ fn finalize_series_aggregates(
         .flat_map(|p| [p.sum_col.clone(), p.count_col.clone()])
         .chain(
             plan.first_partials
-                .values()
-                .chain(plan.last_partials.values())
-                .cloned(),
+                .iter()
+                .chain(plan.last_partials.iter())
+                .flat_map(|(output, time_col)| [time_col.clone(), value_time_col(output)]),
         )
         .chain(
             plan.stddev_partials
@@ -2169,6 +2190,69 @@ mod tests {
         // A lone LAST reports the selected point's time, as InfluxDB does.
         assert_eq!(series.columns, ["time", "last"]);
         assert_eq!(series.values[0], [json!(5000), json!(99)]);
+    }
+
+    /// A region's newest row may lack the field: its `last` is an older
+    /// value while its selection time is that newer row's. The value comes
+    /// from the region whose newest row with the field is newest, and the
+    /// reported time stays the newest row's, as one node answers (seed
+    /// 3000000483).
+    #[test]
+    fn last_takes_the_newest_row_that_has_the_field() {
+        let stmt = SelectStatement {
+            fields: vec![Field {
+                expr: Expr::Call(FunctionCall {
+                    name: "last".into(),
+                    args: vec![Expr::Identifier("used".into())],
+                }),
+                alias: None,
+            }],
+            into: None,
+            from: vec![],
+            condition: None,
+            group_by: None,
+            order_by: None,
+            limit: None,
+            offset: None,
+            slimit: None,
+            soffset: None,
+            fill: None,
+            timezone: None,
+        };
+        let plan = prepare_sharded_region_query(&stmt).unwrap();
+        let region_cols: Vec<String> = plan
+            .region_stmt
+            .fields
+            .iter()
+            .filter_map(select_output_field_name)
+            .collect();
+        assert_eq!(region_cols, ["last", "last__sel_time", "last__val_time"]);
+
+        let partial = |value: f64, sel_time: i64, val_time: i64| {
+            QueryResponse::single(
+                0,
+                vec![SeriesResult {
+                    name: "mem".into(),
+                    tags: None,
+                    columns: vec![
+                        "last".into(),
+                        "last__sel_time".into(),
+                        "last__val_time".into(),
+                    ],
+                    values: vec![vec![json!(value), json!(sel_time), json!(val_time)]],
+                    partial: None,
+                }],
+            )
+        };
+        for parts in [
+            vec![partial(398.125, 583, 540), partial(590.125, 579, 579)],
+            vec![partial(590.125, 579, 579), partial(398.125, 583, 540)],
+        ] {
+            let merged = merge_sharded_query_results(parts, &stmt, Some(&plan)).expect("merge");
+            let series = &merged.results[0].series.as_ref().unwrap()[0];
+            assert_eq!(series.columns, ["time", "last"]);
+            assert_eq!(series.values[0], [json!(583), json!(590.125)]);
+        }
     }
 
     /// PERCENTILE across regions: exact when each group comes from one
