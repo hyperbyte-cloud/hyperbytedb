@@ -723,8 +723,18 @@ pub async fn handle_sync_manifest(State(state): State<Arc<AppState>>) -> impl In
 
 /// Stream the full metadata snapshot as JSON.
 pub async fn handle_sync_metadata(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Read before the entries: they then reflect at least this index, which
+    // is what a syncing node compares its recorded drops against.
+    let applied_index = state
+        .raft
+        .as_ref()
+        .and_then(|r| r.metrics().borrow().last_applied)
+        .map_or(0, |id| id.index);
     match build_metadata_snapshot(&state.metadata).await {
-        Ok(snapshot) => (StatusCode::OK, Json(serde_json::json!(snapshot))),
+        Ok(mut snapshot) => {
+            snapshot.applied_index = applied_index;
+            (StatusCode::OK, Json(serde_json::json!(snapshot)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -939,7 +949,10 @@ async fn build_metadata_snapshot(
         }
     }
 
-    Ok(MetadataSnapshot { entries })
+    Ok(MetadataSnapshot {
+        entries,
+        applied_index: 0,
+    })
 }
 
 /// Triggers a background re-sync on this node. Idempotent: returns 200 if
@@ -986,6 +999,7 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
     let sharded = state.shard_routing.is_some();
     let cluster_auth = state.cluster_auth.clone();
     let runtime_settings = state.runtime_settings.clone();
+    let dropped_databases = state.dropped_databases.clone();
 
     let membership_clone = membership.clone();
 
@@ -1014,7 +1028,9 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
             fallback_peers,
             &cluster_auth,
         );
-        sync_client = sync_client.with_runtime_settings(runtime_settings);
+        sync_client = sync_client
+            .with_runtime_settings(runtime_settings)
+            .with_dropped_databases(dropped_databases);
         // Only a sharded node syncs a shard map. `state.shard_map` is a
         // `DisabledShardMap` otherwise, never `None`: attaching it made a
         // replicated node take the sharded reconnect path, which skips WAL
