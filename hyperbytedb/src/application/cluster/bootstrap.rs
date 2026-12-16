@@ -133,7 +133,9 @@ impl ClusterBootstrap {
             self.peer_addrs.clone(),
             self.peer_client.cluster_auth(),
         );
-        sync_client = sync_client.with_runtime_settings(self.runtime_settings.clone());
+        sync_client = sync_client
+            .with_runtime_settings(self.runtime_settings.clone())
+            .with_dropped_databases(self.dropped_databases.clone());
         if let Some(map) = shard_map {
             sync_client = sync_client.with_shard_map(map);
         }

@@ -39,6 +39,11 @@ pub struct MeasurementManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSnapshot {
     pub entries: Vec<MetadataEntry>,
+    /// The Raft index the serving node had applied before it read `entries`:
+    /// they reflect at least every schema change up to it. 0 when unknown
+    /// (no Raft, or a peer from before this field).
+    #[serde(default)]
+    pub applied_index: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
