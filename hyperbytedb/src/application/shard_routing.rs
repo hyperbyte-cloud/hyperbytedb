@@ -343,9 +343,16 @@ fn placeable_members(
     membership: &crate::domain::cluster::membership::ClusterMembership,
     self_id: u64,
 ) -> Vec<u64> {
+    // `holds_placement`, not `Active`: a node mid rolling restart (Draining)
+    // keeps its seat. Left out, a view's destination regions were placed
+    // without it, and destination regions never move (`is_rollup_dest`), so
+    // they stayed one replica short for good (seed 3000000623).
     let mut ids: Vec<u64> = membership
-        .active_peers(self_id)
-        .iter()
+        .nodes
+        .values()
+        .filter(|n| {
+            n.node_id != self_id && crate::domain::cluster::membership::holds_placement(n)
+        })
         .map(|n| n.node_id)
         .collect();
     let self_departing = membership
