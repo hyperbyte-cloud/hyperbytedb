@@ -252,6 +252,25 @@ impl RaftStore {
         })
     }
 
+    /// Whether the store holds nothing: no vote, no log, no snapshot, nothing
+    /// applied. A new install, or a volume that was replaced.
+    pub fn is_empty(&self) -> bool {
+        if self.vote.is_some()
+            || self.last_purged_log_id.is_some()
+            || self.sm.last_applied_log.is_some()
+        {
+            return false;
+        }
+        match self.db.cf_handle(CF_LOGS) {
+            Some(cf) => self
+                .db
+                .iterator_cf(&cf, IteratorMode::Start)
+                .next()
+                .is_none(),
+            None => true,
+        }
+    }
+
     /// Publish applied `DROP DATABASE` indexes, recovered ones included, to
     /// `dropped`.
     pub fn with_dropped_databases(mut self, dropped: DroppedDatabases) -> Self {

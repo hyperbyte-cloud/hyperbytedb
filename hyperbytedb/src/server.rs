@@ -219,6 +219,7 @@ pub async fn run_node(
 
     if let Some(c) = &cluster {
         app_state.dropped_databases = c.dropped_databases.clone();
+        app_state.lost_raft_state = c.lost_raft_state.clone();
     }
 
     // After the startup sync: the schemas it stored came from the peers.
@@ -520,6 +521,24 @@ pub async fn run_node(
         } else {
             None
         };
+
+    // ── Members that came back with an empty Raft store ─────────────────
+    // The leader re-adds them as learners before they vote again.
+    let _lost_raft_state_handle = if config.cluster.enabled && app_state.raft.is_some() {
+        let state_ref = app_state.clone();
+        let reset_node_id = config.cluster.node_id;
+        let rx = service_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            crate::application::cluster::lost_raft_state::run_lost_raft_state_reset(
+                state_ref,
+                reset_node_id,
+                rx,
+            )
+            .await;
+        }))
+    } else {
+        None
+    };
 
     // ── Stranded learner promotion (operator-driven clusters) ───────────
     // With static peers the formation task above promotes learners itself.

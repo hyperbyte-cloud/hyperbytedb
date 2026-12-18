@@ -23,6 +23,9 @@ pub struct ClusterBootstrap {
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
     /// Filled by the Raft store as it applies `DROP DATABASE`.
     pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    /// Set by [`Self::start_raft`] when this node came back with an empty
+    /// Raft store; see [`crate::application::cluster::lost_raft_state`].
+    pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
 }
 
 impl ClusterBootstrap {
@@ -102,6 +105,7 @@ impl ClusterBootstrap {
             peer_addrs,
             runtime_settings,
             dropped_databases: Default::default(),
+            lost_raft_state: Default::default(),
         })
     }
 
@@ -163,8 +167,12 @@ impl ClusterBootstrap {
             let mut m = self.membership.write().await;
             m.set_state(config.node_id, NodeState::Active);
             // Only flag for re-sync if we have nothing to lose — bootstrap
-            // node (id 1) starts empty by design and is the source of truth.
-            if is_new_node && config.node_id != 1 {
+            // node (id 1) starts empty by design and is the source of truth,
+            // unless it formed the cluster before: then its volume was
+            // replaced and its peers hold what it lost.
+            if is_new_node
+                && (config.node_id != 1 || cluster_already_bootstrapped(&config.raft_dir))
+            {
                 m.set_needs_sync(config.node_id, true);
             }
             metrics::gauge!("hyperbytedb_cluster_node_state").set(1.0);
@@ -292,6 +300,19 @@ impl ClusterBootstrap {
         raft_store
             .hydrate_shared_membership_from_state_machine()
             .await;
+        let forms_cluster = config.node_id == 1 && !cluster_already_bootstrapped(&config.raft_dir);
+        let store_empty = raft_store.is_empty();
+        let suspect = crate::application::cluster::lost_raft_state::starts_suspect(
+            store_empty,
+            forms_cluster,
+        );
+        self.lost_raft_state.set_suspect(suspect);
+        if suspect {
+            tracing::warn!(
+                node_id = config.node_id,
+                "raft store is empty: not voting until the leader admits this node as a learner"
+            );
+        }
         let (log_store, state_machine) = Adaptor::<TypeConfig, RaftStore>::new(raft_store);
 
         let network = Network::new(

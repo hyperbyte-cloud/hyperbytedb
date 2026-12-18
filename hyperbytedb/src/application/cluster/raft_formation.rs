@@ -169,7 +169,13 @@ pub async fn run_raft_cluster_formation(
             };
             let node = openraft::BasicNode::new(peer_addr.clone());
             match raft.add_learner(*peer_id, node, false).await {
-                Ok(_) => tracing::info!(peer_id, peer_addr = %peer_addr, "raft learner added"),
+                Ok(_) => {
+                    tracing::info!(peer_id, peer_addr = %peer_addr, "raft learner added");
+                    crate::application::cluster::lost_raft_state::notify_admitted(
+                        &client, peer_addr,
+                    )
+                    .await;
+                }
                 Err(e) => tracing::warn!(
                     peer_id,
                     error = %e,

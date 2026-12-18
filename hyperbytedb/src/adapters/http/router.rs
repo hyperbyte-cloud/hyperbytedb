@@ -148,6 +148,9 @@ pub struct AppState {
     pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
     /// Applied `DROP DATABASE`s, for refusing replicated rows they cover.
     pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    /// Whether this node came back with an empty Raft store and must not
+    /// vote yet ([`crate::application::cluster::lost_raft_state`]).
+    pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
 }
 
 impl AppState {
@@ -362,6 +365,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/cluster/raft/metrics",
                 get(raft_handlers::handle_raft_metrics),
+            )
+            .route(
+                "/internal/raft/admitted",
+                post(raft_handlers::handle_raft_admitted),
             )
             .route(
                 "/cluster/raft/add-learner",

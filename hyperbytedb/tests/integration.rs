@@ -144,6 +144,7 @@ fn setup(dir: &tempfile::TempDir) -> (Arc<AppState>, Arc<FlushServiceImpl>) {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -247,6 +248,7 @@ async fn test_auth_blocks_unauthenticated() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -379,6 +381,7 @@ async fn test_cardinality_limit() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -546,6 +549,7 @@ async fn test_metrics_endpoint() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -901,6 +905,7 @@ async fn admission_app(permits: usize) -> (tempfile::TempDir, Arc<AppState>) {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -1077,6 +1082,7 @@ async fn test_rate_limiter_refills_and_denies() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -1252,6 +1258,7 @@ async fn test_cross_database_on_clause_requires_authorization() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
