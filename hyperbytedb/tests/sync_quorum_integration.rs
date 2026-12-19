@@ -16,6 +16,10 @@
 //!    after `ack_timeout_ms` (the in-flight peer task continues to retry
 //!    in the background and will trip hinted-handoff).
 
+// Real chDB, TCP listeners or reqwest: not built under `cfg(madsim)`;
+// simulation tests live in `madsim_*` test crates.
+#![cfg(not(madsim))]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -205,12 +209,18 @@ async fn start_node_on(
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
         shard_scheduler: None,
         ingest_cardinality: IngestCardinalityLimits::default(),
         ingest_schema_cache: Default::default(),
+        sync_trigger_in_progress: Default::default(),
+        catch_up: Default::default(),
+        dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
+        rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
 
@@ -652,6 +662,8 @@ async fn async_writes_replicate_through_the_batch_endpoint() {
         precision: None,
         region_id: None,
         body: line.as_bytes().to_vec(),
+        version: 0,
+        applied_index: 0,
     };
     let req = ReplicateBatchRequest {
         origin_node: 1,

@@ -1,3 +1,7 @@
+// Real chDB, TCP listeners or reqwest: not built under `cfg(madsim)`;
+// simulation tests live in `madsim_*` test crates.
+#![cfg(not(madsim))]
+
 mod common;
 
 use std::sync::Arc;
@@ -120,11 +124,7 @@ async fn primary_failover_updates_shard_map_after_unhealthy_timeout() {
         Arc::new(
             hyperbytedb::adapters::cluster::raft::consensus::RaftConsensus::new(
                 raft.clone(),
-                Arc::new(
-                    hyperbytedb::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                        reqwest::Client::new(),
-                    ),
-                ),
+                Arc::new(hyperbytedb::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain()),
                 Some(bootstrap.membership.clone()),
             ),
         ),

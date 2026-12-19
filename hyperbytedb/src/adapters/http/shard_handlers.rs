@@ -11,7 +11,7 @@ use crate::adapters::cluster::raft::types::ClusterRequest;
 use crate::application::ingest_metadata::{prepare_batch_metadata, split_field_type_conflicts};
 use crate::application::line_protocol::parse_line_body_to_points_limited;
 use crate::application::replication_dispatch::dispatch_outbound_replication;
-use crate::application::shard_peer_resolution::active_region_peer_targets;
+use crate::application::shard_peer_resolution::region_replication_peers;
 use crate::application::shard_query::inject_region_series_id_predicate;
 use crate::application::shard_routing::{bootstrap_measurement_local, build_bootstrap_op};
 use crate::application::shard_transfer::apply_transfer;
@@ -296,6 +296,11 @@ pub async fn handle_shard_write(
         }
     };
 
+    // The coordinator's ack to its client rests on this one.
+    if let Err(e) = state.confirm_caught_up().await {
+        return e.into_response();
+    }
+
     apply_shard_write(state, req).await
 }
 
@@ -329,6 +334,10 @@ pub async fn handle_shard_write_batch(
                 .into_response();
         }
     };
+    // The coordinator's ack to its client rests on this one.
+    if let Err(e) = state.confirm_caught_up().await {
+        return e.into_response();
+    }
     counter!("hyperbytedb_shard_write_batches_total").increment(1);
     counter!("hyperbytedb_shard_write_batch_parts_total").increment(batch.parts.len() as u64);
     let span = tracing::debug_span!(
@@ -508,8 +517,11 @@ async fn apply_shard_write_batch(
         points,
     } in groups
     {
+        // One range for the group, split between its parts in order, so each
+        // part's replicas get the versions its rows have here.
+        let version = state.wal.reserve_version(points.len() as u64);
         let outcome = tracing::Instrument::instrument(
-            append_forwarded_group(state, &db, &rp, points),
+            append_forwarded_group(state, &db, &rp, points, version),
             tracing::debug_span!(target: crate::telemetry::TARGET, "metadata_wal"),
         )
         .await;
@@ -524,12 +536,16 @@ async fn apply_shard_write_batch(
                 continue;
             }
         };
+        let mut next_version = version;
         let replicated = members.into_iter().map(|m| {
+            let version = next_version;
+            next_version = next_version.saturating_add(m.point_count);
             let state = state.clone();
             async move {
                 let region_id = m.req.region_id;
                 let partial = m.partial;
-                let result = replicate_forwarded_part(&state, m.req, &m.region, wal_seq).await;
+                let result =
+                    replicate_forwarded_part(&state, m.req, &m.region, wal_seq, version).await;
                 if result.is_ok() {
                     if let Some(ctx) = state.shard_routing.as_ref() {
                         ctx.region_write_stats.record(region_id, m.point_count);
@@ -581,6 +597,7 @@ async fn append_forwarded_group(
     db: &str,
     rp: &str,
     points: Vec<Point>,
+    version: u64,
 ) -> Result<u64, (StatusCode, String)> {
     prepare_batch_metadata(
         &state.metadata,
@@ -600,6 +617,7 @@ async fn append_forwarded_group(
         points,
         state.node_id,
         state.max_points_per_request,
+        version,
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -611,12 +629,13 @@ async fn replicate_forwarded_part(
     req: ShardWriteRequest,
     region: &ShardRegion,
     wal_seq: u64,
+    version: u64,
 ) -> Result<(), HyperbytedbError> {
     let Some(pc) = state.peer_client.as_ref() else {
         return Ok(());
     };
     let membership = pc.membership().read().await;
-    let targets = active_region_peer_targets(region, state.node_id, &membership);
+    let targets = region_replication_peers(region, state.node_id, &membership);
     drop(membership);
     dispatch_outbound_replication(
         pc.clone(),
@@ -630,6 +649,8 @@ async fn replicate_forwarded_part(
             wal_seq,
             target_node_ids: Some(targets),
             region_id: Some(region.region_id),
+            version,
+            applied_index: 0,
         },
     )
     .await
@@ -748,6 +769,7 @@ async fn apply_shard_write(
 
     let point_count = points.len() as u64;
 
+    let version = state.wal.reserve_version(point_count);
     let wal_seq = match append_points_with_prepared(
         state.wal.as_ref(),
         Some(&state.points_sink),
@@ -756,6 +778,7 @@ async fn apply_shard_write(
         points,
         state.node_id,
         state.max_points_per_request,
+        version,
     )
     .await
     {
@@ -771,7 +794,7 @@ async fn apply_shard_write(
 
     if let Some(pc) = state.peer_client.as_ref() {
         let membership = pc.membership().read().await;
-        let targets = active_region_peer_targets(&region, state.node_id, &membership);
+        let targets = region_replication_peers(&region, state.node_id, &membership);
         drop(membership);
         let batch = OutboundReplicationBatch {
             database: req.db,
@@ -781,6 +804,8 @@ async fn apply_shard_write(
             wal_seq,
             target_node_ids: Some(targets),
             region_id: Some(region.region_id),
+            version,
+            applied_index: 0,
         };
         if let Err(e) = dispatch_outbound_replication(
             pc.clone(),

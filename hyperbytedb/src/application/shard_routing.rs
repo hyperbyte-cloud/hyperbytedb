@@ -9,7 +9,7 @@ use metrics::{counter, histogram};
 
 use crate::application::runtime::RegionWriteStats;
 use crate::application::shard_peer_resolution::{
-    RegionTargetRole, ScatterKind, active_region_peer_targets, is_serving_node, peer_addr,
+    RegionTargetRole, ScatterKind, is_serving_node, peer_addr, region_replication_peers,
     resolve_region_peers,
 };
 use crate::config::ShardingConfig;
@@ -38,6 +38,8 @@ pub struct ShardRoutingContext {
     pub forward_coalescer: Arc<crate::application::forward_coalescer::ForwardCoalescer>,
     /// This node's runtime settings (`SET bootstrap_regions_per_node`).
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
+    /// The applied Raft index and drops, for writes held for later.
+    pub applied: Arc<dyn crate::ports::applied_log::AppliedLog>,
 }
 
 impl ShardRoutingContext {
@@ -351,9 +353,14 @@ fn placeable_members(
     membership: &crate::domain::cluster::membership::ClusterMembership,
     self_id: u64,
 ) -> Vec<u64> {
+    // `holds_placement`, not `Active`: a node mid rolling restart (Draining)
+    // keeps its seat. Left out, a view's destination regions were placed
+    // without it, and destination regions never move (`is_rollup_dest`), so
+    // they stayed one replica short for good (seed 3000000623).
     let mut ids: Vec<u64> = membership
-        .active_peers(self_id)
-        .iter()
+        .nodes
+        .values()
+        .filter(|n| n.node_id != self_id && crate::domain::cluster::membership::holds_placement(n))
         .map(|n| n.node_id)
         .collect();
     let self_departing = membership
@@ -942,7 +949,7 @@ pub async fn region_replication_targets(
     region: &ShardRegion,
 ) -> Vec<u64> {
     let membership = ctx.membership.read().await;
-    active_region_peer_targets(region, ctx.node_id, &membership)
+    region_replication_peers(region, ctx.node_id, &membership)
 }
 
 /// Propose `op` to the Raft leader at `leader_addr`.
@@ -1138,7 +1145,8 @@ pub async fn scatter_delete_to_regions(
     Ok(outcome)
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod scatter_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1242,6 +1250,7 @@ mod scatter_tests {
             region_write_stats: Arc::new(RegionWriteStats::new()),
             forward_coalescer: Default::default(),
             runtime_settings: Default::default(),
+            applied: peer_client,
         }
     }
 

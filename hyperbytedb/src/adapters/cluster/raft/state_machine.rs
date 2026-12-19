@@ -12,7 +12,16 @@ pub struct StateMachineData {
     pub last_applied_log: Option<LogId<u64>>,
     pub last_membership: StoredMembership<u64, openraft::BasicNode>,
     pub cluster_membership: ClusterMembership,
+    /// Per database, the log index of the last `DROP DATABASE` applied.
+    #[serde(default)]
+    pub dropped_databases: std::collections::BTreeMap<String, u64>,
+    /// Per `measurement_key`, the log index of the last `DROP MEASUREMENT`
+    /// applied.
+    #[serde(default)]
+    pub dropped_measurements: std::collections::BTreeMap<String, u64>,
 }
+
+pub use crate::domain::cluster::dropped::{DroppedDatabases, measurement_key};
 
 /// Apply a schema mutation to the local metadata store (metadata-only fallback).
 pub async fn apply_schema_mutation(

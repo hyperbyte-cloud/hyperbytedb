@@ -278,7 +278,8 @@ async fn post_batch(
     outcome
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod tests {
     use super::*;
     use crate::domain::sharding::ShardEpoch;
@@ -340,11 +341,8 @@ mod tests {
     async fn concurrent_writes_share_requests_and_get_their_own_results() {
         let (addr, requests) = mock_node(Duration::from_millis(100), false).await;
         let coalescer = Arc::new(ForwardCoalescer::new(2, 512 * 1024, 256));
-        let client: SharedPeerRpc = Arc::new(
-            crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                reqwest::Client::new(),
-            ),
-        );
+        let client: SharedPeerRpc =
+            Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain());
         let writes = (0..40u64).map(|w| {
             let coalescer = coalescer.clone();
             let client = client.clone();
@@ -380,11 +378,8 @@ mod tests {
     async fn a_refused_request_is_capacity_for_every_write_in_it() {
         let (addr, _) = mock_node(Duration::from_millis(50), true).await;
         let coalescer = Arc::new(ForwardCoalescer::new(1, 512 * 1024, 256));
-        let client: SharedPeerRpc = Arc::new(
-            crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                reqwest::Client::new(),
-            ),
-        );
+        let client: SharedPeerRpc =
+            Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain());
         let writes = (0..8u64).map(|w| {
             let coalescer = coalescer.clone();
             let client = client.clone();

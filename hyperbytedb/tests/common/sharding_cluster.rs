@@ -180,6 +180,7 @@ pub async fn start_sharded_node(
         region_write_stats: Arc::new(hyperbytedb::application::runtime::RegionWriteStats::new()),
         forward_coalescer: Default::default(),
         runtime_settings: runtime_settings.clone(),
+        applied: peer_client.clone(),
     });
 
     let replication_apply = Some(ReplicationApplyQueue::with_sink_and_sharding(
@@ -335,12 +336,18 @@ pub async fn start_sharded_node(
         wal_batcher_alive: None,
         disk_read_only: None,
         sharding_enabled: true,
+        schema_gossip: None,
         shard_map: Some(shard_map.clone() as Arc<dyn ShardMapPort>),
         shard_location_cache: location_cache.clone(),
         shard_routing: Some(shard_routing.clone()),
         shard_scheduler: scheduler.clone().map(|s| s as Arc<_>),
         ingest_cardinality: IngestCardinalityLimits::default(),
         ingest_schema_cache: Default::default(),
+        sync_trigger_in_progress: Default::default(),
+        catch_up: Default::default(),
+        dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
+        rollup_wait_since: Default::default(),
         cluster_replication: opts.replication.clone(),
     });
 

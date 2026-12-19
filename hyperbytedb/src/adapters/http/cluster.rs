@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::router::AppState;
@@ -163,10 +163,27 @@ pub struct AddNodeResponse {
 /// new node to a voter) in a single call. Must be invoked on the Raft
 /// leader; on any other node returns 503 with the leader id so the caller
 /// can retry against the leader.
+///
+/// The membership changes run in their own task, which outlives the request.
+/// Without quorum `add_learner` blocks past the request timeout, yet its
+/// log entry still commits later. Dropping the handler there skipped the
+/// promotion and left a learner that nothing promoted: the operator sees it
+/// listed and never calls add-node for it again.
 pub async fn handle_cluster_add_node(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddNodeRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    match tokio::spawn(add_node(state, req)).await {
+        Ok(response) => response,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("add-node task failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn add_node(state: Arc<AppState>, req: AddNodeRequest) -> Response {
     let raft = match state.raft.as_ref() {
         Some(r) => r,
         None => {
@@ -195,11 +212,11 @@ pub async fn handle_cluster_add_node(
     //
     // The leader keeps each member's replication progress for as long as it
     // is a member. A node that comes back under the same id with an empty
-    // disk (its PVC was deleted on scale-down) contradicts that progress, and
-    // openraft 0.9 does not support it ("log reversion"): the leader sent it
-    // logs without a snapshot, and the node crashed on its first apply.
-    // Removing it resets its progress; the learner add below then starts it
-    // from a snapshot.
+    // disk (its PVC was deleted on scale-down) contradicts that progress. The
+    // leader restarts replication when it sees the conflict
+    // (`loosen-follower-log-revert`), but a node already fed logs it could not
+    // apply has a dead Raft core. Removing it resets its progress; the learner
+    // add below then starts it from a snapshot.
     //
     // Only on proof of loss: the node's own log ends before what the leader
     // already replicated to it. The operator also calls add-node for a node
@@ -261,6 +278,19 @@ pub async fn handle_cluster_add_node(
             })),
         )
             .into_response();
+    }
+
+    // It is a learner now: tell it, so it votes once promoted below. A node
+    // that started on an empty Raft store votes only after this (see
+    // `lost_raft_state`); missed, the leader tells it on its next pass.
+    {
+        use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
+        let auth: &dyn PeerHttp = &state.cluster_auth;
+        if let Ok(client) = auth.try_client(PeerClientOptions::with_timeout(
+            std::time::Duration::from_secs(2),
+        )) {
+            crate::application::cluster::lost_raft_state::notify_admitted(&client, &req.addr).await;
+        }
     }
 
     // Re-admit a node that was previously scaled away.
@@ -394,11 +424,11 @@ async fn fetch_target_raft(
     cluster_auth: &crate::adapters::cluster::cluster_auth::ClusterAuth,
     addr: &str,
 ) -> Option<TargetRaft> {
-    use crate::adapters::cluster::peer_http::PeerHttp;
+    use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
     let client = cluster_auth
-        .client_builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
+        .try_client(PeerClientOptions::with_timeout(
+            std::time::Duration::from_secs(3),
+        ))
         .ok()?;
     let v: serde_json::Value = client
         .get(format!("http://{addr}/cluster/raft/metrics"))

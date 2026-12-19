@@ -61,7 +61,7 @@ pub(crate) enum ProbeSignal {
 ///
 /// Uses the non-sharded readiness rule, where `needs_sync` blocks readmission.
 /// See [`decide_transition_with`].
-#[cfg(test)]
+#[cfg(all(test, not(madsim)))]
 pub(crate) fn decide_transition(
     current: NodeState,
     signal: &ProbeSignal,
@@ -304,9 +304,18 @@ async fn probe_peers(
                     m.set_state(pid, next);
                 }
             }
-            ProbeSignal::Response { health_ok, .. } => {
+            ProbeSignal::Response { health_ok, body } => {
                 m.update_heartbeat(pid, now);
                 m.record_probe_success(pid);
+                // Without sharding the flag keeps the peer out until it
+                // syncs, and the leader monitor triggers that sync from this
+                // record. Not copying it left a node whose volume was
+                // replaced excluded for good: nothing ever synced it.
+                if sync_gates_readmit
+                    && let Some(needs_sync) = body.as_ref().and_then(|b| b.needs_sync)
+                {
+                    m.set_needs_sync(pid, needs_sync);
+                }
                 let Some(current) = m.get_node(pid).map(|n| n.state) else {
                     continue;
                 };
@@ -330,7 +339,8 @@ async fn probe_peers(
     }
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod tests {
     use super::*;
 
@@ -743,7 +753,7 @@ mod tests {
 
         let membership = make_membership(&[(2, addr.as_str(), NodeState::Syncing)]);
 
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(500);
         probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
 
@@ -775,7 +785,7 @@ mod tests {
             (4, unsynced.as_str(), NodeState::Disconnected),
             (5, leaving.as_str(), NodeState::Disconnected),
         ]);
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(500);
 
         probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, false).await;
@@ -783,6 +793,53 @@ mod tests {
         let m = membership.read().await;
         assert_eq!(m.get_node(4).unwrap().state, NodeState::Active);
         assert_eq!(m.get_node(5).unwrap().state, NodeState::Decommissioning);
+    }
+
+    #[tokio::test]
+    async fn prober_records_a_peers_self_reported_needs_sync_without_sharding() {
+        // A pod replaced on an empty volume reports `active` with
+        // `needs_sync` and is kept out until it syncs. The leader monitor
+        // triggers that sync only from its own record of the flag, which
+        // nothing used to copy from the self-report, so the node never
+        // synced. Under sharding the flag gates nothing and is left alone.
+        let unsynced = spawn_health_server(|_| {
+            (
+                axum::http::StatusCode::OK,
+                r#"{"status":"pass","message":"x","state":"active","needs_sync":true}"#,
+            )
+        })
+        .await;
+        let client = HttpPeerRpc::plain();
+        let probe_timeout = Duration::from_millis(500);
+
+        let membership = make_membership(&[(2, unsynced.as_str(), NodeState::Draining)]);
+        probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
+        {
+            let m = membership.read().await;
+            let peer = m.get_node(2).unwrap();
+            assert!(peer.needs_sync, "the self-report must reach the record");
+            assert_eq!(peer.state, NodeState::Draining, "still kept out");
+        }
+
+        let synced = spawn_health_server(|_| {
+            (
+                axum::http::StatusCode::OK,
+                r#"{"status":"pass","message":"x","state":"active","needs_sync":false}"#,
+            )
+        })
+        .await;
+        membership.write().await.nodes.get_mut(&2).unwrap().addr = synced;
+        probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
+        {
+            let m = membership.read().await;
+            let peer = m.get_node(2).unwrap();
+            assert!(!peer.needs_sync, "a finished sync clears the record");
+            assert_eq!(peer.state, NodeState::Active);
+        }
+
+        let sharded = make_membership(&[(2, unsynced.as_str(), NodeState::Active)]);
+        probe_peers(1, &sharded, &client, probe_timeout, THRESHOLD, false).await;
+        assert!(!sharded.read().await.get_node(2).unwrap().needs_sync);
     }
 
     #[tokio::test]
@@ -797,7 +854,7 @@ mod tests {
 
         let membership = make_membership(&[(2, addr.as_str(), NodeState::Active)]);
 
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(500);
         probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
 
@@ -811,7 +868,7 @@ mod tests {
 
         let membership = make_membership(&[(2, addr.as_str(), NodeState::Syncing)]);
 
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(500);
         probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
 
@@ -842,7 +899,7 @@ mod tests {
 
         let membership = make_membership(&[(2, addr.as_str(), NodeState::Syncing)]);
 
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(500);
         for _ in 0..6 {
             probe_peers(1, &membership, &client, probe_timeout, THRESHOLD, true).await;
@@ -864,7 +921,7 @@ mod tests {
         // longer demotes, because a demotion now moves data. The old
         // single-probe assertion encoded the pre-hysteresis contract.
         let membership = make_membership(&[(1, "127.0.0.1:19999", NodeState::Active)]);
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(100);
 
         for probe in 1..THRESHOLD {
@@ -916,7 +973,7 @@ mod tests {
     async fn draining_peer_stays_draining_when_unreachable() {
         let membership = make_membership(&[(1, "127.0.0.1:19999", NodeState::Draining)]);
 
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(100);
 
         probe_peers(0, &membership, &client, probe_timeout, THRESHOLD, true).await;
@@ -928,7 +985,7 @@ mod tests {
     #[tokio::test]
     async fn no_peers_is_noop() {
         let membership = make_membership(&[]);
-        let client = HttpPeerRpc::with_client(reqwest::Client::new());
+        let client = HttpPeerRpc::plain();
         let probe_timeout = Duration::from_millis(100);
 
         probe_peers(0, &membership, &client, probe_timeout, THRESHOLD, true).await;

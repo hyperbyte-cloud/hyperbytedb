@@ -3,6 +3,10 @@
 //! Measures decode-only, decode + metadata registration, and full WAL append on a temp RocksDB.
 //! Includes both the original Point-expansion path and the new fast-path.
 
+// Real chDB: not built under `cfg(madsim)`.
+#![cfg_attr(madsim, no_main)]
+#![cfg(not(madsim))]
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -165,6 +169,7 @@ fn bench_wal(c: &mut Criterion) {
                 retention_policy: "autogen".into(),
                 points,
                 origin_node_id: 0,
+                version: 0,
             };
             rt.block_on(wal.append(entry)).expect("wal");
         });
@@ -270,6 +275,7 @@ fn bench_wal_fast(c: &mut Criterion) {
                 retention_policy: "autogen".into(),
                 points,
                 origin_node_id: 0,
+                version: 0,
             };
             rt.block_on(wal.append(entry)).expect("wal");
         });
@@ -419,6 +425,7 @@ fn bench_wal_concurrent(c: &mut Criterion) {
                                     retention_policy: "autogen".into(),
                                     points,
                                     origin_node_id: 0,
+                                    version: 0,
                                 })
                                 .await
                                 .expect("wal");
@@ -496,6 +503,7 @@ fn bench_wal_batched_concurrent(c: &mut Criterion) {
                                     retention_policy: "autogen".into(),
                                     points,
                                     origin_node_id: 0,
+                                    version: 0,
                                 })
                                 .await
                                 .expect("wal");

@@ -199,7 +199,7 @@ impl BatchingWal {
                 64 + bundle.entry.points.len()
                     * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT,
             );
-            crate::domain::point_codec::encode_bincode_into(&mut bytes, &bundle.entry)
+            crate::domain::wal::encode_entry_into(&mut bytes, &bundle.entry)
                 .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
             Some(bytes)
         } else {
@@ -263,6 +263,14 @@ impl WalPort for BatchingWal {
 
     fn arrow_wal_enabled(&self) -> bool {
         self.inner.arrow_wal_enabled()
+    }
+
+    fn reserve_version(&self, rows: u64) -> u64 {
+        self.inner.reserve_version(rows)
+    }
+
+    fn observe_version(&self, version: u64) {
+        self.inner.observe_version(version);
     }
 
     async fn take_prepared_range(
@@ -330,6 +338,17 @@ impl WalPort for BatchingWal {
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
         self.inner.purge_database(database).await
     }
+
+    async fn purge_measurement(
+        &self,
+        database: &str,
+        retention_policy: &str,
+        measurement: &str,
+    ) -> Result<(), HyperbytedbError> {
+        self.inner
+            .purge_measurement(database, retention_policy, measurement)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +381,7 @@ mod tests {
                 series_id_cache: Default::default(),
             }],
             origin_node_id: 99,
+            version: 0,
         }
     }
 
