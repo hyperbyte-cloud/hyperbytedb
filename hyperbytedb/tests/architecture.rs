@@ -7,7 +7,8 @@
 //!   (`adapters/http/`) and the Raft state machine
 //!   (`adapters/cluster/raft/{log_store,state_machine}.rs`).
 //!
-//! Test modules (`#[cfg(test)] mod … { … }`) and comments are not checked.
+//! Test modules (`#[cfg(test)] mod … { … }`, or `#[cfg(all(test, …))]`)
+//! and comments are not checked.
 
 use std::path::{Path, PathBuf};
 
@@ -142,7 +143,7 @@ fn forbidden_imports(src_root: &Path) -> Vec<String> {
                 }
                 continue;
             }
-            if line == "#[cfg(test)]" {
+            if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
                 pending_cfg_test = true;
                 continue;
             }

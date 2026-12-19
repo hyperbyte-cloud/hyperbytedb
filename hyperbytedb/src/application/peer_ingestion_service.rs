@@ -229,6 +229,9 @@ impl PeerIngestionService {
             }
         }
 
+        // What this node has applied as it accepts the write: a forward held
+        // for later must not outlive a DROP MEASUREMENT applied after it.
+        let applied_index = ctx.applied.applied_index();
         let leader = (self.raft_leader_addr)();
         for meas in &measurements {
             ensure_measurement_bootstrapped(
@@ -252,7 +255,7 @@ impl PeerIngestionService {
         stage.lap("partition");
 
         if self
-            .queue_forwards(ctx, db, rp, precision, &buckets.forward)
+            .queue_forwards(ctx, db, rp, precision, &buckets.forward, applied_index)
             .await
         {
             // Acknowledged once the forwarded share is durable here; the
@@ -321,6 +324,7 @@ impl PeerIngestionService {
             precision,
             &buckets.forward,
             &mut forward_results,
+            applied_index,
         )
         .await;
         let forward_results: Vec<Result<(), HyperbytedbError>> =
@@ -415,6 +419,7 @@ impl PeerIngestionService {
         rp: &str,
         precision: Option<&str>,
         forward: &std::collections::HashMap<u64, Vec<crate::domain::point::Point>>,
+        applied_index: u64,
     ) -> bool {
         let Some(queue) = self.forward_queue.as_ref() else {
             return false;
@@ -435,7 +440,17 @@ impl PeerIngestionService {
                 .increment(1);
             return false;
         }
-        enqueue_forwards(queue.as_ref(), db, rp, precision, forward, now, 0).await
+        enqueue_forwards(
+            queue.as_ref(),
+            db,
+            rp,
+            precision,
+            forward,
+            now,
+            0,
+            applied_index,
+        )
+        .await
     }
 
     /// Hold the regions whose synchronous forward failed for a reason that
@@ -448,6 +463,7 @@ impl PeerIngestionService {
     /// over 6 minutes of a rolling restart), and clients resent the regions
     /// that had landed. Only the byte cap applies here: these are not the
     /// writes `async_forward` would queue, but ones that would fail.
+    #[allow(clippy::too_many_arguments)]
     async fn hold_failed_forwards(
         &self,
         ctx: &ShardRoutingContext,
@@ -456,7 +472,15 @@ impl PeerIngestionService {
         precision: Option<&str>,
         forward: &std::collections::HashMap<u64, Vec<crate::domain::point::Point>>,
         results: &mut [(u64, Result<(), HyperbytedbError>)],
+        applied_index: u64,
     ) {
+        // `sync_quorum` promises a 2xx means a majority of each region's
+        // replicas hold the write. A held forward is in the coordinator's
+        // queue and at most the primary's WAL, so reporting it as success
+        // breaks that promise; let the failure reach the client instead.
+        if self.replication.mode == ReplicationMode::SyncQuorum {
+            return;
+        }
         let Some(queue) = self.forward_queue.as_ref() else {
             return;
         };
@@ -489,6 +513,7 @@ impl PeerIngestionService {
             &held,
             now,
             now + forward_backoff_ms(0),
+            applied_index,
         )
         .await
         {
@@ -615,8 +640,32 @@ impl PeerIngestionService {
                     Vec::new()
                 }
             };
+            // A DROP MEASUREMENT applied after the coordinator took this
+            // write purged it everywhere it had landed; delivering it now
+            // would bring the measurement back (a primary that was down for
+            // the drop holds writes the drop never reached).
+            let mut points = points;
+            if entry.applied_index != 0 {
+                let before = points.len();
+                points.retain(|p| {
+                    !ctx.applied.measurement_dropped_after(
+                        &entry.db,
+                        &entry.rp,
+                        &p.measurement,
+                        entry.applied_index,
+                    )
+                });
+                if points.len() != before {
+                    counter!("hyperbytedb_forward_queue_dropped_points_total")
+                        .increment((before - points.len()) as u64);
+                }
+            }
+            // Grouped by applied index too: a retry is judged against it.
             match groups.iter_mut().find(|(head, ..)| {
-                head.db == entry.db && head.rp == entry.rp && head.precision == entry.precision
+                head.db == entry.db
+                    && head.rp == entry.rp
+                    && head.precision == entry.precision
+                    && head.applied_index == entry.applied_index
             }) {
                 Some((head, seqs, pts)) => {
                     head.enqueued_ms = head.enqueued_ms.min(entry.enqueued_ms);
@@ -664,6 +713,19 @@ impl PeerIngestionService {
                     }
                 }
                 Err(e) => {
+                    // The database was dropped after these writes were
+                    // queued: nothing can ever receive them, and entries that
+                    // retry forever keep a decommissioning node from retiring.
+                    if matches!(self.metadata.get_database(&head.db).await, Ok(None)) {
+                        tracing::warn!(db = %head.db, error = %e, "queued forwards for a dropped database; dropping");
+                        counter!("hyperbytedb_forward_queue_dropped_total", "reason" => "database_dropped")
+                            .increment(seqs.len() as u64);
+                        if let Err(ce) = queue.complete(seqs.clone(), None).await {
+                            tracing::warn!(error = %ce, "forward queue complete failed");
+                            queue.release(&seqs, now + forward_backoff_ms(head.attempts));
+                        }
+                        continue;
+                    }
                     // Not even partitioned (e.g. the shard map could not be
                     // read): leave the entries on disk and try again later.
                     tracing::warn!(error = %e, "could not deliver queued forwards; will retry");
@@ -773,6 +835,7 @@ impl PeerIngestionService {
             )
             .await?;
             stage.lap("local_metadata");
+            let version = self.wal.reserve_version(all_local.len() as u64);
             let wal_seq = append_points_with_prepared(
                 self.wal.as_ref(),
                 self.sink.as_ref(),
@@ -781,6 +844,7 @@ impl PeerIngestionService {
                 all_local,
                 self.node_id,
                 self.max_points_per_request,
+                version,
             )
             .await?;
             stage.lap("local_wal");
@@ -794,6 +858,8 @@ impl PeerIngestionService {
                     wal_seq,
                     target_node_ids: Some(targets),
                     region_id: Some(region_id),
+                    version,
+                    applied_index: 0,
                 })
                 .await?;
             }
@@ -921,6 +987,7 @@ impl IngestionPort for PeerIngestionService {
                     precision_val,
                 )?;
 
+            let version = self.wal.reserve_version(wire.values.len() as u64);
             let wal_seq = append_columnar_with_prepared(
                 self.wal.as_ref(),
                 self.sink.as_ref(),
@@ -931,6 +998,7 @@ impl IngestionPort for PeerIngestionService {
                     precision,
                     origin_node_id: self.node_id,
                     max_points_per_request: self.max_points_per_request,
+                    version,
                 },
             )
             .await?;
@@ -951,6 +1019,8 @@ impl IngestionPort for PeerIngestionService {
                     wal_seq,
                     target_node_ids: None,
                     region_id: None,
+                    version,
+                    applied_index: 0,
                 })
                 .await;
             return result;
@@ -1039,6 +1109,7 @@ impl IngestionPort for PeerIngestionService {
         histogram!("hyperbytedb_ingest_metadata_register_seconds").record((t3 - t2).as_secs_f64());
 
         let point_count = points.len() as u64;
+        let version = self.wal.reserve_version(point_count);
         let wal_seq = append_points_with_prepared(
             self.wal.as_ref(),
             self.sink.as_ref(),
@@ -1047,6 +1118,7 @@ impl IngestionPort for PeerIngestionService {
             points,
             self.node_id,
             self.max_points_per_request,
+            version,
         )
         .await?;
 
@@ -1065,6 +1137,8 @@ impl IngestionPort for PeerIngestionService {
             wal_seq,
             target_node_ids: None,
             region_id: None,
+            version,
+            applied_index: 0,
         })
         .await?;
         partial.map_or(Ok(()), Err)
@@ -1123,6 +1197,7 @@ fn partial_write_error(
 /// land), or `None` once they have used up their attempts or cannot be
 /// encoded; either way they are dropped and counted.
 /// Queue `forward`'s points as one entry. False when they could not be.
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_forwards(
     queue: &dyn ForwardQueuePort,
     db: &str,
@@ -1131,6 +1206,7 @@ async fn enqueue_forwards(
     forward: &std::collections::HashMap<u64, Vec<crate::domain::point::Point>>,
     now: u64,
     not_before_ms: u64,
+    applied_index: u64,
 ) -> bool {
     // Frames concatenate, so each region's points encode on their own.
     let mut body = Vec::new();
@@ -1150,6 +1226,7 @@ async fn enqueue_forwards(
         enqueued_ms: now,
         not_before_ms,
         attempts: 0,
+        applied_index,
         body,
     };
     match queue.enqueue(entry).await {
@@ -1199,6 +1276,7 @@ fn retry_forwards(
         enqueued_ms: head.enqueued_ms,
         not_before_ms: now + forward_backoff_ms(attempts),
         attempts,
+        applied_index: head.applied_index,
         body,
     })
 }

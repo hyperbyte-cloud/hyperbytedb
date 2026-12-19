@@ -21,6 +21,11 @@ pub struct ClusterBootstrap {
     pub peer_addrs: Vec<String>,
     /// This node's runtime settings, for `SET`s that arrive by Raft or sync.
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
+    /// Filled by the Raft store as it applies `DROP DATABASE`.
+    pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    /// Set by [`Self::start_raft`] when this node came back with an empty
+    /// Raft store; see [`crate::application::cluster::lost_raft_state`].
+    pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
 }
 
 impl ClusterBootstrap {
@@ -99,6 +104,8 @@ impl ClusterBootstrap {
             hinted_handoff: hh,
             peer_addrs,
             runtime_settings,
+            dropped_databases: Default::default(),
+            lost_raft_state: Default::default(),
         })
     }
 
@@ -130,13 +137,15 @@ impl ClusterBootstrap {
             self.peer_addrs.clone(),
             Arc::new(
                 crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client({
-                    use crate::adapters::cluster::peer_http::PeerHttp;
+                    use crate::ports::peer_http::PeerHttp;
                     let auth = self.peer_client.cluster_auth();
-                    auth.build(auth.client_builder())
+                    auth.client(crate::ports::peer_http::PeerClientOptions::default())
                 }),
             ),
         );
-        sync_client = sync_client.with_runtime_settings(self.runtime_settings.clone());
+        sync_client = sync_client
+            .with_runtime_settings(self.runtime_settings.clone())
+            .with_dropped_databases(self.dropped_databases.clone());
         if let Some(map) = shard_map {
             sync_client = sync_client.with_shard_map(map);
         }
@@ -164,8 +173,12 @@ impl ClusterBootstrap {
             let mut m = self.membership.write().await;
             m.set_state(config.node_id, NodeState::Active);
             // Only flag for re-sync if we have nothing to lose — bootstrap
-            // node (id 1) starts empty by design and is the source of truth.
-            if is_new_node && config.node_id != 1 {
+            // node (id 1) starts empty by design and is the source of truth,
+            // unless it formed the cluster before: then its volume was
+            // replaced and its peers hold what it lost.
+            if is_new_node
+                && (config.node_id != 1 || cluster_already_bootstrapped(&config.raft_dir))
+            {
                 m.set_needs_sync(config.node_id, true);
             }
             metrics::gauge!("hyperbytedb_cluster_node_state").set(1.0);
@@ -277,7 +290,8 @@ impl ClusterBootstrap {
             .with_mv_service(mv_service)
             .with_points_sink(points_sink)
             .with_wal(wal)
-            .with_runtime_settings(self.runtime_settings.clone());
+            .with_runtime_settings(self.runtime_settings.clone())
+            .with_dropped_databases(self.dropped_databases.clone());
         if let Some((map, cache)) = shard_map {
             raft_store = raft_store.with_shard_map(map, cache);
         }
@@ -292,6 +306,19 @@ impl ClusterBootstrap {
         raft_store
             .hydrate_shared_membership_from_state_machine()
             .await;
+        let forms_cluster = config.node_id == 1 && !cluster_already_bootstrapped(&config.raft_dir);
+        let store_empty = raft_store.is_empty();
+        let suspect = crate::application::cluster::lost_raft_state::starts_suspect(
+            store_empty,
+            forms_cluster,
+        );
+        self.lost_raft_state.set_suspect(suspect);
+        if suspect {
+            tracing::warn!(
+                node_id = config.node_id,
+                "raft store is empty: not voting until the leader admits this node as a learner"
+            );
+        }
         let (log_store, state_machine) = Adaptor::<TypeConfig, RaftStore>::new(raft_store);
 
         let network = Network::new(
@@ -334,7 +361,11 @@ impl ClusterBootstrap {
             "raft consensus engine initialized"
         );
 
-        if config.node_id == 1 {
+        // Node 1 forms the cluster on a genuinely empty install. A pod that
+        // comes back on a new PVC has an empty log too, and initializing
+        // again makes a second one-voter group. The marker lives beside the
+        // data directory, so deleting the volume does not delete it.
+        if config.node_id == 1 && !cluster_already_bootstrapped(&config.raft_dir) {
             use std::collections::BTreeMap;
             let mut members = BTreeMap::new();
             members.insert(
@@ -343,9 +374,49 @@ impl ClusterBootstrap {
             );
             if let Err(e) = raft.initialize(members).await {
                 tracing::debug!(error = %e, "raft already initialized (expected on restart)");
+            } else if let Err(e) = remember_cluster_bootstrapped(&config.raft_dir) {
+                tracing::warn!(error = %e, "could not record that this cluster has been bootstrapped");
             }
         }
 
         Ok(raft)
+    }
+}
+
+/// `raft_dir` is `<data>/raft`. The marker is `<data>.bootstrapped`, beside
+/// the data directory, so a wiped volume leaves it in place.
+pub(crate) fn bootstrap_marker(raft_dir: &str) -> Option<std::path::PathBuf> {
+    let raft = std::path::Path::new(raft_dir);
+    let data = raft.parent()?;
+    let root = data.parent()?;
+    let name = data.file_name()?.to_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(root.join(format!("{name}.bootstrapped")))
+}
+
+fn cluster_already_bootstrapped(raft_dir: &str) -> bool {
+    bootstrap_marker(raft_dir).is_some_and(|path| path.is_file())
+}
+
+fn remember_cluster_bootstrapped(raft_dir: &str) -> std::io::Result<()> {
+    let Some(path) = bootstrap_marker(raft_dir) else {
+        return Ok(());
+    };
+    std::fs::write(path, b"1")
+}
+
+#[cfg(test)]
+mod bootstrap_marker_tests {
+    use super::bootstrap_marker;
+
+    #[test]
+    fn the_marker_is_outside_the_data_directory() {
+        let path = bootstrap_marker("/var/lib/hyperbytedb/raft").unwrap();
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/var/lib/hyperbytedb.bootstrapped")
+        );
     }
 }

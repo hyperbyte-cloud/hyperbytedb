@@ -6,43 +6,82 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::adapters::cluster::hinted_handoff_watcher;
+use tokio::sync::watch;
+
 use crate::adapters::http::router::{build_control_router, build_router};
 use crate::application::cluster::heartbeat;
 use crate::application::continuous_query_service::ContinuousQueryService;
 use crate::application::disk_monitor;
 use crate::application::retention_service::RetentionService;
-use crate::bootstrap::build_services;
+use crate::bootstrap::{AdapterOverrides, build_services_with};
 use crate::composition::leader_monitor;
 use crate::composition::raft_formation;
 use crate::config::{HyperbytedbConfig, RetentionConfig};
 use crate::ports::metadata::MetadataPort;
 use crate::ports::points_sink::PointsSinkPort;
+use crate::ports::serve_transport::{ListenerKind, ServeTransport};
 use crate::ports::wal::WalPort;
 
-use crate::application::runtime::control;
 use crate::application::runtime::shard_heartbeat;
 
-/// Run the server. `log_level` lets `SET log_level` replace the process's
-/// log filter.
+/// Run the server on TCP listeners until SIGINT/SIGTERM. `log_level` lets
+/// `SET log_level` replace the process's log filter.
+#[cfg(not(madsim))]
 pub async fn serve(
     config: HyperbytedbConfig,
     log_level: Option<crate::telemetry::LogLevel>,
 ) -> anyhow::Result<()> {
+    use crate::adapters::http::tcp_serve_transport::TcpServeTransport;
+    use crate::application::runtime::control;
+
     // The control runtime lives exactly as long as the server: installed
     // before Raft starts, stopped after everything else has shut down.
     if config.cluster.enabled {
         control::install()?;
     }
-    let result = Box::pin(serve_inner(config, log_level)).await;
+    // `TcpServeTransport` installs the SIGINT/SIGTERM handler when the API
+    // listener comes up, and flips this.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let transport = Arc::new(TcpServeTransport::new(&config.server, shutdown_tx));
+    let result = run_node(
+        config,
+        log_level,
+        AdapterOverrides::default(),
+        transport,
+        shutdown_rx,
+    )
+    .await;
     control::shutdown();
     result
 }
 
-async fn serve_inner(
+/// Simulation (`cfg(madsim)`): there are no TCP listeners or unix signals;
+/// the rig calls [`run_node`] with its own [`ServeTransport`].
+#[cfg(madsim)]
+pub async fn serve(
+    _config: HyperbytedbConfig,
+    _log_level: Option<crate::telemetry::LogLevel>,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "serve binds TCP listeners; under cfg(madsim) call run_node with a ServeTransport"
+    )
+}
+
+/// Run one node: build its services (with `overrides` in place of the
+/// adapters they replace), start the background tasks, serve its routers
+/// through `transport` until `shutdown` flips, then shut down in order.
+///
+/// The routers are handed to `transport` at the points the TCP listeners
+/// have always been bound: the control listener before Raft formation, the
+/// API listener once everything else is running.
+pub async fn run_node(
     config: HyperbytedbConfig,
     log_level: Option<crate::telemetry::LogLevel>,
+    overrides: AdapterOverrides,
+    transport: Arc<dyn ServeTransport>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let bootstrapped = build_services(&config).await?;
+    let bootstrapped = build_services_with(&config, overrides).await?;
     if let Some(log_level) = log_level {
         log_level.register(&bootstrapped.app_state.runtime_settings);
     }
@@ -61,9 +100,9 @@ async fn serve_inner(
     let membership = app_state.membership.clone();
     let _replication_log_arc = app_state.replication_log.clone();
 
-    // Two-phase shutdown
-    let (api_shutdown_tx, _api_shutdown_rx) = tokio::sync::watch::channel(false);
-    let (service_shutdown_tx, service_shutdown_rx) = tokio::sync::watch::channel(false);
+    // Two-phase shutdown: `shutdown` stops the API, then this stops the
+    // background services.
+    let (service_shutdown_tx, service_shutdown_rx) = watch::channel(false);
 
     // Spawn background flush service
     let flush_interval = Duration::from_secs(config.flush.interval_secs);
@@ -125,11 +164,11 @@ async fn serve_inner(
         let sync_gates_readmit = !config.sharding.enabled;
         // Its own client, so probes never queue behind the write pool.
         let probe_rpc: crate::ports::peer_rpc::SharedPeerRpc = {
-            use crate::adapters::cluster::peer_http::PeerHttp;
+            use crate::ports::peer_http::PeerHttp;
             let auth = &app_state.cluster_auth;
             Arc::new(
                 crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                    auth.build(auth.client_builder()),
+                    auth.client(crate::ports::peer_http::PeerClientOptions::default()),
                 ),
             )
         };
@@ -188,15 +227,33 @@ async fn serve_inner(
         None => None,
     };
 
+    if let Some(c) = &cluster {
+        app_state.dropped_databases = c.dropped_databases.clone();
+        app_state.lost_raft_state = c.lost_raft_state.clone();
+    }
+
+    // After the startup sync: the schemas it stored came from the peers.
+    if let Some(gossip) = &app_state.schema_gossip {
+        gossip.start(app_state.metadata.as_ref()).await;
+    }
+
+    // Replicated writes carry the applied index their receiver must reach.
+    if let (Some(raft), Some(pc)) = (&raft_instance, &peer_client) {
+        pc.set_raft(raft.clone());
+        if let Some(c) = &cluster {
+            pc.set_dropped(c.dropped_databases.clone());
+        }
+    }
+
     // One proposer for schema mutations, the scheduler and drain. Forwards
     // to the leader go over a dedicated client with the cluster credential.
     let consensus: Option<Arc<dyn crate::ports::consensus::ConsensusPort>> =
         raft_instance.as_ref().map(|raft| {
-            use crate::adapters::cluster::peer_http::PeerHttp;
+            use crate::ports::peer_http::PeerHttp;
             let auth = &app_state.cluster_auth;
             let rpc: crate::ports::peer_rpc::SharedPeerRpc = Arc::new(
                 crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                    auth.build(auth.client_builder()),
+                    auth.client(crate::ports::peer_http::PeerClientOptions::default()),
                 ),
             );
             Arc::new(
@@ -229,6 +286,21 @@ async fn serve_inner(
     } else {
         None
     };
+
+    // Batches acked but not yet sent when this node last stopped become
+    // hints, which the watcher above delivers. Retried until peers are known.
+    if let Some(pc) = &peer_client {
+        let pc = pc.clone();
+        let mut rx = service_shutdown_rx.clone();
+        tokio::spawn(async move {
+            while !pc.recover_outbox().await {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = rx.changed() => break,
+                }
+            }
+        });
+    }
 
     if config.cluster.anti_entropy_enabled {
         tracing::warn!(
@@ -443,28 +515,22 @@ async fn serve_inner(
     let app_state = Arc::new(app_state);
     let app = build_router(app_state.clone());
 
-    // Control listener on the control runtime, next to the Raft core: probes
-    // and Raft RPCs are answered even while the write path is saturated.
+    // Control listener: probes and Raft RPCs. The TCP transport serves it on
+    // the control runtime, next to the Raft core, so they are answered even
+    // while the write path is saturated.
     if config.cluster.enabled && config.cluster.control_port > 0 {
-        let control_app = build_control_router(app_state.clone());
         let control_addr = format!(
             "{}:{}",
             config.server.bind_address, config.cluster.control_port
         );
-        let spawn_here = tokio::runtime::Handle::current();
-        control::handle().unwrap_or(&spawn_here).spawn(async move {
-            match tokio::net::TcpListener::bind(&control_addr).await {
-                Ok(listener) => {
-                    tracing::info!(addr = %control_addr, "control listener up");
-                    if let Err(e) = axum::serve(nodelay(listener), control_app).await {
-                        tracing::error!(error = %e, "control listener stopped");
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(addr = %control_addr, error = %e, "control listener failed to bind");
-                }
-            }
-        });
+        transport
+            .serve(
+                ListenerKind::Control,
+                control_addr,
+                build_control_router(app_state.clone()),
+                shutdown.clone(),
+            )
+            .await?;
     }
 
     // ── Raft cluster formation ───────────────────────────────────────────
@@ -492,6 +558,40 @@ async fn serve_inner(
             None
         };
 
+    // ── Members that came back with an empty Raft store ─────────────────
+    // The leader re-adds them as learners before they vote again.
+    let _lost_raft_state_handle = if config.cluster.enabled && app_state.raft.is_some() {
+        let state_ref = app_state.clone();
+        let reset_node_id = config.cluster.node_id;
+        let rx = service_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            crate::composition::lost_raft_state::run_lost_raft_state_reset(
+                state_ref,
+                reset_node_id,
+                rx,
+            )
+            .await;
+        }))
+    } else {
+        None
+    };
+
+    // ── Stranded learner promotion (operator-driven clusters) ───────────
+    // With static peers the formation task above promotes learners itself.
+    let _learner_promotion_handle = if config.cluster.enabled
+        && app_state.raft.is_some()
+        && cluster.as_ref().is_some_and(|c| c.peer_addrs.is_empty())
+    {
+        let state_ref = app_state.clone();
+        let promotion_node_id = config.cluster.node_id;
+        let rx = service_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            raft_formation::run_stranded_learner_promotion(state_ref, promotion_node_id, rx).await;
+        }))
+    } else {
+        None
+    };
+
     // ── Leader-driven replication lag monitor ─────────────────────────────
     // Only the Raft leader actively monitors followers for data divergence
     // and triggers re-sync on lagging nodes.
@@ -509,74 +609,10 @@ async fn serve_inner(
     // ── Phase 1: Start HTTP server ──────────────────────────────────────
     // The server will accept requests until the shutdown signal fires.
     let addr = format!("{}:{}", config.server.bind_address, config.server.port);
-    if config.server.tls_enabled {
-        use axum_server::tls_rustls::RustlsConfig;
-
-        if config.server.tls_cert_path.is_empty() || config.server.tls_key_path.is_empty() {
-            anyhow::bail!("tls_enabled is true but tls_cert_path or tls_key_path is not set");
-        }
-        if !std::path::Path::new(&config.server.tls_cert_path).exists() {
-            anyhow::bail!("TLS cert file not found: {}", config.server.tls_cert_path);
-        }
-        if !std::path::Path::new(&config.server.tls_key_path).exists() {
-            anyhow::bail!("TLS key file not found: {}", config.server.tls_key_path);
-        }
-
-        let tls_config =
-            RustlsConfig::from_pem_file(&config.server.tls_cert_path, &config.server.tls_key_path)
-                .await
-                .map_err(|e| anyhow::anyhow!("TLS config error: {}", e))?;
-
-        let handle = axum_server::Handle::new();
-        let shutdown_handle = handle.clone();
-        tokio::spawn(async move {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut term) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {},
-                        _ = term.recv() => {},
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to install SIGTERM handler, SIGINT only");
-                    tokio::signal::ctrl_c().await.ok();
-                }
-            }
-            tracing::info!("shutdown signal received, stopping API server");
-            let _ = api_shutdown_tx.send(true);
-            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
-        });
-
-        tracing::info!(addr = %addr, "Hyperbytedb listening (TLS)");
-        axum_server::bind_rustls(addr.parse()?, tls_config)
-            .handle(handle)
-            .serve(app.into_make_service())
-            .await?;
-    } else {
-        let api_rx = _api_shutdown_rx;
-        tracing::info!(addr = %addr, "Hyperbytedb listening");
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(nodelay(listener), app)
-            .with_graceful_shutdown(async move {
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(mut term) => {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {},
-                            _ = term.recv() => {},
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to install SIGTERM handler, SIGINT only");
-                        tokio::signal::ctrl_c().await.ok();
-                    }
-                }
-                tracing::info!("shutdown signal received, stopping API server");
-                let _ = api_shutdown_tx.send(true);
-                // Also consume api_rx so it is moved into this future
-                drop(api_rx);
-            })
-            .await?;
-    }
+    transport
+        .serve(ListenerKind::Main, addr, app, shutdown.clone())
+        .await?;
+    transport.stopped(ListenerKind::Main, shutdown).await?;
 
     // ── Phase 2: API is down — stop background flush before drain ───────
     tracing::info!("API server stopped, stopping background services before drain");
@@ -654,19 +690,4 @@ async fn serve_inner(
     tracing::info!("Hyperbytedb shut down cleanly");
 
     Ok(())
-}
-
-/// Accepted connections with Nagle off. Region results stream back in
-/// several small writes; with Nagle each one after the first waited for the
-/// peer's delayed ACK, up to 40 ms on Linux. Every query that touched a
-/// remote region on the UAT cluster took ~55 ms or ~20 ms at random.
-fn nodelay(
-    listener: tokio::net::TcpListener,
-) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
-    use axum::serve::ListenerExt;
-    listener.tap_io(|tcp| {
-        if let Err(e) = tcp.set_nodelay(true) {
-            tracing::debug!(error = %e, "TCP_NODELAY not set");
-        }
-    })
 }

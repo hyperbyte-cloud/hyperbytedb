@@ -36,6 +36,42 @@ impl MeasurementMeta {
         self.materialized && self.materialized_rp.as_deref().is_none_or(|mr| mr == rp)
     }
 
+    /// Add `other`'s field and tag keys, rollups and mean fields that this
+    /// schema lacks. Where both have one, this schema's wins: a schema learned
+    /// from a peer never changes a field's type here. Returns whether anything
+    /// was added.
+    pub fn merge_schema(&mut self, other: &MeasurementMeta) -> bool {
+        let mut changed = false;
+        for (k, v) in &other.field_types {
+            if !self.field_types.contains_key(k) {
+                self.field_types.insert(k.clone(), *v);
+                changed = true;
+            }
+        }
+        for k in &other.tag_keys {
+            if !self.tag_keys.contains(k) {
+                self.tag_keys.push(k.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.tag_keys.sort();
+        }
+        for (k, v) in &other.field_rollups {
+            if !self.field_rollups.contains_key(k) {
+                self.field_rollups.insert(k.clone(), *v);
+                changed = true;
+            }
+        }
+        for (k, v) in &other.mean_fields {
+            if !self.mean_fields.contains_key(k) {
+                self.mean_fields.insert(k.clone(), v.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn field_types_as_tuples(&self) -> Vec<(String, u8)> {
         self.field_types
             .iter()
@@ -66,5 +102,36 @@ mod tests {
         };
         assert!(legacy.refuses_raw_writes("autogen"));
         assert!(legacy.refuses_raw_writes("rollup"));
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// A peer's schema adds the keys this one lacks and never changes a
+    /// field's type here.
+    #[test]
+    fn merging_adds_missing_keys_and_keeps_local_types() {
+        let mut local = MeasurementMeta {
+            name: "cpu".into(),
+            field_types: [("value".to_string(), 0u8)].into(),
+            tag_keys: vec!["host".into()],
+            ..Default::default()
+        };
+        let peer = MeasurementMeta {
+            name: "cpu".into(),
+            field_types: [("value".to_string(), 1u8), ("idle".to_string(), 1u8)].into(),
+            tag_keys: vec!["region".into(), "host".into()],
+            ..Default::default()
+        };
+        assert!(local.merge_schema(&peer));
+        assert_eq!(local.field_types["value"], 0, "the local type stays");
+        assert_eq!(local.field_types["idle"], 1);
+        assert_eq!(
+            local.tag_keys,
+            vec!["host".to_string(), "region".to_string()]
+        );
+        assert!(!local.merge_schema(&peer), "nothing new the second time");
     }
 }

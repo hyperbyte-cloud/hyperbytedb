@@ -75,6 +75,13 @@ pub trait WalPort: Send + Sync {
         false
     }
 
+    /// Reserve row versions for a write this node originates
+    /// ([`WalEntry::version`]) and return the first.
+    fn reserve_version(&self, rows: u64) -> u64;
+
+    /// Note a version taken from a peer, so later local writes go above it.
+    fn observe_version(&self, version: u64);
+
     async fn truncate_before(&self, sequence: u64) -> Result<(), HyperbytedbError>;
     async fn last_sequence(&self) -> Result<u64, HyperbytedbError>;
 
@@ -110,6 +117,20 @@ pub trait WalPort: Send + Sync {
     /// Remove all durable and in-memory WAL entries for `database`.
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
         let _ = database;
+        Ok(())
+    }
+
+    /// Remove every unflushed point of one measurement (`DROP MEASUREMENT`)
+    /// from the durable WAL and the prepared-slot cache, so a flush after the
+    /// drop does not create the table again. Other measurements in the same
+    /// entries stay.
+    async fn purge_measurement(
+        &self,
+        database: &str,
+        retention_policy: &str,
+        measurement: &str,
+    ) -> Result<(), HyperbytedbError> {
+        let _ = (database, retention_policy, measurement);
         Ok(())
     }
 

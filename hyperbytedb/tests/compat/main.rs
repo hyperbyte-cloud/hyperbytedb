@@ -5,6 +5,9 @@
 // Tests collect names into a Vec to assert on them; clearer than the
 // iterator forms the lint would want, and not on any hot path.
 #![allow(clippy::needless_collect)]
+// Real chDB, TCP listeners or reqwest: not built under `cfg(madsim)`;
+// simulation tests live in `madsim_*` test crates.
+#![cfg(not(madsim))]
 
 mod cluster_replication_tests;
 mod combination_tests;

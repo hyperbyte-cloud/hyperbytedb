@@ -4,4 +4,5 @@
 
 pub mod bootstrap;
 pub mod leader_monitor;
+pub mod lost_raft_state;
 pub mod raft_formation;

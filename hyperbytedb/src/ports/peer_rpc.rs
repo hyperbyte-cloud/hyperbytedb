@@ -168,6 +168,14 @@ pub trait PeerRpc: Send + Sync {
         timeout: Duration,
     ) -> Result<crate::domain::cluster::sync::WalSyncResponse, PeerRpcError>;
 
+    /// `GET /internal/raft/read-index`: the leader's commit index, once a
+    /// quorum confirms it still leads.
+    async fn raft_read_index(
+        &self,
+        addr: &str,
+        timeout: Duration,
+    ) -> Result<Option<u64>, PeerRpcError>;
+
     /// `GET /ping`: answered with a success status.
     async fn ping(&self, addr: &str, timeout: Duration) -> Result<(), PeerRpcError>;
 

@@ -497,6 +497,17 @@ impl QueryService for PeerQueryService {
             .collect();
         let stmts = crate::timeseriesql::parse(query)?;
 
+        if stmts
+            .iter()
+            .any(|s| matches!(s, Statement::Select(select) if select.into.is_some()))
+        {
+            // A client write that arrives as a query: see
+            // [`ConsensusPort::confirm_caught_up`].
+            if let Some(consensus) = self.consensus.get() {
+                consensus.confirm_caught_up().await?;
+            }
+        }
+
         if !stmts.iter().any(is_cluster_mutation) {
             return self
                 .inner
@@ -793,11 +804,7 @@ mod tests {
         peer.set_consensus(Arc::new(
             crate::adapters::cluster::raft::consensus::RaftConsensus::new(
                 raft,
-                Arc::new(
-                    crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                        reqwest::Client::new(),
-                    ),
-                ),
+                Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain()),
                 None,
             ),
         ));

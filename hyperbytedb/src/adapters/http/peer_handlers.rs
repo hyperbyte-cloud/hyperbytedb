@@ -8,13 +8,14 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use metrics::{counter, gauge};
 
+use crate::adapters::cluster::raft::read_index as catch_up;
 use crate::application::replication_apply::ReplicationApplyError;
 use crate::domain::cluster::membership::{ClusterMembership, NodeInfo, NodeState};
 use crate::domain::cluster::replication_wire::{
-    HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE, HTTP_HEADER_PRECISION, HTTP_HEADER_REGION,
-    HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC, LINE_PROTOCOL_MEDIA_TYPE_V1,
-    REPLICATE_BATCH_MEDIA_TYPE_V1, ReplicateBatchPart, ReplicateBatchRequest,
-    ReplicateBatchResponse, ReplicatePartOutcome,
+    HTTP_HEADER_APPLIED_INDEX, HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE,
+    HTTP_HEADER_PRECISION, HTTP_HEADER_REGION, HTTP_HEADER_RETENTION_POLICY, HTTP_HEADER_SYNC,
+    HTTP_HEADER_VERSION, LINE_PROTOCOL_MEDIA_TYPE_V1, REPLICATE_BATCH_MEDIA_TYPE_V1,
+    ReplicateBatchPart, ReplicateBatchResponse, ReplicatePartOutcome, decode_replicate_batch,
 };
 use crate::domain::cluster::sync::{
     JoinRequest, JoinResponse, LeaveRequest, LeaveResponse, MetadataEntry, MetadataSnapshot,
@@ -174,7 +175,40 @@ pub async fn handle_replicate_write(
         .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
-    let rx = match queue.try_enqueue(database, retention_policy, precision, body, origin_node_id) {
+    let version = headers
+        .get(HTTP_HEADER_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let applied_index = headers
+        .get(HTTP_HEADER_APPLIED_INDEX)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if let Err(refusal) = await_origins_schema(&state, applied_index).await {
+        return refusal;
+    }
+    if state
+        .dropped_databases
+        .dropped_after(&database, applied_index)
+    {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "ack_seq": 0})),
+        );
+    }
+
+    let rx = match queue.try_enqueue(
+        database,
+        retention_policy,
+        precision,
+        body,
+        origin_node_id,
+        version,
+        applied_index,
+        state.dropped_databases.clone(),
+    ) {
         Ok(rx) => rx,
         Err(ReplicationApplyError::QueueFull) => {
             counter!("hyperbytedb_replication_apply_queue_full_total").increment(1);
@@ -229,24 +263,54 @@ pub async fn handle_replicate_write(
     }
 }
 
+/// Refuse a replicated write, retryably, until this node has applied the Raft
+/// index its origin had (see [`catch_up::applied_through`]). A write without
+/// one (0), or a node without Raft, has nothing to wait for.
+async fn await_origins_schema(
+    state: &AppState,
+    index: u64,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(raft) = state.raft.as_ref().filter(|_| index != 0) else {
+        return Ok(());
+    };
+    if catch_up::applied_through(raft, index).await {
+        return Ok(());
+    }
+    counter!(
+        "hyperbytedb_replicate_rejected_total",
+        "reason" => "behind_origin"
+    )
+    .increment(1);
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": format!("not yet applied log index {index}")})),
+    ))
+}
+
 /// Apply-queue groups for one [`ReplicateBatchRequest`]: parts that share a
-/// database, retention policy, precision and encoding are applied as one job,
-/// so a batch of many small region parts costs one WAL append per group
-/// rather than one per part.
+/// database, retention policy, precision, encoding and version are applied as
+/// one job, so a batch of many small region parts of one write costs one WAL
+/// append rather than one per part.
 struct ReplicateApplyGroup {
     database: String,
     retention_policy: String,
     precision: Option<String>,
+    version: u64,
+    /// The newest of its parts' indexes: a point is dropped only when a drop
+    /// covers even that, so a part is never refused for a drop it followed.
+    applied_index: u64,
     parts: Vec<usize>,
     body: Vec<u8>,
 }
 
 /// Sort the parts of a replicate batch into apply groups. `is_peer(region)`
-/// says whether this node may accept a part for `region`; a part that fails
+/// says whether this node may accept a part for `region`; `is_dropped`, whether
+/// a later `DROP DATABASE` covers it; a part that fails
 /// it is answered `NotARegionPeer` and joins no group.
 fn group_replicate_parts(
     parts: Vec<ReplicateBatchPart>,
     is_peer: impl Fn(u64) -> bool,
+    is_dropped: impl Fn(&ReplicateBatchPart) -> bool,
 ) -> (Vec<ReplicatePartOutcome>, Vec<ReplicateApplyGroup>) {
     let mut outcomes = vec![ReplicatePartOutcome::Accepted; parts.len()];
     let mut groups: Vec<ReplicateApplyGroup> = Vec::new();
@@ -262,11 +326,16 @@ fn group_replicate_parts(
             outcomes[i] = ReplicatePartOutcome::NotARegionPeer;
             continue;
         }
+        // Accepted and discarded: the sender has nothing more to deliver.
+        if is_dropped(&part) {
+            continue;
+        }
         let binary = crate::domain::point_codec::is_binary_points(&part.body);
         let group = groups.iter_mut().find(|g| {
             g.database == part.database
                 && g.retention_policy == part.retention_policy
                 && g.precision == part.precision
+                && g.version == part.version
                 && crate::domain::point_codec::is_binary_points(&g.body) == binary
         });
         match group {
@@ -275,12 +344,15 @@ fn group_replicate_parts(
                 // serves both encodings.
                 g.body.push(b'\n');
                 g.body.extend_from_slice(&part.body);
+                g.applied_index = g.applied_index.max(part.applied_index);
                 g.parts.push(i);
             }
             None => groups.push(ReplicateApplyGroup {
                 database: part.database,
                 retention_policy: part.retention_policy,
                 precision: part.precision,
+                version: part.version,
+                applied_index: part.applied_index,
                 parts: vec![i],
                 body: part.body,
             }),
@@ -296,7 +368,7 @@ pub async fn handle_replicate_batch(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let req: ReplicateBatchRequest = match bincode::deserialize(&body) {
+    let req = match decode_replicate_batch(&body) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -320,6 +392,11 @@ pub async fn handle_replicate_batch(
         )
             .into_response();
     };
+    // The whole request waits for its newest part; a refused sender retries.
+    let applied_index = req.parts.iter().map(|p| p.applied_index).max().unwrap_or(0);
+    if let Err(refusal) = await_origins_schema(&state, applied_index).await {
+        return refusal.into_response();
+    }
 
     // Same narrow region check as the single-part path: refuse only a part
     // for a region this node is known not to hold.
@@ -328,11 +405,19 @@ pub async fn handle_replicate_batch(
         None => None,
     };
     let node_id = state.node_id;
-    let (mut outcomes, groups) = group_replicate_parts(req.parts, |region_id| {
-        map.as_ref()
-            .and_then(|m| crate::application::shard_routing::region_by_id(m, region_id))
-            .is_none_or(|r| r.peers.contains(&node_id))
-    });
+    let (mut outcomes, groups) = group_replicate_parts(
+        req.parts,
+        |region_id| {
+            map.as_ref()
+                .and_then(|m| crate::application::shard_routing::region_by_id(m, region_id))
+                .is_none_or(|r| r.peers.contains(&node_id))
+        },
+        |part| {
+            state
+                .dropped_databases
+                .dropped_after(&part.database, part.applied_index)
+        },
+    );
     let refused = outcomes
         .iter()
         .filter(|o| **o == ReplicatePartOutcome::NotARegionPeer)
@@ -352,6 +437,9 @@ pub async fn handle_replicate_batch(
             g.precision,
             Bytes::from(g.body),
             req.origin_node,
+            g.version,
+            g.applied_index,
+            state.dropped_databases.clone(),
         ) {
             Ok(_) => continue,
             Err(ReplicationApplyError::QueueFull) => {
@@ -632,10 +720,74 @@ pub async fn handle_sync_manifest(State(state): State<Arc<AppState>>) -> impl In
     }
 }
 
+/// A peer's measurement schema with a key it learned
+/// (`adapters::cluster::schema_gossip`). It is merged into this node's schema
+/// and the chDB table gets the columns, so a query this node coordinates names
+/// every field the cluster stores, not only those of rows that landed here.
+pub async fn handle_schema_announcement(
+    State(state): State<Arc<AppState>>,
+    Json(announcement): Json<crate::domain::cluster::sync::SchemaAnnouncement>,
+) -> impl IntoResponse {
+    match apply_schema_announcement(&state, &announcement).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_schema_announcement(
+    state: &AppState,
+    announcement: &crate::domain::cluster::sync::SchemaAnnouncement,
+) -> Result<(), crate::error::HyperbytedbError> {
+    let (db, rp) = (&announcement.database, &announcement.retention_policy);
+    let incoming = &announcement.measurement;
+    // Known first: storing it below must not send it on again.
+    if let Some(gossip) = &state.schema_gossip {
+        gossip.mark_known(db, rp, incoming, state.metadata.registration_epoch());
+    }
+    if state.metadata.get_database(db).await?.is_none() {
+        // Not created here yet; the schema comes with the next metadata sync.
+        return Ok(());
+    }
+    let mut merged = match state
+        .metadata
+        .get_measurement(db, rp, &incoming.name)
+        .await?
+    {
+        Some(local) => local,
+        None => crate::domain::measurement::MeasurementMeta {
+            name: incoming.name.clone(),
+            materialized: incoming.materialized,
+            materialized_rp: incoming.materialized_rp.clone(),
+            ..Default::default()
+        },
+    };
+    if merged.merge_schema(incoming) {
+        state.metadata.register_measurement(db, rp, &merged).await?;
+    }
+    state
+        .points_sink
+        .ensure_measurement_schema(db, rp, &merged)
+        .await
+}
+
 /// Stream the full metadata snapshot as JSON.
 pub async fn handle_sync_metadata(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Read before the entries: they then reflect at least this index, which
+    // is what a syncing node compares its recorded drops against.
+    let applied_index = state
+        .raft
+        .as_ref()
+        .and_then(|r| r.metrics().borrow().last_applied)
+        .map_or(0, |id| id.index);
     match build_metadata_snapshot(&state.metadata).await {
-        Ok(snapshot) => (StatusCode::OK, Json(serde_json::json!(snapshot))),
+        Ok(mut snapshot) => {
+            snapshot.applied_index = applied_index;
+            (StatusCode::OK, Json(serde_json::json!(snapshot)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -669,6 +821,7 @@ pub async fn handle_sync_wal(
                     retention_policy: entry.retention_policy,
                     points: entry.points,
                     origin_node_id: entry.origin_node_id,
+                    version: entry.version,
                 })
                 .collect();
 
@@ -849,17 +1002,19 @@ async fn build_metadata_snapshot(
         }
     }
 
-    Ok(MetadataSnapshot { entries })
+    Ok(MetadataSnapshot {
+        entries,
+        applied_index: 0,
+    })
 }
 
 /// Triggers a background re-sync on this node. Idempotent: returns 200 if
 /// a sync is already running, 202 if a new sync was started.
 pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-    if SYNC_IN_PROGRESS
+    let sync_in_progress = state.sync_trigger_in_progress.clone();
+    if sync_in_progress
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
@@ -875,7 +1030,7 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
     let membership = match &state.membership {
         Some(m) => m.clone(),
         None => {
-            SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
+            sync_in_progress.store(false, Ordering::SeqCst);
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -897,6 +1052,7 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
     let sharded = state.shard_routing.is_some();
     let cluster_auth = state.cluster_auth.clone();
     let runtime_settings = state.runtime_settings.clone();
+    let dropped_databases = state.dropped_databases.clone();
 
     let membership_clone = membership.clone();
 
@@ -926,13 +1082,15 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
                 fallback_peers,
                 Arc::new(
                     crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client({
-                        use crate::adapters::cluster::peer_http::PeerHttp;
+                        use crate::ports::peer_http::PeerHttp;
                         let auth = &cluster_auth;
-                        auth.build(auth.client_builder())
+                        auth.client(crate::ports::peer_http::PeerClientOptions::default())
                     }),
                 ),
             );
-        sync_client = sync_client.with_runtime_settings(runtime_settings);
+        sync_client = sync_client
+            .with_runtime_settings(runtime_settings)
+            .with_dropped_databases(dropped_databases);
         // Only a sharded node syncs a shard map. `state.shard_map` is a
         // `DisabledShardMap` otherwise, never `None`: attaching it made a
         // replicated node take the sharded reconnect path, which skips WAL
@@ -1000,7 +1158,7 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
             m.set_needs_sync(node_id, sync_failed);
         }
         gauge!("hyperbytedb_cluster_node_state").set(1.0);
-        SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
+        sync_in_progress.store(false, Ordering::SeqCst);
     });
 
     (
@@ -1080,6 +1238,8 @@ mod replicate_batch_tests {
             precision: None,
             region_id: region,
             body: body.to_vec(),
+            version: 0,
+            applied_index: 0,
         }
     }
 
@@ -1095,7 +1255,7 @@ mod replicate_batch_tests {
             part("a", None, b"cpu v=5"),
             part("", Some(5), b"cpu v=6"),
         ];
-        let (outcomes, groups) = group_replicate_parts(parts, |region| region != 7);
+        let (outcomes, groups) = group_replicate_parts(parts, |region| region != 7, |_| false);
         assert_eq!(outcomes[1], ReplicatePartOutcome::NotARegionPeer);
         assert!(matches!(outcomes[6], ReplicatePartOutcome::Failed(_)));
         let shape: Vec<(&str, Vec<usize>)> = groups

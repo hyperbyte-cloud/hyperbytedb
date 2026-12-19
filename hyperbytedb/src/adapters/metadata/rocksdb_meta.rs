@@ -269,9 +269,22 @@ fn user_prefix() -> Vec<u8> {
     b"user:".to_vec()
 }
 
+fn user_dropped_key(username: &str) -> Vec<u8> {
+    format!("dropped-user:{username}").into_bytes()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DbValue {
     database: Database,
+}
+
+/// Bumps a counter when dropped: after a removal, however far it got.
+struct BumpOnExit<'a>(&'a AtomicU64);
+
+impl Drop for BumpOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub struct RocksDbMetadata {
@@ -280,9 +293,8 @@ pub struct RocksDbMetadata {
     /// (measurement create/delete, db create/drop). Used by
     /// `meas_list_cache` to detect a stale snapshot.
     generation: AtomicU64,
-    /// Bumped whenever measurements, series or whole databases / retention
-    /// policies are dropped; see [`MetadataPort::drop_generation`].
-    drop_generation: AtomicU64,
+    /// See [`MetadataPort::registration_epoch`].
+    registration_epoch: AtomicU64,
     db_cache: RwLock<HashMap<String, Database>>,
     meas_cache: RwLock<HashMap<String, MeasurementMeta>>,
     /// Storage keys of tag values already persisted. Warmed with the counts
@@ -312,6 +324,8 @@ pub struct RocksDbMetadata {
     cq_cache: RwLock<Option<Vec<ContinuousQueryDef>>>,
     /// MV list cache: all materialized views, invalidated on MV DDL.
     mv_cache: RwLock<Option<Vec<MaterializedViewDef>>>,
+    /// Told about each measurement schema stored with a change.
+    schema_listener: std::sync::OnceLock<Arc<dyn crate::ports::metadata::SchemaChangeListener>>,
 }
 
 impl RocksDbMetadata {
@@ -375,6 +389,11 @@ impl RocksDbMetadata {
         cf_opts.set_block_based_table_factory(&block_opts);
         cf_opts.set_max_write_buffer_number(2);
         cf_opts.set_write_buffer_size(8 * 1024 * 1024);
+        #[cfg(madsim)]
+        {
+            crate::adapters::sim_rocksdb::track(path.as_ref(), &mut opts);
+            crate::adapters::sim_rocksdb::tune(&mut cf_opts);
+        }
         let cfs = vec![ColumnFamilyDescriptor::new(META_CF, cf_opts)];
 
         let db = Arc::new(
@@ -386,7 +405,7 @@ impl RocksDbMetadata {
         Ok(Self {
             db,
             generation: AtomicU64::new(0),
-            drop_generation: AtomicU64::new(0),
+            registration_epoch: AtomicU64::new(0),
             db_cache: RwLock::new(HashMap::new()),
             meas_cache: RwLock::new(HashMap::new()),
             tag_known: Arc::new(RwLock::new(HashSet::new())),
@@ -400,7 +419,23 @@ impl RocksDbMetadata {
             tombstone_cache: RwLock::new(HashMap::new()),
             cq_cache: RwLock::new(None),
             mv_cache: RwLock::new(None),
+            schema_listener: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Report every measurement schema this node stores with a change to
+    /// `listener` from now on. Set once.
+    pub fn set_schema_listener(
+        &self,
+        listener: Arc<dyn crate::ports::metadata::SchemaChangeListener>,
+    ) {
+        let _ = self.schema_listener.set(listener);
+    }
+
+    fn schema_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
+        if let Some(listener) = self.schema_listener.get() {
+            listener.measurement_changed(db, rp, meta, self.registration_epoch());
+        }
     }
 
     fn tag_value_writer(&self) -> TagValueWriter {
@@ -575,10 +610,34 @@ where
     })?
 }
 
+impl RocksDbMetadata {
+    async fn write_user_dropped_mark(
+        &self,
+        username: &str,
+        dropped: bool,
+    ) -> Result<(), HyperbytedbError> {
+        let rdb = self.db.clone();
+        let key = user_dropped_key(username);
+        meta_blocking(move || {
+            let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
+                HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            if dropped {
+                rdb.put_cf(&cf, key, b"1")
+            } else {
+                rdb.delete_cf(&cf, key)
+            }
+            .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl MetadataPort for RocksDbMetadata {
-    fn drop_generation(&self) -> u64 {
-        self.drop_generation.load(Ordering::Acquire)
+    fn registration_epoch(&self) -> u64 {
+        self.registration_epoch.load(Ordering::SeqCst)
     }
 
     async fn create_database(&self, name: &str) -> Result<(), HyperbytedbError> {
@@ -590,7 +649,7 @@ impl MetadataPort for RocksDbMetadata {
             database: db.clone(),
         })
         .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
-        meta_blocking(move || {
+        let created = meta_blocking(move || {
             let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
                 HyperbytedbError::Metadata("metadata column family not found".into())
             })?;
@@ -599,15 +658,19 @@ impl MetadataPort for RocksDbMetadata {
                 .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?
                 .is_some()
             {
-                return Ok(());
+                return Ok(false);
             }
             rdb.put_cf(&cf, key, value).map_err(|e| {
                 HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
             })?;
-            Ok(())
+            Ok(true)
         })
         .await?;
-        self.db_cache.write().insert(name_owned, db);
+        // An existing database keeps its stored record. Caching the blank one
+        // would let the next read-modify-write drop its retention policies.
+        if created {
+            self.db_cache.write().insert(name_owned, db);
+        }
         Ok(())
     }
 
@@ -745,7 +808,7 @@ impl MetadataPort for RocksDbMetadata {
         measurement: Option<&str>,
         _predicate_sql: &str,
     ) -> Result<usize, HyperbytedbError> {
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_s = db.to_string();
         let rp_s = rp.to_string();
@@ -801,8 +864,6 @@ impl MetadataPort for RocksDbMetadata {
                 }
             });
         }
-        // Again once done: a cache refilled while the drop ran is stale.
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
         Ok(removed)
     }
 
@@ -814,6 +875,7 @@ impl MetadataPort for RocksDbMetadata {
         start: u64,
         end: u64,
     ) -> Result<usize, HyperbytedbError> {
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_s = db.to_string();
         let rp_s = rp.to_string();
@@ -883,7 +945,7 @@ impl MetadataPort for RocksDbMetadata {
     }
 
     async fn drop_database(&self, name: &str) -> Result<(), HyperbytedbError> {
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let name_owned = name.to_string();
         meta_blocking(move || {
@@ -940,8 +1002,6 @@ impl MetadataPort for RocksDbMetadata {
         // Structural change — invalidate the `meas_list_cache`
         // snapshot for this database.
         self.generation.fetch_add(1, Ordering::Relaxed);
-        // Again once done: a cache refilled while the drop ran is stale.
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1061,7 +1121,7 @@ impl MetadataPort for RocksDbMetadata {
     }
 
     async fn drop_retention_policy(&self, db: &str, name: &str) -> Result<(), HyperbytedbError> {
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
+        let _forget = BumpOnExit(&self.registration_epoch);
         let mut db_obj = self
             .get_database(db)
             .await?
@@ -1095,8 +1155,6 @@ impl MetadataPort for RocksDbMetadata {
         })
         .await?;
         self.db_cache.write().insert(db_name, db_obj);
-        // Again once done: a cache refilled while the drop ran is stale.
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1153,6 +1211,7 @@ impl MetadataPort for RocksDbMetadata {
         // Structural change. Bump for the same reason as the explicit
         // `meas_list_cache.remove(db)` above.
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.schema_changed(db, rp, measurement);
         Ok(())
     }
 
@@ -1884,6 +1943,9 @@ impl MetadataPort for RocksDbMetadata {
                 }
             }
             self.meas_list_cache.write().remove(db);
+            for (_, _, m) in &meas_updates {
+                self.schema_changed(db, rp, m);
+            }
         }
         Ok(())
     }
@@ -1958,9 +2020,13 @@ impl MetadataPort for RocksDbMetadata {
     async fn drop_user(&self, username: &str) -> Result<(), HyperbytedbError> {
         let rdb = self.db.clone();
         let key = user_key(username);
+        let dropped = user_dropped_key(username);
         meta_blocking(move || {
             let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
                 HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            rdb.put_cf(&cf, &dropped, b"1").map_err(|e| {
+                HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
             })?;
             rdb.delete_cf(&cf, key).map_err(|e| {
                 HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
@@ -1970,6 +2036,29 @@ impl MetadataPort for RocksDbMetadata {
         .await?;
         self.user_cache.write().remove(username);
         Ok(())
+    }
+
+    async fn note_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError> {
+        self.write_user_dropped_mark(username, true).await
+    }
+
+    async fn user_was_dropped(&self, username: &str) -> Result<bool, HyperbytedbError> {
+        let rdb = self.db.clone();
+        let key = user_dropped_key(username);
+        meta_blocking(move || {
+            let cf = rdb.cf_handle(META_CF).ok_or_else(|| {
+                HyperbytedbError::Metadata("metadata column family not found".into())
+            })?;
+            Ok(rdb
+                .get_cf(&cf, key)
+                .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?
+                .is_some())
+        })
+        .await
+    }
+
+    async fn clear_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError> {
+        self.write_user_dropped_mark(username, false).await
     }
 
     async fn get_user(&self, username: &str) -> Result<Option<StoredUser>, HyperbytedbError> {
@@ -2098,7 +2187,7 @@ impl MetadataPort for RocksDbMetadata {
         rp: &str,
         name: &str,
     ) -> Result<(), HyperbytedbError> {
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
+        let _forget = BumpOnExit(&self.registration_epoch);
         let rdb = self.db.clone();
         let db_owned = db.to_string();
         let name_owned = name.to_string();
@@ -2189,8 +2278,6 @@ impl MetadataPort for RocksDbMetadata {
         // Bump the structural generation so the `meas_list_cache`
         // snapshot for this database invalidates on next read.
         self.generation.fetch_add(1, Ordering::Relaxed);
-        // Again once done: a cache refilled while the drop ran is stale.
-        self.drop_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2201,8 +2288,21 @@ impl MetadataPort for RocksDbMetadata {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError> {
-        let rdb = self.db.clone();
         let id = uuid::Uuid::new_v4().to_string();
+        self.import_tombstone(db, rp, measurement, &id, predicate_sql)
+            .await?;
+        Ok(id)
+    }
+
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError> {
+        let rdb = self.db.clone();
         let key = format!("tombstone:{}:{}:{}:{}", db, rp, measurement, id);
         let predicate = predicate_sql.as_bytes().to_vec();
         meta_blocking(move || {
@@ -2217,7 +2317,7 @@ impl MetadataPort for RocksDbMetadata {
         .await?;
         let tomb_key = format!("{}:{}:{}", db, rp, measurement);
         self.tombstone_cache.write().remove(&tomb_key);
-        Ok(id)
+        Ok(())
     }
 
     async fn list_tombstones(
@@ -2700,6 +2800,25 @@ mod series_range_tests {
         assert!(got.field_types.is_empty());
     }
 
+    /// A tombstone imported from a peer keeps the peer's id, so importing it
+    /// again (every metadata resync does) leaves one copy, not two.
+    #[tokio::test]
+    async fn importing_a_tombstone_twice_keeps_one_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        let id = meta
+            .store_tombstone("db", "autogen", "m", "host = 'a'")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            meta.import_tombstone("db", "autogen", "m", &id, "host = 'a'")
+                .await
+                .unwrap();
+        }
+        let all = meta.list_tombstones("db", "autogen", "m").await.unwrap();
+        assert_eq!(all, vec![(id, "host = 'a'".to_string())]);
+    }
+
     /// A tag value already on disk is not new after a restart: rewriting
     /// host=a after one counted it again (SHOW TAG VALUES CARDINALITY 3 for
     /// a and b) and made it look new to the cardinality limit.
@@ -3023,5 +3142,37 @@ mod series_range_tests {
         assert_eq!(median(10, 1 << 62).await.unwrap(), Some(1_000));
         assert_eq!(median(1 << 40, u64::MAX).await.unwrap(), Some(1 << 62));
         assert_eq!(median(2, 10).await.unwrap(), None);
+    }
+
+    /// A repeated CREATE DATABASE (replicated to peers, or imported by peer
+    /// sync) must not hide the existing retention policies from the next
+    /// read-modify-write, which would persist the loss.
+    #[tokio::test]
+    async fn create_existing_database_keeps_retention_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        meta.create_database("db").await.unwrap();
+        let policy = |name: &str| RetentionPolicy {
+            name: name.to_string(),
+            is_default: false,
+            ..RetentionPolicy::autogen()
+        };
+        meta.create_retention_policy("db", policy("rp0"))
+            .await
+            .unwrap();
+
+        meta.create_database("db").await.unwrap();
+        meta.create_retention_policy("db", policy("rp1"))
+            .await
+            .unwrap();
+
+        let names: Vec<String> = meta
+            .list_retention_policies("db")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|rp| rp.name)
+            .collect();
+        assert_eq!(names, ["autogen", "rp0", "rp1"]);
     }
 }

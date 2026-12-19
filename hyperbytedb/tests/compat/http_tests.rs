@@ -146,6 +146,7 @@ impl HttpTestContext {
             wal_batcher_alive: None,
             disk_read_only: None,
             sharding_enabled: false,
+            schema_gossip: None,
             shard_map: None,
             shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
             shard_routing: None,
@@ -153,6 +154,11 @@ impl HttpTestContext {
             ingest_cardinality:
                 hyperbytedb::application::ingest_metadata::IngestCardinalityLimits::default(),
             ingest_schema_cache: Default::default(),
+            sync_trigger_in_progress: Default::default(),
+            catch_up: Default::default(),
+            dropped_databases: Default::default(),
+            lost_raft_state: Default::default(),
+            rollup_wait_since: Default::default(),
             cluster_replication: hyperbytedb::config::ReplicationConfig::default(),
         });
 

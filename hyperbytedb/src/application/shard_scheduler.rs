@@ -743,7 +743,7 @@ impl ShardScheduler {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(madsim)))]
     async fn seed_rollup_dest(&self, key: &MeasurementKey) {
         self.rollup_dests.write().await.insert(key.clone(), ());
     }
@@ -960,7 +960,7 @@ impl ShardScheduler {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(madsim)))]
     fn movers_in_flight(&self) -> usize {
         self.schedule_limit() - self.movers.available_permits()
     }
@@ -2908,7 +2908,8 @@ impl Drop for ClearOnDrop<'_> {
     }
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod tests {
     use crate::adapters::cluster::peer_client::PeerClient;
     /// Seconds since the epoch, for regions' `transfer_first_seen`.
@@ -2926,11 +2927,7 @@ mod tests {
         Arc::new(
             crate::adapters::cluster::raft::consensus::RaftConsensus::new(
                 raft,
-                Arc::new(
-                    crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                        reqwest::Client::new(),
-                    ),
-                ),
+                Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain()),
                 None,
             ),
         )
@@ -4055,6 +4052,7 @@ mod tests {
                     retention_policy: "autogen".into(),
                     points,
                     origin_node_id: 0,
+                    version: 0,
                 })
                 .await
                 .unwrap();
@@ -5694,9 +5692,7 @@ mod tests {
     /// remote copy of a scale-up ran past it and was restarted from nothing.
     #[tokio::test]
     async fn a_rehome_times_out_on_silence_not_on_total_time() {
-        let http = crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-            reqwest::Client::new(),
-        );
+        let http = crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain();
         let idle = Duration::from_millis(300);
         let req = sample_rehome_request();
 
@@ -5728,9 +5724,7 @@ mod tests {
         )
         .await;
         let err = post_rehome(
-            &crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                reqwest::Client::new(),
-            ),
+            &crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain(),
             &rehome_addr(&url),
             &sample_rehome_request(),
             Duration::from_secs(5),

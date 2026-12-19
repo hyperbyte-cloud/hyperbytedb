@@ -10,8 +10,28 @@ pub use crate::domain::materialized_view::MaterializedViewDef;
 pub use crate::domain::measurement::MeasurementMeta;
 pub use crate::domain::user::StoredUser;
 
+/// Told when this node stores a measurement schema that changed: a field or
+/// tag key, rollup or mean field it did not have. Sharded clusters use it to
+/// share new keys with every node, since a node otherwise learns a field only
+/// from rows that land on it.
+pub trait SchemaChangeListener: Send + Sync {
+    /// `registration_epoch` is [`MetadataPort::registration_epoch`] after
+    /// the change: when it has risen, something was dropped.
+    fn measurement_changed(
+        &self,
+        db: &str,
+        rp: &str,
+        meta: &MeasurementMeta,
+        registration_epoch: u64,
+    );
+}
+
 #[async_trait]
 pub trait MetadataPort: Send + Sync {
+    /// Rises whenever measurement or series registrations are removed, so
+    /// that callers caching "already registered" know to forget it.
+    fn registration_epoch(&self) -> u64;
+
     // Database operations
     async fn create_database(&self, name: &str) -> Result<(), HyperbytedbError>;
     async fn create_database_with(
@@ -46,14 +66,6 @@ pub trait MetadataPort: Send + Sync {
     }
     async fn drop_database(&self, name: &str) -> Result<(), HyperbytedbError>;
 
-    /// A counter that grows each time a database, retention policy,
-    /// measurement or series is dropped. In-memory caches of what has been
-    /// registered (the ingest schema cache) start over when it changes:
-    /// otherwise a measurement written again after `DROP MEASUREMENT` was
-    /// taken to be registered still, and lost its fields.
-    fn drop_generation(&self) -> u64 {
-        0
-    }
     async fn list_databases(&self) -> Result<Vec<Database>, HyperbytedbError>;
     async fn get_database(&self, name: &str) -> Result<Option<Database>, HyperbytedbError>;
 
@@ -381,6 +393,11 @@ pub trait MetadataPort: Send + Sync {
         user: &crate::domain::user::StoredUser,
     ) -> Result<(), HyperbytedbError>;
     async fn drop_user(&self, username: &str) -> Result<(), HyperbytedbError>;
+    /// A dropped user must not come back from a peer's metadata snapshot.
+    /// `create_user` clears it, so a later CREATE USER is a new user.
+    async fn note_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError>;
+    async fn user_was_dropped(&self, username: &str) -> Result<bool, HyperbytedbError>;
+    async fn clear_user_dropped(&self, username: &str) -> Result<(), HyperbytedbError>;
     async fn get_user(&self, username: &str) -> Result<Option<StoredUser>, HyperbytedbError>;
     async fn list_users(&self) -> Result<Vec<String>, HyperbytedbError>;
 
@@ -412,6 +429,16 @@ pub trait MetadataPort: Send + Sync {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError>;
+    /// Store a tombstone under the id it already has on a peer. Importing the
+    /// same tombstone again overwrites it instead of adding a copy.
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError>;
     async fn list_tombstones(
         &self,
         db: &str,

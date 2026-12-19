@@ -8,7 +8,13 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
+// Under `cfg(madsim)` the same middleware on the simulated timer; see
+// `sim_timeout`.
+#[cfg(madsim)]
+use crate::adapters::http::sim_timeout::TimeoutLayer;
+#[cfg(not(madsim))]
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::TraceLayer;
 
 use crate::adapters::cluster::peer_client::PeerClient;
 use crate::adapters::cluster::raft::HyperbytedbRaft;
@@ -82,6 +88,8 @@ pub struct AppState {
     pub replication_log: Option<Arc<ReplicationLog>>,
     pub drain_service: Option<Arc<DrainService>>,
     pub raft: Option<HyperbytedbRaft>,
+    /// Refuses data writes until a restarted node has caught up.
+    pub catch_up: Arc<crate::adapters::cluster::raft::read_index::CatchUpGate>,
     pub auth_enabled: bool,
     /// This node's runtime settings (`SET`, `SHOW SETTINGS`).
     pub runtime_settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
@@ -118,6 +126,8 @@ pub struct AppState {
     /// Set when `[disk] enabled`; `true` when free space is below readonly threshold.
     pub disk_read_only: Option<Arc<AtomicBool>>,
     pub sharding_enabled: bool,
+    /// Shares new measurement keys with peers (sharded clusters only).
+    pub schema_gossip: Option<Arc<crate::adapters::cluster::schema_gossip::SchemaGossip>>,
     pub shard_map: Option<Arc<dyn ShardMapPort>>,
     pub shard_location_cache: Arc<ShardLocationCache>,
     pub shard_routing: Option<Arc<ShardRoutingContext>>,
@@ -127,6 +137,38 @@ pub struct AppState {
     /// and forwarded shard writes so steady-state batches skip metadata I/O.
     pub ingest_schema_cache: Arc<crate::application::ingest_metadata::IngestSchemaCache>,
     pub cluster_replication: ReplicationConfig,
+    /// Set while a `/internal/sync/trigger` re-sync runs on this node. One
+    /// per node: it used to be a process-wide `static`, which is the same
+    /// thing with one node per process, but the simulation rig runs many
+    /// nodes (and runs) in one process.
+    pub sync_trigger_in_progress: Arc<AtomicBool>,
+    /// When this node first found itself evacuated with view rollups still
+    /// here (see `ping::rollup_wait_expired`). One per node, like
+    /// [`Self::sync_trigger_in_progress`] (it was a process-wide `static`).
+    pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
+    /// Applied `DROP DATABASE`s, for refusing replicated rows they cover.
+    pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    /// Whether this node came back with an empty Raft store and must not
+    /// vote yet ([`crate::application::cluster::lost_raft_state`]).
+    pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
+}
+
+impl AppState {
+    /// Wait until this node may store a client write; see
+    /// [`CatchUpGate`](crate::adapters::cluster::raft::read_index::CatchUpGate).
+    pub async fn confirm_caught_up(&self) -> Result<(), crate::error::HyperbytedbError> {
+        let rpc = self
+            .peer_client
+            .clone()
+            .map(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::new);
+        self.catch_up
+            .confirm(
+                self.raft.as_ref(),
+                rpc.as_ref()
+                    .map(|r| r as &dyn crate::ports::peer_rpc::PeerRpc),
+            )
+            .await
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -262,6 +304,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         if state.sharding_enabled {
             cluster_router = cluster_router
                 .route(
+                    "/internal/schema",
+                    post(peer_handlers::handle_schema_announcement),
+                )
+                .route(
                     "/internal/shard/bootstrap",
                     post(shard_handlers::handle_shard_bootstrap),
                 )
@@ -330,12 +376,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 get(raft_handlers::handle_raft_metrics),
             )
             .route(
+                "/internal/raft/admitted",
+                post(raft_handlers::handle_raft_admitted),
+            )
+            .route(
                 "/cluster/raft/add-learner",
                 post(raft_handlers::handle_add_learner),
             )
             .route(
                 "/cluster/raft/change-membership",
                 post(raft_handlers::handle_change_membership),
+            )
+            .route(
+                "/internal/raft/read-index",
+                get(raft_handlers::handle_read_index),
             )
             .route(
                 "/cluster/raft/client-write",
@@ -500,7 +554,8 @@ pub fn build_control_router(state: Arc<AppState>) -> Router {
     router.with_state(state)
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod layer_routes_tests {
     use super::layer_routes;
     use axum::{Router, http::StatusCode, routing::get};

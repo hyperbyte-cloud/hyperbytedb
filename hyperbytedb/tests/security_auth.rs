@@ -1,6 +1,10 @@
 //! Security-focused HTTP integration tests: cluster+auth route gating,
 //! statement summary auth/redaction, and GRANT/REVOKE enforcement.
 
+// Real chDB, TCP listeners or reqwest: not built under `cfg(madsim)`;
+// simulation tests live in `madsim_*` test crates.
+#![cfg(not(madsim))]
+
 use hyperbytedb::config::ReplicationConfig;
 use std::sync::Arc;
 
@@ -179,12 +183,18 @@ async fn start_auth_cluster_node_with(
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
         shard_scheduler: None,
         ingest_cardinality: IngestCardinalityLimits::default(),
         ingest_schema_cache: Default::default(),
+        sync_trigger_in_progress: Default::default(),
+        catch_up: Default::default(),
+        dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
+        rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
 
@@ -466,13 +476,13 @@ async fn grant_revoke_controls_query_access() {
 #[serial(chdb)]
 async fn the_cluster_token_opens_internal_routes_only() {
     use hyperbytedb::adapters::cluster::cluster_auth::{self, ClusterAuth};
-    use hyperbytedb::adapters::cluster::peer_http::PeerHttp;
+    use hyperbytedb::ports::peer_http::{PeerClientOptions, PeerHttp};
 
     let dir = tempfile::tempdir().unwrap();
     let auth = ClusterAuth::new(Some("cluster-s3cret")).unwrap();
     let node = start_auth_cluster_node_with(dir.path(), auth.clone()).await;
     let plain = reqwest::Client::new();
-    let peer = auth.client_builder().build().unwrap();
+    let peer = auth.client(PeerClientOptions::default());
     let membership = format!("{}/internal/membership", node.url);
 
     let status = |r: reqwest::Response| r.status();
@@ -494,28 +504,29 @@ async fn the_cluster_token_opens_internal_routes_only() {
         "a wrong token is refused even alongside an admin login"
     );
     assert_eq!(
-        status(peer.get(&membership).send().await.unwrap()),
+        peer.get(&membership).send().await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
-        status(
-            peer.post(format!("{}/write", node.url))
-                .query(&[("db", "mydb")])
-                .body("cpu,host=a value=1")
-                .send()
-                .await
-                .unwrap()
-        ),
+        peer.post(format!("{}/write?db=mydb", node.url))
+            .body("cpu,host=a value=1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAUTHORIZED,
         "the token is not a user"
     );
     let other_cluster = ClusterAuth::new(Some("another-cluster"))
         .unwrap()
-        .client_builder()
-        .build()
-        .unwrap();
+        .client(PeerClientOptions::default());
     assert_eq!(
-        status(other_cluster.get(&membership).send().await.unwrap()),
+        other_cluster
+            .get(&membership)
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAUTHORIZED,
         "another cluster's peers are refused"
     );

@@ -252,6 +252,12 @@ struct CountingWal {
 
 #[async_trait]
 impl hyperbytedb::ports::wal::WalPort for CountingWal {
+    fn reserve_version(&self, rows: u64) -> u64 {
+        self.inner.reserve_version(rows)
+    }
+    fn observe_version(&self, version: u64) {
+        self.inner.observe_version(version);
+    }
     async fn append(
         &self,
         entry: hyperbytedb::domain::wal::WalEntry,

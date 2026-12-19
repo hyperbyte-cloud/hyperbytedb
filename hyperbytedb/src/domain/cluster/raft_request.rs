@@ -86,3 +86,11 @@ mod tests {
         );
     }
 }
+
+/// The leader's answer on `/internal/raft/read-index`: its commit index,
+/// confirmed by a quorum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadIndex {
+    /// `None` while nothing is committed.
+    pub index: Option<u64>,
+}

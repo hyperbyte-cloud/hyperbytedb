@@ -89,6 +89,10 @@ pub async fn handle_write(
         }
     }
 
+    // A node behind on the cluster may not have seen a committed DROP yet,
+    // and applying it later would purge whatever this write stored.
+    state.confirm_caught_up().await?;
+
     let db = params
         .db
         .filter(|s| !s.is_empty())

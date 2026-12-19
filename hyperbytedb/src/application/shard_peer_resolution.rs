@@ -145,16 +145,32 @@ pub fn resolve_region_peers(
     out
 }
 
-/// Active replication targets for a region (all Active peers except self).
+/// Replication targets for a region: every other peer still in the cluster,
+/// serving or not. A peer that is down, syncing or draining is included so
+/// the sender holds the write for it: `PeerClient` sends to serving peers and
+/// queues a hint for the rest, which the hinted-handoff watcher replays when
+/// the peer is back. Leaving it out lost the write on that peer for good: a
+/// sharded node's reconnect sync does not pull rows. A `Leaving` peer, and
+/// any region that is not serving, gets nothing.
 #[must_use]
-pub fn active_region_peer_targets(
+pub fn region_replication_peers(
     region: &ShardRegion,
     self_id: u64,
     membership: &ClusterMembership,
 ) -> Vec<u64> {
-    resolve_region_peers(region, self_id, membership, RegionTargetRole::Replicate)
-        .into_iter()
-        .filter(|id| *id != self_id)
+    if !region.is_serving() {
+        return Vec::new();
+    }
+    region
+        .peers
+        .iter()
+        .copied()
+        .filter(|id| {
+            *id != self_id
+                && membership
+                    .get_node(*id)
+                    .is_some_and(|n| n.state != NodeState::Leaving)
+        })
         .collect()
 }
 
@@ -315,15 +331,20 @@ mod tests {
     }
 
     #[test]
-    fn active_region_peer_targets_excludes_self() {
-        let r = region(1, &[1, 2, 3]);
+    fn region_replication_peers_keep_down_peers_and_drop_self_and_leavers() {
+        let r = region(1, &[1, 2, 3, 4]);
         let m = membership(&[
             (1, NodeState::Active),
             (2, NodeState::Active),
             (3, NodeState::Disconnected),
+            (4, NodeState::Leaving),
         ]);
-        let targets = active_region_peer_targets(&r, 1, &m);
-        assert_eq!(targets, vec![2]);
+        let targets = region_replication_peers(&r, 1, &m);
+        assert_eq!(
+            targets,
+            vec![2, 3],
+            "the down peer is held for, not dropped"
+        );
     }
 
     /// The primary is asked first; the copies only if it fails.
