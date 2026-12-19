@@ -280,6 +280,19 @@ async fn add_node(state: Arc<AppState>, req: AddNodeRequest) -> Response {
             .into_response();
     }
 
+    // It is a learner now: tell it, so it votes once promoted below. A node
+    // that started on an empty Raft store votes only after this (see
+    // `lost_raft_state`); missed, the leader tells it on its next pass.
+    {
+        use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
+        let auth: &dyn PeerHttp = &state.cluster_auth;
+        if let Ok(client) = auth.try_client(PeerClientOptions::with_timeout(
+            std::time::Duration::from_secs(2),
+        )) {
+            crate::application::cluster::lost_raft_state::notify_admitted(&client, &req.addr).await;
+        }
+    }
+
     // Re-admit a node that was previously scaled away.
     //
     // A StatefulSet keeps its PVCs on scale-down, so scaling back up restarts

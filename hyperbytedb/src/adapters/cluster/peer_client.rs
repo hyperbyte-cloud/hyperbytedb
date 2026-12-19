@@ -9,7 +9,7 @@ use crate::adapters::cluster::cluster_auth::ClusterAuth;
 use crate::adapters::cluster::hinted_handoff::HintedHandoff;
 use crate::adapters::cluster::raft::HyperbytedbRaft;
 use crate::adapters::cluster::replication_log::ReplicationLog;
-use crate::domain::cluster::membership::{ClusterMembership, SharedMembership};
+use crate::domain::cluster::membership::{ClusterMembership, NodeState, SharedMembership};
 use crate::domain::cluster::replication_wire::{
     HTTP_HEADER_APPLIED_INDEX, HTTP_HEADER_DATABASE, HTTP_HEADER_ORIGIN_NODE,
     HTTP_HEADER_PRECISION, HTTP_HEADER_REGION, HTTP_HEADER_REPLICATED,
@@ -31,6 +31,9 @@ pub struct PeerClient {
     hinted_handoff: Option<Arc<HintedHandoff>>,
     /// Set once Raft has started; see [`Self::set_raft`].
     raft: OnceLock<HyperbytedbRaft>,
+    /// The measurement drops this node's Raft has applied, for filtering
+    /// writes held across a drop. Set with the Raft handle.
+    dropped: OnceLock<crate::adapters::cluster::raft::state_machine::DroppedDatabases>,
     /// One client per HTTP/2 connection to keep to each peer: each has its
     /// own pool, so each holds its own connection.
     clients: Vec<PeerHttpClient>,
@@ -156,6 +159,7 @@ impl PeerClient {
             replication_log,
             hinted_handoff: None,
             raft: OnceLock::new(),
+            dropped: OnceLock::new(),
             clients: vec![client],
             cluster_auth,
             next_client: std::sync::atomic::AtomicUsize::new(0),
@@ -185,11 +189,34 @@ impl PeerClient {
 
     /// The Raft index this node has applied, 0 without Raft. A write being
     /// replicated follows every schema change up to it.
-    fn applied_index(&self) -> u64 {
+    pub fn applied_index(&self) -> u64 {
         self.raft
             .get()
             .and_then(|r| r.metrics().borrow().last_applied)
             .map_or(0, |id| id.index)
+    }
+
+    /// Share the applied-drop record with writes this node holds for later.
+    pub fn set_dropped(
+        &self,
+        dropped: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    ) {
+        let _ = self.dropped.set(dropped);
+    }
+
+    /// Whether `measurement` was dropped after a write this node accepted at
+    /// `applied_index`. False without a record or for index 0 (unknown).
+    #[must_use]
+    pub fn measurement_dropped_after(
+        &self,
+        database: &str,
+        rp: &str,
+        measurement: &str,
+        applied_index: u64,
+    ) -> bool {
+        self.dropped
+            .get()
+            .is_some_and(|d| d.measurement_dropped_after(database, rp, measurement, applied_index))
     }
 
     pub fn membership(&self) -> &SharedMembership {
@@ -234,6 +261,28 @@ impl PeerClient {
     ) -> Vec<(u64, String)> {
         let m = self.membership.read().await;
         resolve_replication_peers(&m, self.node_id, target_node_ids)
+    }
+
+    /// Queue `batch` as a hint for `peer_id`, a region peer that is not
+    /// serving: the hinted-handoff watcher delivers it once the peer answers.
+    fn hold_for_peer(&self, peer_id: u64, batch: &OutboundReplicationBatch) {
+        let Some(hh) = self.hinted_handoff.as_ref() else {
+            return;
+        };
+        let hint = ReplicationHintPayload {
+            database: batch.database.clone(),
+            retention_policy: batch.retention_policy.clone(),
+            precision: batch.precision.clone(),
+            line_body: batch.body.clone(),
+            version: batch.version,
+            applied_index: batch.applied_index,
+        };
+        match hh.enqueue_hint(peer_id, &hint) {
+            Ok(()) => counter!("hyperbytedb_replication_held_for_absent_peer_total").increment(1),
+            Err(e) => {
+                tracing::error!(peer_id, error = %e, "failed to hold a write for a peer that is down")
+            }
+        }
     }
 
     pub fn start_outbound_processor(self: &Arc<Self>) {
@@ -307,9 +356,13 @@ impl PeerClient {
     async fn replicate_round(&self, jobs: Vec<OutboundReplicationBatch>) {
         let start = std::time::Instant::now();
         let mut per_peer: Vec<(u64, String, Vec<ReplicateBatchPart>)> = Vec::new();
+        let mut held: Vec<(u64, &OutboundReplicationBatch)> = Vec::new();
         {
             let m = self.membership.read().await;
             for job in &jobs {
+                for peer_id in held_replication_peers(&m, job.target_node_ids.as_deref()) {
+                    held.push((peer_id, job));
+                }
                 for (peer_id, addr) in
                     resolve_replication_peers(&m, self.node_id, job.target_node_ids.as_deref())
                 {
@@ -328,6 +381,9 @@ impl PeerClient {
                     }
                 }
             }
+        }
+        for (peer_id, job) in held {
+            self.hold_for_peer(peer_id, job);
         }
         futures::future::join_all(
             per_peer
@@ -662,12 +718,16 @@ impl PeerClient {
         // Hinting every member made each spilled batch replay onto N-1 nodes
         // (573k hints from 115k spills at N=6 on n3), most of which do not
         // hold the region and parsed, indexed and logged it for nothing.
-        let peers: Vec<u64> = self
-            .resolve_replication_peers_async(batch.target_node_ids.as_deref())
-            .await
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let peers: Vec<u64> = {
+            let m = self.membership.read().await;
+            let mut peers: Vec<u64> =
+                resolve_replication_peers(&m, self.node_id, batch.target_node_ids.as_deref())
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+            peers.extend(held_replication_peers(&m, batch.target_node_ids.as_deref()));
+            peers
+        };
 
         let hint = ReplicationHintPayload {
             database: batch.database.clone(),
@@ -713,6 +773,13 @@ impl PeerClient {
         let peers = self
             .resolve_replication_peers_async(batch.target_node_ids.as_deref())
             .await;
+        let held = {
+            let m = self.membership.read().await;
+            held_replication_peers(&m, batch.target_node_ids.as_deref())
+        };
+        for peer_id in held {
+            self.hold_for_peer(peer_id, &batch);
+        }
 
         let required = min_acks.min(peers.len());
         metrics::gauge!("hyperbytedb_replication_sync_required_acks").set(required as f64);
@@ -1170,8 +1237,15 @@ impl ReplicationPort for PeerClient {
 /// Most queued parts one send round takes.
 const MAX_PARTS_PER_ROUND: usize = 4096;
 
-/// Replication targets as `(node id, addr)`: `targets` when the batch names
-/// them (region peers), otherwise every replication peer but `self_id`.
+/// A named target that is sent to now: `Active`, or `Decommissioning` (still
+/// serving its regions). The others are held for with a hint.
+fn is_sending_target(state: NodeState) -> bool {
+    matches!(state, NodeState::Active | NodeState::Decommissioning)
+}
+
+/// Replication targets as `(node id, addr)`: the serving ones of `targets`
+/// when the batch names them (region peers), otherwise every replication
+/// peer but `self_id`.
 fn resolve_replication_peers(
     m: &ClusterMembership,
     self_id: u64,
@@ -1180,7 +1254,9 @@ fn resolve_replication_peers(
     match targets {
         Some(targets) => targets
             .iter()
-            .filter_map(|id| m.get_node(*id).map(|n| (n.node_id, n.addr.clone())))
+            .filter_map(|id| m.get_node(*id))
+            .filter(|n| is_sending_target(n.state))
+            .map(|n| (n.node_id, n.addr.clone()))
             .collect(),
         None => m
             .replication_peers(self_id)
@@ -1188,6 +1264,20 @@ fn resolve_replication_peers(
             .map(|n| (n.node_id, n.addr.clone()))
             .collect(),
     }
+}
+
+/// Named targets that are members but not serving (down, syncing, draining):
+/// the write is held for them as a hint and replayed when they are back.
+/// Region peers only: a sharded node's reconnect sync does not pull rows, so
+/// a peer left out here never got the write at all.
+fn held_replication_peers(m: &ClusterMembership, targets: Option<&[u64]>) -> Vec<u64> {
+    targets
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| m.get_node(*id))
+        .filter(|n| !is_sending_target(n.state))
+        .map(|n| n.node_id)
+        .collect()
 }
 
 /// Merge consecutive jobs that [`coalesce_ok`] allows into one body.
@@ -1414,6 +1504,49 @@ impl PeerReplicateCtx {
             }
             return Err(last_error.unwrap_or_else(|| "unknown error".to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod held_peer_tests {
+    use super::{held_replication_peers, resolve_replication_peers};
+    use crate::domain::cluster::membership::{ClusterMembership, NodeInfo, NodeState};
+
+    fn members(states: &[(u64, NodeState)]) -> ClusterMembership {
+        let mut m = ClusterMembership::new();
+        for &(id, state) in states {
+            m.add_node(NodeInfo {
+                node_id: id,
+                addr: format!("10.0.0.{id}:8086"),
+                state,
+                joined_at: 0,
+                last_heartbeat: 0,
+                needs_sync: false,
+                consecutive_misses: 0,
+            });
+        }
+        m
+    }
+
+    /// A region peer that is down is held for, not sent to and not dropped:
+    /// left out, it never got the write (sim seed 3000000145).
+    #[test]
+    fn a_down_region_peer_is_held_for() {
+        let m = members(&[
+            (1, NodeState::Active),
+            (2, NodeState::Disconnected),
+            (3, NodeState::Active),
+            (4, NodeState::Syncing),
+        ]);
+        let targets = [2, 3, 4];
+        let sent: Vec<u64> = resolve_replication_peers(&m, 1, Some(&targets))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(sent, vec![3]);
+        assert_eq!(held_replication_peers(&m, Some(&targets)), vec![2, 4]);
+        // Without named targets (no sharding) nothing changes.
+        assert!(held_replication_peers(&m, None).is_empty());
     }
 }
 

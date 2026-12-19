@@ -47,6 +47,19 @@ pub async fn handle_raft_vote(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
+    // A node that came back with an empty Raft store has forgotten whom it
+    // voted for: granting now could elect a second leader in a term it
+    // already voted in. It votes again once the leader admits it.
+    if state.lost_raft_state.is_suspect() {
+        metrics::counter!("hyperbytedb_raft_votes_refused_lost_state_total").increment(1);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "raft store was empty at startup: not voting until admitted as a learner"
+            })),
+        )
+            .into_response();
+    }
     match raft.vote(req).await {
         Ok(resp) => json_ok(resp),
         Err(e) => (
@@ -102,7 +115,33 @@ pub async fn handle_raft_metrics(State(state): State<Arc<AppState>>) -> impl Int
         Err(e) => return e.into_response(),
     };
     let metrics = raft.metrics().borrow().clone();
-    json_ok(metrics)
+    let mut v = match serde_json::to_value(metrics) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("serialization failed: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "lost_raft_state".into(),
+            state.lost_raft_state.is_suspect().into(),
+        );
+    }
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+/// The leader admitted this node as a learner in the current membership
+/// ([`crate::application::cluster::lost_raft_state`]): it may vote again.
+pub async fn handle_raft_admitted(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.lost_raft_state.is_suspect() {
+        state.lost_raft_state.set_suspect(false);
+        tracing::info!("admitted as a raft learner by the leader; voting again");
+    }
+    StatusCode::OK
 }
 
 /// The commit index a follower must apply before it takes a write. 503 unless

@@ -351,6 +351,7 @@ mod tests {
 
     fn entry(enqueued_ms: u64, not_before_ms: u64, body: &[u8]) -> ForwardEntry {
         ForwardEntry {
+            applied_index: 0,
             db: "db".into(),
             rp: "autogen".into(),
             precision: None,

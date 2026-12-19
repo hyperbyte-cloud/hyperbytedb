@@ -324,6 +324,8 @@ pub struct RocksDbMetadata {
     cq_cache: RwLock<Option<Vec<ContinuousQueryDef>>>,
     /// MV list cache: all materialized views, invalidated on MV DDL.
     mv_cache: RwLock<Option<Vec<MaterializedViewDef>>>,
+    /// Told about each measurement schema stored with a change.
+    schema_listener: std::sync::OnceLock<Arc<dyn crate::ports::metadata::SchemaChangeListener>>,
 }
 
 impl RocksDbMetadata {
@@ -417,7 +419,23 @@ impl RocksDbMetadata {
             tombstone_cache: RwLock::new(HashMap::new()),
             cq_cache: RwLock::new(None),
             mv_cache: RwLock::new(None),
+            schema_listener: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Report every measurement schema this node stores with a change to
+    /// `listener` from now on. Set once.
+    pub fn set_schema_listener(
+        &self,
+        listener: Arc<dyn crate::ports::metadata::SchemaChangeListener>,
+    ) {
+        let _ = self.schema_listener.set(listener);
+    }
+
+    fn schema_changed(&self, db: &str, rp: &str, meta: &MeasurementMeta) {
+        if let Some(listener) = self.schema_listener.get() {
+            listener.measurement_changed(db, rp, meta, self.registration_epoch());
+        }
     }
 
     fn tag_value_writer(&self) -> TagValueWriter {
@@ -1193,6 +1211,7 @@ impl MetadataPort for RocksDbMetadata {
         // Structural change. Bump for the same reason as the explicit
         // `meas_list_cache.remove(db)` above.
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.schema_changed(db, rp, measurement);
         Ok(())
     }
 
@@ -1924,6 +1943,9 @@ impl MetadataPort for RocksDbMetadata {
                 }
             }
             self.meas_list_cache.write().remove(db);
+            for (_, _, m) in &meas_updates {
+                self.schema_changed(db, rp, m);
+            }
         }
         Ok(())
     }
@@ -2242,8 +2264,21 @@ impl MetadataPort for RocksDbMetadata {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError> {
-        let rdb = self.db.clone();
         let id = uuid::Uuid::new_v4().to_string();
+        self.import_tombstone(db, rp, measurement, &id, predicate_sql)
+            .await?;
+        Ok(id)
+    }
+
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError> {
+        let rdb = self.db.clone();
         let key = format!("tombstone:{}:{}:{}:{}", db, rp, measurement, id);
         let predicate = predicate_sql.as_bytes().to_vec();
         meta_blocking(move || {
@@ -2258,7 +2293,7 @@ impl MetadataPort for RocksDbMetadata {
         .await?;
         let tomb_key = format!("{}:{}:{}", db, rp, measurement);
         self.tombstone_cache.write().remove(&tomb_key);
-        Ok(id)
+        Ok(())
     }
 
     async fn list_tombstones(
@@ -2699,6 +2734,25 @@ impl MetadataPort for RocksDbMetadata {
 #[cfg(test)]
 mod series_range_tests {
     use super::*;
+
+    /// A tombstone imported from a peer keeps the peer's id, so importing it
+    /// again (every metadata resync does) leaves one copy, not two.
+    #[tokio::test]
+    async fn importing_a_tombstone_twice_keeps_one_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        let id = meta
+            .store_tombstone("db", "autogen", "m", "host = 'a'")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            meta.import_tombstone("db", "autogen", "m", &id, "host = 'a'")
+                .await
+                .unwrap();
+        }
+        let all = meta.list_tombstones("db", "autogen", "m").await.unwrap();
+        assert_eq!(all, vec![(id, "host = 'a'".to_string())]);
+    }
 
     /// A tag value already on disk is not new after a restart: rewriting
     /// host=a after one counted it again (SHOW TAG VALUES CARDINALITY 3 for

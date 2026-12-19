@@ -316,9 +316,18 @@ async fn probe_peers(
                     m.set_state(pid, next);
                 }
             }
-            ProbeSignal::Response { health_ok, .. } => {
+            ProbeSignal::Response { health_ok, body } => {
                 m.update_heartbeat(pid, now);
                 m.record_probe_success(pid);
+                // Without sharding the flag keeps the peer out until it
+                // syncs, and the leader monitor triggers that sync from this
+                // record. Not copying it left a node whose volume was
+                // replaced excluded for good: nothing ever synced it.
+                if sync_gates_readmit
+                    && let Some(needs_sync) = body.as_ref().and_then(|b| b.needs_sync)
+                {
+                    m.set_needs_sync(pid, needs_sync);
+                }
                 let Some(current) = m.get_node(pid).map(|n| n.state) else {
                     continue;
                 };
@@ -799,6 +808,52 @@ mod tests {
         let m = membership.read().await;
         assert_eq!(m.get_node(4).unwrap().state, NodeState::Active);
         assert_eq!(m.get_node(5).unwrap().state, NodeState::Decommissioning);
+    }
+
+    #[tokio::test]
+    async fn prober_records_a_peers_self_reported_needs_sync_without_sharding() {
+        // A pod replaced on an empty volume reports `active` with
+        // `needs_sync` and is kept out until it syncs. The leader monitor
+        // triggers that sync only from its own record of the flag, which
+        // nothing used to copy from the self-report, so the node never
+        // synced. Under sharding the flag gates nothing and is left alone.
+        let unsynced = spawn_health_server(|_| {
+            (
+                axum::http::StatusCode::OK,
+                r#"{"status":"pass","message":"x","state":"active","needs_sync":true}"#,
+            )
+        })
+        .await;
+        let client = test_client(Duration::from_millis(500));
+
+        let membership = make_membership(&[(2, unsynced.as_str(), NodeState::Draining)]);
+        probe_peers(1, &membership, &client, THRESHOLD, true).await;
+        {
+            let m = membership.read().await;
+            let peer = m.get_node(2).unwrap();
+            assert!(peer.needs_sync, "the self-report must reach the record");
+            assert_eq!(peer.state, NodeState::Draining, "still kept out");
+        }
+
+        let synced = spawn_health_server(|_| {
+            (
+                axum::http::StatusCode::OK,
+                r#"{"status":"pass","message":"x","state":"active","needs_sync":false}"#,
+            )
+        })
+        .await;
+        membership.write().await.nodes.get_mut(&2).unwrap().addr = synced;
+        probe_peers(1, &membership, &client, THRESHOLD, true).await;
+        {
+            let m = membership.read().await;
+            let peer = m.get_node(2).unwrap();
+            assert!(!peer.needs_sync, "a finished sync clears the record");
+            assert_eq!(peer.state, NodeState::Active);
+        }
+
+        let sharded = make_membership(&[(2, unsynced.as_str(), NodeState::Active)]);
+        probe_peers(1, &sharded, &client, THRESHOLD, false).await;
+        assert!(!sharded.read().await.get_node(2).unwrap().needs_sync);
     }
 
     #[tokio::test]

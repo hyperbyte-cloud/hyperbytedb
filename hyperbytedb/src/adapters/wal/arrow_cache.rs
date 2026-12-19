@@ -126,6 +126,17 @@ impl WalArrowCache {
         gauge!(ENTRIES_GAUGE).set(map.len() as f64);
     }
 
+    /// Drop one measurement's batches from the cached slots of `database` and
+    /// `retention_policy`.
+    pub fn purge_measurement(&self, database: &str, retention_policy: &str, measurement: &str) {
+        let mut map = self.entries.write();
+        for slot in map.values_mut() {
+            if slot.database == database && slot.retention_policy == retention_policy {
+                slot.measurements.retain(|m| m.measurement != measurement);
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.read().len()
     }

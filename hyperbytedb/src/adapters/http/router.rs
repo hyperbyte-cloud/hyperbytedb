@@ -126,6 +126,8 @@ pub struct AppState {
     /// Set when `[disk] enabled`; `true` when free space is below readonly threshold.
     pub disk_read_only: Option<Arc<AtomicBool>>,
     pub sharding_enabled: bool,
+    /// Shares new measurement keys with peers (sharded clusters only).
+    pub schema_gossip: Option<Arc<crate::adapters::cluster::schema_gossip::SchemaGossip>>,
     pub shard_map: Option<Arc<dyn ShardMapPort>>,
     pub shard_location_cache: Arc<ShardLocationCache>,
     pub shard_routing: Option<Arc<ShardRoutingContext>>,
@@ -146,6 +148,9 @@ pub struct AppState {
     pub rollup_wait_since: Arc<std::sync::OnceLock<std::time::Instant>>,
     /// Applied `DROP DATABASE`s, for refusing replicated rows they cover.
     pub dropped_databases: crate::adapters::cluster::raft::state_machine::DroppedDatabases,
+    /// Whether this node came back with an empty Raft store and must not
+    /// vote yet ([`crate::application::cluster::lost_raft_state`]).
+    pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
 }
 
 impl AppState {
@@ -290,6 +295,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         if state.sharding_enabled {
             cluster_router = cluster_router
                 .route(
+                    "/internal/schema",
+                    post(peer_handlers::handle_schema_announcement),
+                )
+                .route(
                     "/internal/shard/bootstrap",
                     post(shard_handlers::handle_shard_bootstrap),
                 )
@@ -356,6 +365,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/cluster/raft/metrics",
                 get(raft_handlers::handle_raft_metrics),
+            )
+            .route(
+                "/internal/raft/admitted",
+                post(raft_handlers::handle_raft_admitted),
             )
             .route(
                 "/cluster/raft/add-learner",

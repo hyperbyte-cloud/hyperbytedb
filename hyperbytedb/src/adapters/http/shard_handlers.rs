@@ -11,7 +11,7 @@ use crate::adapters::cluster::raft::types::ClusterRequest;
 use crate::application::ingest_metadata::{prepare_batch_metadata, split_field_type_conflicts};
 use crate::application::line_protocol::parse_line_body_to_points_limited;
 use crate::application::replication_dispatch::dispatch_outbound_replication;
-use crate::application::shard_peer_resolution::active_region_peer_targets;
+use crate::application::shard_peer_resolution::region_replication_peers;
 use crate::application::shard_query::inject_region_series_id_predicate;
 use crate::application::shard_routing::{bootstrap_measurement_local, build_bootstrap_op};
 use crate::application::shard_transfer::apply_transfer;
@@ -637,7 +637,7 @@ async fn replicate_forwarded_part(
         return Ok(());
     };
     let membership = pc.membership().read().await;
-    let targets = active_region_peer_targets(region, state.node_id, &membership);
+    let targets = region_replication_peers(region, state.node_id, &membership);
     drop(membership);
     dispatch_outbound_replication(
         pc.clone(),
@@ -796,7 +796,7 @@ async fn apply_shard_write(
 
     if let Some(pc) = state.peer_client.as_ref() {
         let membership = pc.membership().read().await;
-        let targets = active_region_peer_targets(&region, state.node_id, &membership);
+        let targets = region_replication_peers(&region, state.node_id, &membership);
         drop(membership);
         let batch = OutboundReplicationBatch {
             database: req.db,

@@ -207,6 +207,8 @@ pub async fn handle_replicate_write(
         body,
         origin_node_id,
         version,
+        applied_index,
+        state.dropped_databases.clone(),
     ) {
         Ok(rx) => rx,
         Err(ReplicationApplyError::QueueFull) => {
@@ -295,6 +297,9 @@ struct ReplicateApplyGroup {
     retention_policy: String,
     precision: Option<String>,
     version: u64,
+    /// The newest of its parts' indexes: a point is dropped only when a drop
+    /// covers even that, so a part is never refused for a drop it followed.
+    applied_index: u64,
     parts: Vec<usize>,
     body: Vec<u8>,
 }
@@ -340,6 +345,7 @@ fn group_replicate_parts(
                 // serves both encodings.
                 g.body.push(b'\n');
                 g.body.extend_from_slice(&part.body);
+                g.applied_index = g.applied_index.max(part.applied_index);
                 g.parts.push(i);
             }
             None => groups.push(ReplicateApplyGroup {
@@ -347,6 +353,7 @@ fn group_replicate_parts(
                 retention_policy: part.retention_policy,
                 precision: part.precision,
                 version: part.version,
+                applied_index: part.applied_index,
                 parts: vec![i],
                 body: part.body,
             }),
@@ -432,6 +439,8 @@ pub async fn handle_replicate_batch(
             Bytes::from(g.body),
             req.origin_node,
             g.version,
+            g.applied_index,
+            state.dropped_databases.clone(),
         ) {
             Ok(_) => continue,
             Err(ReplicationApplyError::QueueFull) => {
@@ -712,10 +721,74 @@ pub async fn handle_sync_manifest(State(state): State<Arc<AppState>>) -> impl In
     }
 }
 
+/// A peer's measurement schema with a key it learned
+/// (`adapters::cluster::schema_gossip`). It is merged into this node's schema
+/// and the chDB table gets the columns, so a query this node coordinates names
+/// every field the cluster stores, not only those of rows that landed here.
+pub async fn handle_schema_announcement(
+    State(state): State<Arc<AppState>>,
+    Json(announcement): Json<crate::domain::cluster::sync::SchemaAnnouncement>,
+) -> impl IntoResponse {
+    match apply_schema_announcement(&state, &announcement).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn apply_schema_announcement(
+    state: &AppState,
+    announcement: &crate::domain::cluster::sync::SchemaAnnouncement,
+) -> Result<(), crate::error::HyperbytedbError> {
+    let (db, rp) = (&announcement.database, &announcement.retention_policy);
+    let incoming = &announcement.measurement;
+    // Known first: storing it below must not send it on again.
+    if let Some(gossip) = &state.schema_gossip {
+        gossip.mark_known(db, rp, incoming, state.metadata.registration_epoch());
+    }
+    if state.metadata.get_database(db).await?.is_none() {
+        // Not created here yet; the schema comes with the next metadata sync.
+        return Ok(());
+    }
+    let mut merged = match state
+        .metadata
+        .get_measurement(db, rp, &incoming.name)
+        .await?
+    {
+        Some(local) => local,
+        None => crate::domain::measurement::MeasurementMeta {
+            name: incoming.name.clone(),
+            materialized: incoming.materialized,
+            materialized_rp: incoming.materialized_rp.clone(),
+            ..Default::default()
+        },
+    };
+    if merged.merge_schema(incoming) {
+        state.metadata.register_measurement(db, rp, &merged).await?;
+    }
+    state
+        .points_sink
+        .ensure_measurement_schema(db, rp, &merged)
+        .await
+}
+
 /// Stream the full metadata snapshot as JSON.
 pub async fn handle_sync_metadata(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Read before the entries: they then reflect at least this index, which
+    // is what a syncing node compares its recorded drops against.
+    let applied_index = state
+        .raft
+        .as_ref()
+        .and_then(|r| r.metrics().borrow().last_applied)
+        .map_or(0, |id| id.index);
     match build_metadata_snapshot(&state.metadata).await {
-        Ok(snapshot) => (StatusCode::OK, Json(serde_json::json!(snapshot))),
+        Ok(mut snapshot) => {
+            snapshot.applied_index = applied_index;
+            (StatusCode::OK, Json(serde_json::json!(snapshot)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -930,7 +1003,10 @@ async fn build_metadata_snapshot(
         }
     }
 
-    Ok(MetadataSnapshot { entries })
+    Ok(MetadataSnapshot {
+        entries,
+        applied_index: 0,
+    })
 }
 
 /// Triggers a background re-sync on this node. Idempotent: returns 200 if
@@ -977,6 +1053,7 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
     let sharded = state.shard_routing.is_some();
     let cluster_auth = state.cluster_auth.clone();
     let runtime_settings = state.runtime_settings.clone();
+    let dropped_databases = state.dropped_databases.clone();
 
     let membership_clone = membership.clone();
 
@@ -1005,7 +1082,9 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
             fallback_peers,
             &cluster_auth,
         );
-        sync_client = sync_client.with_runtime_settings(runtime_settings);
+        sync_client = sync_client
+            .with_runtime_settings(runtime_settings)
+            .with_dropped_databases(dropped_databases);
         // Only a sharded node syncs a shard map. `state.shard_map` is a
         // `DisabledShardMap` otherwise, never `None`: attaching it made a
         // replicated node take the sharded reconnect path, which skips WAL

@@ -187,6 +187,7 @@ async fn start_auth_cluster_node_with(
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -196,6 +197,7 @@ async fn start_auth_cluster_node_with(
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });

@@ -252,10 +252,30 @@ impl RaftStore {
         })
     }
 
+    /// Whether the store holds nothing: no vote, no log, no snapshot, nothing
+    /// applied. A new install, or a volume that was replaced.
+    pub fn is_empty(&self) -> bool {
+        if self.vote.is_some()
+            || self.last_purged_log_id.is_some()
+            || self.sm.last_applied_log.is_some()
+        {
+            return false;
+        }
+        match self.db.cf_handle(CF_LOGS) {
+            Some(cf) => self
+                .db
+                .iterator_cf(&cf, IteratorMode::Start)
+                .next()
+                .is_none(),
+            None => true,
+        }
+    }
+
     /// Publish applied `DROP DATABASE` indexes, recovered ones included, to
     /// `dropped`.
     pub fn with_dropped_databases(mut self, dropped: DroppedDatabases) -> Self {
         dropped.replace(&self.sm.dropped_databases);
+        dropped.replace_measurements(&self.sm.dropped_measurements);
         self.dropped = dropped;
         self
     }
@@ -722,6 +742,17 @@ impl RaftStorage<TypeConfig> for RaftStore {
                             .insert(name.clone(), entry.log_id.index);
                         self.dropped.record(name, entry.log_id.index);
                     }
+                    if let ClusterRequest::SchemaMutation(mutation) = req
+                        && let MutationRequest::DropMeasurement { database, rp, name } =
+                            mutation.as_ref()
+                    {
+                        self.sm.dropped_measurements.insert(
+                            super::state_machine::measurement_key(database, rp, name),
+                            entry.log_id.index,
+                        );
+                        self.dropped
+                            .record_measurement(database, rp, name, entry.log_id.index);
+                    }
                     let resp = self.apply_request(req.clone()).await;
                     responses.push(resp);
                 }
@@ -846,6 +877,8 @@ impl RaftStorage<TypeConfig> for RaftStore {
 
         self.sm = sm_data.clone();
         self.dropped.replace(&self.sm.dropped_databases);
+        self.dropped
+            .replace_measurements(&self.sm.dropped_measurements);
         self.last_purged_log_id = meta.last_log_id;
 
         // Writer precedence: a snapshot carries the LEADER'S membership view.
@@ -1235,6 +1268,7 @@ mod tests {
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: ClusterMembership::new(),
             dropped_databases: Default::default(),
+            dropped_measurements: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1276,6 +1310,7 @@ mod tests {
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: app_mem,
             dropped_databases: Default::default(),
+            dropped_measurements: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1399,6 +1434,7 @@ mod tests {
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086"), (2, "10.0.0.2:8086")]),
             cluster_membership: app_mem,
             dropped_databases: Default::default(),
+            dropped_measurements: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1427,6 +1463,7 @@ mod tests {
             last_membership: make_raft_membership(&[(1, "10.0.0.1:8086")]),
             cluster_membership: ClusterMembership::new(),
             dropped_databases: Default::default(),
+            dropped_measurements: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 

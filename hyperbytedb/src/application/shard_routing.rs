@@ -12,7 +12,7 @@ use crate::adapters::cluster::raft::types::{ClusterRequest, ClusterResponse};
 use crate::adapters::sharding::rocksdb_shard_map::RocksDbShardMap;
 use crate::application::runtime::RegionWriteStats;
 use crate::application::shard_peer_resolution::{
-    RegionTargetRole, ScatterKind, active_region_peer_targets, is_serving_node, peer_addr,
+    RegionTargetRole, ScatterKind, is_serving_node, peer_addr, region_replication_peers,
     resolve_region_peers,
 };
 use crate::config::ShardingConfig;
@@ -343,9 +343,14 @@ fn placeable_members(
     membership: &crate::domain::cluster::membership::ClusterMembership,
     self_id: u64,
 ) -> Vec<u64> {
+    // `holds_placement`, not `Active`: a node mid rolling restart (Draining)
+    // keeps its seat. Left out, a view's destination regions were placed
+    // without it, and destination regions never move (`is_rollup_dest`), so
+    // they stayed one replica short for good (seed 3000000623).
     let mut ids: Vec<u64> = membership
-        .active_peers(self_id)
-        .iter()
+        .nodes
+        .values()
+        .filter(|n| n.node_id != self_id && crate::domain::cluster::membership::holds_placement(n))
         .map(|n| n.node_id)
         .collect();
     let self_departing = membership
@@ -952,7 +957,7 @@ pub async fn region_replication_targets(
     region: &ShardRegion,
 ) -> Vec<u64> {
     let membership = ctx.peer_client.membership().read().await;
-    active_region_peer_targets(region, ctx.node_id, &membership)
+    region_replication_peers(region, ctx.node_id, &membership)
 }
 
 /// Propose `op` to the Raft leader at `leader_addr`, over this node's pooled

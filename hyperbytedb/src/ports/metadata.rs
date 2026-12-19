@@ -10,6 +10,22 @@ pub use crate::domain::materialized_view::MaterializedViewDef;
 pub use crate::domain::measurement::MeasurementMeta;
 pub use crate::domain::user::StoredUser;
 
+/// Told when this node stores a measurement schema that changed: a field or
+/// tag key, rollup or mean field it did not have. Sharded clusters use it to
+/// share new keys with every node, since a node otherwise learns a field only
+/// from rows that land on it.
+pub trait SchemaChangeListener: Send + Sync {
+    /// `registration_epoch` is [`MetadataPort::registration_epoch`] after
+    /// the change: when it has risen, something was dropped.
+    fn measurement_changed(
+        &self,
+        db: &str,
+        rp: &str,
+        meta: &MeasurementMeta,
+        registration_epoch: u64,
+    );
+}
+
 #[async_trait]
 pub trait MetadataPort: Send + Sync {
     /// Rises whenever measurement or series registrations are removed, so
@@ -363,6 +379,16 @@ pub trait MetadataPort: Send + Sync {
         measurement: &str,
         predicate_sql: &str,
     ) -> Result<String, HyperbytedbError>;
+    /// Store a tombstone under the id it already has on a peer. Importing the
+    /// same tombstone again overwrites it instead of adding a copy.
+    async fn import_tombstone(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+        id: &str,
+        predicate_sql: &str,
+    ) -> Result<(), HyperbytedbError>;
     async fn list_tombstones(
         &self,
         db: &str,

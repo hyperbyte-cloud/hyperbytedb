@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use crate::domain::database::RetentionPolicy;
 use crate::domain::point::Point;
 
+/// A measurement schema a node sends its peers when it learns a key they may
+/// not have (`POST /internal/schema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaAnnouncement {
+    pub database: String,
+    pub retention_policy: String,
+    pub measurement: crate::domain::measurement::MeasurementMeta,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegionWatermark {
     pub region_id: u64,
@@ -39,6 +48,11 @@ pub struct MeasurementManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSnapshot {
     pub entries: Vec<MetadataEntry>,
+    /// The Raft index the serving node had applied before it read `entries`:
+    /// they reflect at least every schema change up to it. 0 when unknown
+    /// (no Raft, or a peer from before this field).
+    #[serde(default)]
+    pub applied_index: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

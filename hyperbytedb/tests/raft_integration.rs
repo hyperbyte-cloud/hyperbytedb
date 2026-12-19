@@ -216,6 +216,7 @@ async fn start_cluster_node_with_listener(
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -225,6 +226,7 @@ async fn start_cluster_node_with_listener(
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
@@ -537,6 +539,7 @@ async fn test_cluster_endpoints_without_peers() {
         disk_read_only: None,
 
         sharding_enabled: false,
+        schema_gossip: None,
         shard_map: None,
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
@@ -546,6 +549,7 @@ async fn test_cluster_endpoints_without_peers() {
         sync_trigger_in_progress: Default::default(),
         catch_up: Default::default(),
         dropped_databases: Default::default(),
+        lost_raft_state: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: ReplicationConfig::default(),
     });
