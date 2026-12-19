@@ -350,9 +350,7 @@ fn placeable_members(
     let mut ids: Vec<u64> = membership
         .nodes
         .values()
-        .filter(|n| {
-            n.node_id != self_id && crate::domain::cluster::membership::holds_placement(n)
-        })
+        .filter(|n| n.node_id != self_id && crate::domain::cluster::membership::holds_placement(n))
         .map(|n| n.node_id)
         .collect();
     let self_departing = membership
