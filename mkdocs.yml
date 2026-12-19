@@ -130,6 +130,7 @@ nav:
           - Replication design: developer-guide/internals/replication-design.md
           - Extension Points: developer-guide/internals/extension-points.md
       - Testing: developer-guide/testing.md
+      - Simulation seams: developer-guide/dst-seams.md
       - Building & CI: developer-guide/building-and-ci.md
       - Contributing: developer-guide/contributing.md
   - Benchmarks: benchmarks.md

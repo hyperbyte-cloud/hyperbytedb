@@ -12,7 +12,7 @@ curl -sS -XPOST 'http://localhost:8086/query' \
   --data-urlencode 'q=CREATE DATABASE mydb'
 ```
 
-Every database gets a default retention policy named `autogen` with infinite duration.
+Every database gets a default retention policy named `autogen` with infinite duration. `CREATE DATABASE` on a database that already exists changes nothing: its retention policies are kept.
 
 ### List databases
 
@@ -304,6 +304,12 @@ To remove an entire measurement and all its metadata:
 ```sql
 DROP MEASUREMENT "cpu"
 ```
+
+The drop also discards the measurement's points still in the WAL (written but
+not yet flushed), so they do not bring the table back, and drops the
+materialized views that read from it. In a cluster every node drops the
+table and its views, and a write the origin took before the drop that reaches
+a replica afterwards is discarded.
 
 ---
 

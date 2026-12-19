@@ -7,15 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Releases 0.9.1-beta to 0.9.4-beta are described in their release notes
+(`docs/user-guide/release-notes-*.md`). This section covers the changes since
+0.9.4-beta: the work found and fixed with the deterministic simulation rig
+(`hyperbytedb-sim`), merged with the 0.9.4 code-health refactors.
+
+### Upgrade notes
+
+- **WAL format.** WAL entries now carry a row version and are stored as
+  `HBW2` + version + the bincode entry. This release reads entries written by
+  earlier releases, but earlier releases cannot read entries this release
+  writes: after upgrading, do not roll a node back to 0.9.4-beta or older
+  without first letting it flush its WAL.
+- **Replication wire.** Replicated batches append row versions and the
+  origin's applied Raft index after the existing fields; a receiver from an
+  earlier release ignores them. Run every node on this release before relying
+  on replica convergence for overwrites.
+
 ### Added
 
-- `SECURITY.md` with vulnerability reporting policy and supported versions.
-- GitHub issue and pull request templates for contributors.
-- This changelog.
+- A member that comes back on an empty volume (pod recreated, PVC deleted)
+  under its old node id refuses Raft votes until the leader removes it, adds
+  it back as a learner and promotes it once caught up. Two-voter clusters
+  admit the replaced partner directly. New endpoint
+  `POST /internal/raft/admitted`; `/cluster/raft/metrics` reports
+  `lost_raft_state`; metrics `hyperbytedb_raft_votes_refused_lost_state_total`
+  and `hyperbytedb_raft_lost_state_resets_total`.
+- Write catch-up gate: with Raft, a client write (and `SELECT ... INTO`) waits
+  until the node has applied the cluster's commit index, read from the leader
+  (`GET /internal/raft/read-index`); it is refused with `503` after 2 s
+  (`hyperbytedb_write_refused_behind_total`).
+- Row versions chosen by the originating node, stored as `ingest_seq` on
+  every replica, so replicas resolve overwrites of one point the same way.
+- Durable outbox for async replication sends in the replication log: a crash
+  between the local append and the send no longer loses the replica's copy.
+- Sharded clusters share a measurement schema with new keys with every peer
+  (`POST /internal/schema`, `hyperbytedb_schema_announcements_total`), and a
+  coordinator without the schema asks the region owners.
+- Writes for a region peer that is down are held as hints instead of being
+  left out (`hyperbytedb_replication_held_for_absent_peer_total`).
+- Simulation seams: `#[cfg(madsim)]` environment seams and zero-cost trait
+  seams (`HttpClientPort`, `ServeTransport`, adapter overrides) so the
+  simulation rig runs real nodes; production builds are unchanged
+  (`docs/developer-guide/dst-seams.md`).
+- `AppliedLog` port for the write paths' view of the applied Raft log;
+  `PeerRpc::raft_read_index` and `ConsensusPort::confirm_caught_up`.
 
 ### Changed
 
-- Expanded `config.toml.example` to cover all documented configuration sections.
+- All peer HTTP, including the `PeerRpc` adapter, goes through
+  `PeerHttpClient`; `PeerHttp` is a port again (`ports/peer_http.rs`).
+- The ingest schema cache and the physical-name guard reset on one
+  `MetadataPort::registration_epoch`, bumped after a drop completes on every
+  exit path (replaces `drop_generation`).
+- `DroppedDatabases` moved to the domain layer (`domain/cluster/dropped.rs`).
+
+### Fixed
+
+- A node whose volume was replaced, flagged `needs_sync`, was never resynced:
+  peers now record the flag from its `/health`, and the leader triggers the
+  sync until it clears.
+- Node 1 whose volume was replaced no longer bootstraps a second Raft group.
+- A Raft learner left behind by an interrupted add-node is promoted.
+- `DROP MEASUREMENT` purges the measurement's unflushed WAL points, drops its
+  materialized views on every node, and a replica drops the table too; late
+  writes taken before a drop are discarded (database and measurement).
+- Replicated writes apply in order with `DROP DATABASE`; queued forwards and
+  held forwards for dropped databases and measurements are dropped.
+- Metadata sync no longer restores a database or user this node dropped after
+  the peer's snapshot, and imports a peer's tombstone under the peer's id
+  instead of adding a copy on every resync.
+- `CREATE DATABASE` on an existing database keeps its retention policies.
+- Sharded `first()`/`last()` take the value from the oldest/newest row that
+  has the field; a region with no rows in the window never wins the merge.
+- Sharded `sync_quorum` writes are no longer acked while a failed forward is
+  held.
+- Hinted writes are kept until the peer has them, and replay to a reachable
+  peer that is not yet Active.
+- Shard transfer keeps each row's source version and never exports a
+  materialized view destination's rollup partials.
+- Flush merges partial rows only within one write.
+- The shard map version persists on an op that changes no space.
+- Bootstrap places a new measurement's regions only on nodes that hold
+  placement.
+- Writes no longer queue on the catch-up gate's lock.
 
 ## [0.8.3] - 2025-06-01
 
@@ -39,6 +114,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hyperbytedb-cli` interactive shell ([#8](https://github.com/hyperbyte-cloud/hyperbytedb/pull/8)).
 - Materialized views ([#11](https://github.com/hyperbyte-cloud/hyperbytedb/pull/11)).
 
-[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.4-beta...HEAD
 [0.8.3]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.8.0...v0.8.3
 [0.8.0]: https://github.com/hyperbyte-cloud/hyperbytedb/releases/tag/v0.8.0

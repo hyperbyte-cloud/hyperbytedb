@@ -227,6 +227,33 @@ DROP MEASUREMENT "problematic_measurement"
 
 **Reference:** [Deep Dive: Clustering](../deep-dive/deep-dive-clustering.md).
 
+### A node came back on an empty volume
+
+**Symptoms:** a pod was recreated with a new, empty volume (PVC deleted)
+under the same node id. Its log shows `raft store is empty: not voting until
+the leader admits this node as a learner`; `/cluster/raft/metrics` on it
+reports `"lost_raft_state": true`.
+
+This is expected and needs no action. The node refuses Raft votes until the
+leader removes it, adds it back as a learner and promotes it once it has
+caught up (a few seconds; `hyperbytedb_raft_lost_state_resets_total` counts
+these on the leader). Its data comes back through a sync the leader
+triggers: `/health` on the node shows `"needs_sync": true` until that sync
+completes, and peers readmit it afterwards.
+
+If `lost_raft_state` stays `true`, check that the node can reach the
+leader and that the cluster has a leader (`/cluster/raft/metrics` on the
+other nodes). In a two-voter cluster the surviving voter admits its partner
+itself.
+
+### Writes refused with `cannot confirm this node is up to date`
+
+With Raft, a client write waits until the node has applied what the cluster
+had committed when the write arrived. A `503` with this message means the
+node could not reach the leader, or did not catch up, within 2 s
+(`hyperbytedb_write_refused_behind_total`). Retry the write; persistent
+refusals point to a partitioned node or one with no leader.
+
 ### Split-brain detection
 
 Compare membership views across nodes:

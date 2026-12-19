@@ -139,8 +139,9 @@ Called during application startup when `cluster.enabled = true`.
 1. Open `RaftStore` (RocksDB with `meta`, `logs`, `state` column families) in `config.raft_dir`.
 2. Build Raft `Network` (HTTP transport).
 3. Build `openraft::Raft<TypeConfig>` with configured heartbeat interval, election timeout, and snapshot threshold.
-4. **If `node_id == 1`:** Initialize the Raft cluster with the local node as the sole voter.
-5. Return `HyperbytedbRaft`.
+4. **If `node_id == 1`:** Initialize the Raft cluster with the local node as the sole voter, unless the raft directory's bootstrap marker shows this node formed a cluster before (its volume was replaced: it must rejoin, not found a second Raft group).
+5. If the Raft store opened empty and this node is not node 1 forming a new cluster, mark it *suspect*: it refuses Raft votes until a leader admits it (see [A member back on an empty volume](#a-member-back-on-an-empty-volume)).
+6. Return `HyperbytedbRaft`.
 
 ### `run_startup_sync(config, metadata, wal, data_dir)`
 
@@ -152,6 +153,13 @@ Called during application startup when `cluster.enabled = true`.
 4. Retry up to 5 times on failure.
 5. On success: set state to `Active`.
 6. On failure after retries: set state to `Active` with `needs_sync = true` (allows the node to operate but flags it for later re-sync).
+
+An operator-driven node that knows no peers yet (no static peers, nothing in
+membership) cannot sync at startup. It goes `Active` and, when it is new and
+has nothing to lose, sets `needs_sync = true` — also node 1 when its volume
+was replaced. Peers record that self-reported flag from its `/health` body,
+and the Raft leader's replication monitor triggers a sync on any peer
+flagged so, every pass, until the peer reports the flag clear.
 
 ---
 
@@ -295,6 +303,34 @@ Raft messages are exchanged via HTTP:
 | `POST /internal/raft/snapshot` | InstallSnapshot RPC |
 | `POST /cluster/raft/change-membership` | Membership change |
 
+### A member back on an empty volume
+
+**Files:** `src/application/cluster/lost_raft_state.rs` (decisions),
+`src/composition/lost_raft_state.rs` (the leader's task)
+
+A pod recreated on an empty volume comes back under its old node id with no
+vote and no log while the voters still list it. It no longer knows whose
+candidacy it granted in the current term, so it could vote twice and let two
+leaders share a term. The operator sees a member it knows and sends no
+add-node.
+
+Such a node starts *suspect*: `POST /internal/raft/vote` answers `503`
+(`hyperbytedb_raft_votes_refused_lost_state_total`) and
+`/cluster/raft/metrics` reports `"lost_raft_state": true`. The leader checks
+every member every 3 s. A suspect learner is told it is admitted
+(`POST /internal/raft/admitted`). A suspect voter that is still suspect on
+the next pass is removed, added back as a learner, admitted, and promoted
+back to voter once it has caught up to the log
+(`hyperbytedb_raft_lost_state_resets_total`). add-node and static-peer
+formation admit a new node themselves.
+
+With exactly two voters and no leader, the surviving voter admits its
+partner directly: with two voters every committed entry is on both, so the
+survivor holds everything committed and is the only node that can win.
+
+Its data comes back through the normal sync: it reports `needs_sync`, and
+the leader triggers the sync (see [Cluster Bootstrap](#3-cluster-bootstrap)).
+
 ### Configuration
 
 | Parameter | Default | Description |
@@ -332,6 +368,15 @@ Raft messages are exchanged via HTTP:
    - On success (2xx): `replication_log.set_wal_ack(peer_id, wal_seq)`.
    - On failure: retry with exponential backoff; on exhaustion, push to hinted handoff.
 
+Async sends are kept in a durable outbox in the replication log until every
+target has them, so a crash between the local append and the send does not
+lose the replicated copy. Each write also carries a row **version** chosen by
+the node that took it (nanoseconds, kept ahead of every version seen from a
+peer); every replica stores the origin's version as `ingest_seq`, so replicas
+resolve two writes of one point the same way. WAL entries with a version are
+stored as `HBW2` + version + the bincode entry; entries written before
+versions still decode.
+
 ### Sync quorum flow (`mode = "sync_quorum"`)
 
 1. Client writes to any node. `PeerIngestionService::ingest()` parses, registers metadata, and appends to the local WAL.
@@ -358,6 +403,18 @@ The mode is **per-node coordinator config**. Receivers ignore the mode entirely 
 - `[A=sync_quorum, B=async, C=async]`: A's writes await acks from B and C; B and C's writes are async as today. Safe.
 - Rolling-restart node A out of `sync_quorum`: B and C in `sync_quorum` recompute `required` against the smaller `active_peers()` count and continue serving (e.g. 1 required peer ack instead of 2 in a 3-node cluster).
 - A new `sync_quorum` coordinator talking to an old binary that ignores `X-Hyperbytedb-Sync` still works -- the old peer 200s on success, which counts as one ack.
+
+### Writes on a node that is behind
+
+With Raft, a client write first waits until this node has applied
+everything the cluster had committed when the write arrived (a Raft read
+index from the leader, `GET /internal/raft/read-index`). A write taken into
+a stale view would otherwise be purged by a `DROP DATABASE` the node applies
+afterwards. Concurrent writes share one request. When the node cannot
+confirm it is caught up within 2 s, the write is refused with
+`503 ClusterUnavailable` (`hyperbytedb_write_refused_behind_total`).
+Replicated writes carry the applied index of their origin, and a replica
+drops a write for a database or measurement it dropped after that index.
 
 ### Loop prevention
 
@@ -541,6 +598,8 @@ Step 5: Set node state to Leaving
 | `/internal/raft/vote` | POST | Raft RequestVote RPC |
 | `/internal/raft/snapshot` | POST | Raft InstallSnapshot RPC |
 | `/internal/raft/membership` | POST | Raft membership change |
+| `/internal/raft/read-index` | GET | The leader's commit index, confirmed by a quorum |
+| `/internal/raft/admitted` | POST | Tells a node that lost its Raft store that it is admitted as a learner |
 
 ### Drain endpoint
 
@@ -561,6 +620,7 @@ Step 5: Set node state to Leaving
 | `/internal/shard/mv-backfill` | POST | Apply region-scoped MV historical backfill SQL |
 | `/internal/shard/heartbeat` | POST | Region stats report to the Raft leader |
 | `/internal/shard/map` | GET | Read-only shard map snapshot |
+| `/internal/schema` | POST | A measurement schema with keys new to the sender, shared once with every peer |
 
 Shard handlers validate `region_id`, `epoch`, and local peer membership before applying data-plane work. Stale epochs return `409 Conflict`.
 
@@ -609,6 +669,9 @@ Shard handlers validate `region_id`, `epoch`, and local peer membership before a
 | `hyperbytedb_replication_sync_required_acks` | gauge | Currently resolved `required` peer-ack count (tracks membership changes) |
 | `hyperbytedb_replication_sync_apply_received_total` | counter | Receiver count of inbound `sync_quorum` requests (where `X-Hyperbytedb-Sync: true`) |
 | `hyperbytedb_replication_sync_apply_errors_total` | counter | Receiver errors while applying a `sync_quorum` request (returned as `500` to coordinator) |
+| `hyperbytedb_replication_held_for_absent_peer_total` | counter | Writes held as hints for a region peer that is down, instead of being left out |
+| `hyperbytedb_write_refused_behind_total` | counter | Client writes refused because this node could not confirm it had applied the cluster's commit index |
+| `hyperbytedb_schema_announcements_total` | counter | Schemas with new keys shared with peers (sharded clusters) |
 
 ### Cluster state metrics
 
@@ -618,6 +681,8 @@ Shard handlers validate `region_id`, `epoch`, and local peer membership before a
 | `hyperbytedb_drain_total` | counter | Drain procedures initiated |
 | `hyperbytedb_cluster_peers_active` | gauge | Number of active peers |
 | `hyperbytedb_uptime_seconds` | gauge | Node uptime in seconds |
+| `hyperbytedb_raft_votes_refused_lost_state_total` | counter | Raft votes refused because this node's Raft store was empty at startup and it is not admitted yet |
+| `hyperbytedb_raft_lost_state_resets_total` | counter | Voters the leader removed and re-added as learners after they lost their Raft store |
 
 ---
 
@@ -734,7 +799,9 @@ Cluster peers parse these fields in their periodic probes and converge their
 local membership view toward each peer's **self-reported state**: a peer
 recorded `Syncing` is promoted to `Active` exactly when it reports
 `state=active && needs_sync=false` (caught up and accepting data), and demoted
-back when it reports `syncing`. Overall HTTP status never drives membership
+back when it reports `syncing`. Without sharding, peers also record the
+reported `needs_sync`, which is what the leader's replication monitor acts on
+to resync that node. Overall HTTP status never drives membership
 transitions — a wedged WAL batcher fails `/health` without changing what peers
 believe about regional catch-up. Peers that do not answer at all transition to
 `Disconnected` (the crash detector); responses without parseable bodies
