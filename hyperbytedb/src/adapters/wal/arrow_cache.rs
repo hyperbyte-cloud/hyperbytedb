@@ -15,18 +15,42 @@ const ENTRIES_GAUGE: &str = "hyperbytedb_wal_arrow_cache_entries";
 
 pub struct WalArrowCache {
     entries: RwLock<BTreeMap<u64, PreparedWalSlot>>,
+    /// Row version of the cached slots whose entry has one.
+    versions: RwLock<BTreeMap<u64, u64>>,
 }
 
 impl WalArrowCache {
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(BTreeMap::new()),
+            versions: RwLock::new(BTreeMap::new()),
         }
     }
 
     pub fn insert(&self, seq: u64, slot: PreparedWalSlot) {
         let mut map = self.entries.write();
         map.insert(seq, slot);
+        gauge!(ENTRIES_GAUGE).set(map.len() as f64);
+    }
+
+    /// Remember the version of the slot at `seq` (0: it has none).
+    pub fn set_version(&self, seq: u64, version: u64) {
+        if version != 0 {
+            self.versions.write().insert(seq, version);
+        }
+    }
+
+    /// Take the version of a slot taken for flushing.
+    pub fn take_version(&self, seq: u64) -> Option<u64> {
+        self.versions.write().remove(&seq)
+    }
+
+    pub fn insert_batch(&self, seqs: &[u64], slots: Vec<PreparedWalSlot>) {
+        debug_assert_eq!(seqs.len(), slots.len());
+        let mut map = self.entries.write();
+        for (seq, slot) in seqs.iter().zip(slots) {
+            map.insert(*seq, slot);
+        }
         gauge!(ENTRIES_GAUGE).set(map.len() as f64);
     }
 
@@ -90,6 +114,7 @@ impl WalArrowCache {
     }
 
     pub fn truncate_before(&self, sequence: u64) {
+        self.versions.write().retain(|seq, _| *seq >= sequence);
         let mut map = self.entries.write();
         map.retain(|seq, _| *seq >= sequence);
         gauge!(ENTRIES_GAUGE).set(map.len() as f64);
@@ -99,6 +124,17 @@ impl WalArrowCache {
         let mut map = self.entries.write();
         map.retain(|_, slot| slot.database != database);
         gauge!(ENTRIES_GAUGE).set(map.len() as f64);
+    }
+
+    /// Drop one measurement's batches from the cached slots of `database` and
+    /// `retention_policy`.
+    pub fn purge_measurement(&self, database: &str, retention_policy: &str, measurement: &str) {
+        let mut map = self.entries.write();
+        for slot in map.values_mut() {
+            if slot.database == database && slot.retention_policy == retention_policy {
+                slot.measurements.retain(|m| m.measurement != measurement);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

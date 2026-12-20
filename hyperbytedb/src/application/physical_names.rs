@@ -38,10 +38,10 @@ const MAX_CHECKED: usize = 1 << 20;
 #[derive(Default)]
 pub struct PhysicalNameGuard {
     checked: RwLock<HashSet<u64>>,
-    /// [`MetadataPort::drop_generation`] `checked` was filled at: a dropped
+    /// [`MetadataPort::registration_epoch`] `checked` was filled at: a dropped
     /// name no longer owns its table, and one that took it since must not
     /// be shadowed by the first being remembered as checked.
-    drop_generation: std::sync::atomic::AtomicU64,
+    registration_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// The names one batch writes to one measurement.
@@ -146,9 +146,9 @@ impl PhysicalNameGuard {
                 .iter()
                 .map(|k| name_hash(db, rp, measurement, 2, k)),
         );
-        let generation = metadata.drop_generation();
+        let generation = metadata.registration_epoch();
         if self
-            .drop_generation
+            .registration_epoch
             .swap(generation, std::sync::atomic::Ordering::AcqRel)
             != generation
         {

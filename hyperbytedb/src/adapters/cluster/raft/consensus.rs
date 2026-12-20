@@ -25,6 +25,9 @@ pub struct RaftConsensus {
     rpc: SharedPeerRpc,
     /// Addresses for a leader openraft names by id only.
     membership: Option<SharedMembership>,
+    /// Holds a client write until this node has applied what the cluster
+    /// had committed when it arrived.
+    catch_up: super::read_index::CatchUpGate,
 }
 
 impl RaftConsensus {
@@ -38,6 +41,7 @@ impl RaftConsensus {
             raft,
             rpc,
             membership,
+            catch_up: super::read_index::CatchUpGate::default(),
         }
     }
 
@@ -98,6 +102,12 @@ impl ConsensusPort for RaftConsensus {
             self.leader_addr(&fwd).await
         })
         .await
+    }
+
+    async fn confirm_caught_up(&self) -> Result<(), HyperbytedbError> {
+        self.catch_up
+            .confirm(Some(&self.raft), Some(self.rpc.as_ref()))
+            .await
     }
 }
 
@@ -264,7 +274,7 @@ mod tests {
     /// `MAX_ATTEMPTS` times, and re-resolves the leader on each attempt.
     #[tokio::test]
     async fn propose_retries_forwards_up_to_the_cap() {
-        let rpc = HttpPeerRpc::with_client(reqwest::Client::new());
+        let rpc = HttpPeerRpc::plain();
         let not_leader = || async {
             LocalWrite::Forward(ForwardToLeader {
                 leader_id: Some(2),
@@ -314,7 +324,7 @@ mod tests {
             message: Some("stale epoch".into()),
         };
         let (addr, seen) = stub_leader(axum::http::StatusCode::OK, refused.clone()).await;
-        let rpc = HttpPeerRpc::with_client(reqwest::Client::new());
+        let rpc = HttpPeerRpc::plain();
 
         let resp = forward(&rpc, &addr, &op()).await.unwrap();
         assert!(!resp.ok);

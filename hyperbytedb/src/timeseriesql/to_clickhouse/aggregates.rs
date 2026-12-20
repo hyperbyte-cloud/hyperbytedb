@@ -103,6 +103,18 @@ pub(super) fn translate_aggregate_call(
             let f = translate_aggregate_arg(arg, mapping)?;
             wrap_fill(format!("argMax({}, time)", f))
         }
+        // Internal, from sharded region queries: the time a FIRST/LAST value
+        // comes from. No fill: the coordinator fills after merging.
+        "__VALUE_TIME_MIN" | "__VALUE_TIME_MAX" => {
+            let arg = get_single_arg(func, &name_upper)?;
+            let f = translate_aggregate_arg(arg, mapping)?;
+            let agg = if name_upper == "__VALUE_TIME_MIN" {
+                "minIf"
+            } else {
+                "maxIf"
+            };
+            format!("{agg}(time, isNotNull({f}))")
+        }
         "PERCENTILE" => {
             let (field_arg, pct_arg) = get_two_args(func, "PERCENTILE")?;
             let f = translate_aggregate_arg(field_arg, mapping)?;

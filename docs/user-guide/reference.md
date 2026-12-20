@@ -123,7 +123,9 @@ The following apply when the corresponding features are compiled in and enabled.
 | `/internal/raft/vote` | POST | Raft RPC |
 | `/internal/raft/append` | POST | Raft RPC |
 | `/internal/raft/snapshot` | POST | Raft RPC |
-| `/cluster/raft/metrics` | GET | Raft metrics |
+| `/internal/raft/read-index` | GET | Leader's commit index, confirmed by a quorum (write catch-up) |
+| `/internal/raft/admitted` | POST | Admit a node that came back with an empty Raft store |
+| `/cluster/raft/metrics` | GET | Raft metrics (includes `lost_raft_state`) |
 | `/cluster/raft/add-learner` | POST | Add learner node |
 | `/cluster/raft/change-membership` | POST | Change membership |
 | `/cluster/raft/client-write` | POST | Client write through Raft |
@@ -142,6 +144,7 @@ The following apply when the corresponding features are compiled in and enabled.
 | `/internal/shard/delete` | POST | Physical delete cleanup for a region |
 | `/internal/shard/transfer` | POST | Receive WAL export during region transfer |
 | `/internal/shard/heartbeat` | POST | Region stats to the Raft leader |
+| `/internal/schema` | POST | Measurement schema with new keys, shared with every peer |
 | `/internal/shard/map` | GET | Read-only shard map snapshot |
 
 See [Deep Dive: Clustering — Series Sharding](../deep-dive/deep-dive-clustering.md#15-series-sharding-experimental) for scatter, failover, and epoch semantics.

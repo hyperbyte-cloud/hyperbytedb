@@ -17,11 +17,12 @@ use crate::domain::sharding::types::{
     ShardMvBackfillRequest, ShardQueryRequest, ShardWriteBatchResponse,
 };
 use crate::error::error_chain;
+use crate::ports::http_client::{HttpClientError, PeerHttpClient, PeerResponse};
 use crate::ports::peer_rpc::{ByteStream, PeerRpc};
 
 enum Clients {
     Pooled(Arc<PeerClient>),
-    Single(reqwest::Client),
+    Single(PeerHttpClient),
 }
 
 pub struct HttpPeerRpc {
@@ -47,13 +48,22 @@ impl HttpPeerRpc {
 
     /// Every request on one client (tests, tools).
     #[must_use]
-    pub fn with_client(client: reqwest::Client) -> Self {
+    pub fn with_client(client: PeerHttpClient) -> Self {
         Self {
             clients: Clients::Single(client),
         }
     }
 
-    fn client(&self) -> &reqwest::Client {
+    /// Every request on a plain client without the cluster credential
+    /// (tests against a local listener).
+    #[must_use]
+    pub fn plain() -> Self {
+        Self::with_client(PeerHttpClient::new(Arc::new(
+            crate::adapters::cluster::reqwest_http_client::ReqwestHttpClient::default(),
+        )))
+    }
+
+    fn client(&self) -> &PeerHttpClient {
         match &self.clients {
             Clients::Pooled(p) => p.http_client(),
             Clients::Single(c) => c,
@@ -68,7 +78,7 @@ impl HttpPeerRpc {
         path: &str,
         req: &Req,
         timeout: Duration,
-    ) -> Result<reqwest::Response, PeerRpcError> {
+    ) -> Result<PeerResponse, PeerRpcError> {
         let resp = self
             .client()
             .post(format!("http://{addr}{path}"))
@@ -85,7 +95,7 @@ impl HttpPeerRpc {
         addr: &str,
         path: &str,
         timeout: Duration,
-    ) -> Result<reqwest::Response, PeerRpcError> {
+    ) -> Result<PeerResponse, PeerRpcError> {
         let resp = self
             .client()
             .get(format!("http://{addr}{path}"))
@@ -96,8 +106,8 @@ impl HttpPeerRpc {
     }
 
     async fn checked(
-        resp: Result<reqwest::Response, reqwest::Error>,
-    ) -> Result<reqwest::Response, PeerRpcError> {
+        resp: Result<PeerResponse, HttpClientError>,
+    ) -> Result<PeerResponse, PeerRpcError> {
         let resp = resp.map_err(|e| PeerRpcError::Unreachable(error_chain(&e)))?;
         if resp.status().is_success() {
             return Ok(resp);
@@ -109,7 +119,7 @@ impl HttpPeerRpc {
 
     /// The body as JSON `T`; a body that does not parse is `Unreachable`.
     async fn decode<T: serde::de::DeserializeOwned>(
-        resp: reqwest::Response,
+        resp: PeerResponse,
         what: &str,
     ) -> Result<T, PeerRpcError> {
         let body = Self::body(resp).await?;
@@ -117,7 +127,7 @@ impl HttpPeerRpc {
             .map_err(|e| PeerRpcError::Unreachable(format!("parse {what}: {e}")))
     }
 
-    async fn body(resp: reqwest::Response) -> Result<Bytes, PeerRpcError> {
+    async fn body(resp: PeerResponse) -> Result<Bytes, PeerRpcError> {
         resp.bytes()
             .await
             .map_err(|e| PeerRpcError::Unreachable(error_chain(&e)))
@@ -245,13 +255,16 @@ impl PeerRpc for HttpPeerRpc {
             .client()
             .post(format!("http://{addr}/internal/shard/transfer/raw"))
             .header(TRANSFER_PAYLOAD_HEADER, header)
-            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )
             .body(body.clone())
             .timeout(timeout)
             .send()
             .await
             .map_err(|e| PeerRpcError::Unreachable(error_chain(&e)))?;
-        let resp = if raw.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = if raw.status() == axum::http::StatusCode::NOT_FOUND {
             // An older node, or a region the receiver does not know: the JSON
             // route answers the second the same way.
             payload.body = Some(body.to_vec());
@@ -355,6 +368,17 @@ impl PeerRpc for HttpPeerRpc {
         let body = Self::body(resp).await?;
         serde_json::from_slice(&body)
             .map_err(|e| PeerRpcError::Unreachable(format!("parse sync manifest: {e}")))
+    }
+
+    async fn raft_read_index(
+        &self,
+        addr: &str,
+        timeout: Duration,
+    ) -> Result<Option<u64>, PeerRpcError> {
+        let resp = self.get(addr, "/internal/raft/read-index", timeout).await?;
+        Self::decode::<crate::domain::cluster::raft_request::ReadIndex>(resp, "read index")
+            .await
+            .map(|r| r.index)
     }
 
     async fn shard_map(
@@ -509,7 +533,7 @@ mod tests {
         )
         .await;
 
-        let rpc = HttpPeerRpc::with_client(reqwest::Client::new());
+        let rpc = HttpPeerRpc::plain();
         assert_eq!(
             rpc.probe(&slow_health, Duration::from_millis(500)).await,
             ProbeReply::AliveOnly
@@ -596,7 +620,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let rpc = HttpPeerRpc::with_client(reqwest::Client::new());
+        let rpc = HttpPeerRpc::plain();
         let payload = crate::domain::sharding::transfer::ShardTransferPayload::ack(
             "db",
             "autogen",

@@ -135,6 +135,16 @@ pre-scale-up data until this is fixed.
   3 nodes: each node runs one chDB query per region it holds.
 - During a restart, a query that needs a node that is not up yet fails with
   `peer unreachable` (HTTP 502) rather than returning partial results.
+- A node stores a measurement's schema only from rows that land on it. When
+  it stores a field or tag key it has not seen, it shares the schema with
+  every peer once (`POST /internal/schema`), so `SELECT *` on any
+  coordinator returns every column. A coordinator that still lacks the
+  measurement asks the region owners for it. A peer that misses the
+  announcement gets the schema from the metadata sync on startup or
+  reconnect.
+- Across regions, `last()` takes the value from the newest row that has
+  the field and `first()` from the oldest; a region with no rows in the
+  window does not win the merge.
 
 ## Regions per measurement
 

@@ -22,6 +22,18 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 /// WAL entries asked for per catch-up request.
 const WAL_BATCH: u32 = 5000;
 
+/// The database a metadata key belongs to: `db:<db>`, or
+/// `meas:`/`cq:`/`mv:`/`tombstone:<db>:...`. None for users and settings.
+fn owning_database(key: &str) -> Option<&str> {
+    if let Some(name) = key.strip_prefix("db:") {
+        return Some(name);
+    }
+    ["meas:", "cq:", "mv:", "tombstone:"]
+        .iter()
+        .find_map(|p| key.strip_prefix(p))
+        .and_then(|rest| rest.split(':').next())
+}
+
 /// A sync call's error: a peer that did not answer is `PeerUnreachable`
 /// (`transport`), one that answered with an error status `SyncFailed`
 /// (`status`), as the sync client mapped them.
@@ -50,6 +62,9 @@ pub struct CatchUpService {
     fallback_peer_addrs: Vec<String>,
     shard_map: Option<Arc<dyn ShardMapPort>>,
     runtime_settings: Option<Arc<crate::application::runtime_settings::RuntimeSettings>>,
+    /// The databases this node has applied DROP DATABASE for, by Raft index:
+    /// a peer snapshot from before the drop must not bring one back.
+    dropped: Option<crate::domain::cluster::dropped::DroppedDatabases>,
 }
 
 impl CatchUpService {
@@ -99,6 +114,7 @@ impl CatchUpService {
             fallback_peer_addrs,
             shard_map: None,
             runtime_settings: None,
+            dropped: None,
         }
     }
 
@@ -108,6 +124,14 @@ impl CatchUpService {
         settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
     ) -> Self {
         self.runtime_settings = Some(settings);
+        self
+    }
+
+    pub fn with_dropped_databases(
+        mut self,
+        dropped: crate::domain::cluster::dropped::DroppedDatabases,
+    ) -> Self {
+        self.dropped = Some(dropped);
         self
     }
 
@@ -328,6 +352,20 @@ impl CatchUpService {
         );
 
         for entry in &snapshot.entries {
+            if let Some(db) = owning_database(&entry.key)
+                && self
+                    .dropped
+                    .as_ref()
+                    .is_some_and(|d| d.dropped_after(db, snapshot.applied_index))
+            {
+                tracing::info!(
+                    db,
+                    key = %entry.key,
+                    peer_applied_index = snapshot.applied_index,
+                    "skipping a database this node dropped after the peer's snapshot"
+                );
+                continue;
+            }
             self.import_metadata_entry(entry).await?;
         }
 
@@ -417,22 +455,33 @@ impl CatchUpService {
         } else if let Some(username) = entry.key.strip_prefix("user:") {
             let user: StoredUser = serde_json::from_slice(&entry.value)
                 .map_err(|e| HyperbytedbError::Metadata(format!("parse user: {e}").into()))?;
-            // Whole, so a node that syncs keeps every user's grants.
-            self.metadata.put_user(username, &user).await?;
+            // A peer that has not applied DROP USER yet must not put the
+            // user back on a node that already has.
+            if self.metadata.user_was_dropped(username).await? {
+                tracing::info!(user = username, "skipping metadata sync of a dropped user");
+            } else {
+                // Whole, so a node that syncs keeps every user's grants.
+                self.metadata.put_user(username, &user).await?;
+            }
         } else if entry.key.starts_with("tombstone:") {
             let parts: Vec<&str> = entry.key.splitn(5, ':').collect();
             if parts.len() == 5 {
                 let db = parts[1];
                 let rp = parts[2];
                 let meas = parts[3];
+                let id = parts[4];
                 let predicate = std::str::from_utf8(&entry.value).map_err(|e| {
                     HyperbytedbError::Metadata(
                         format!("invalid UTF-8 in tombstone value for {db}/{rp}/{meas}: {e}")
                             .into(),
                     )
                 })?;
+                // Under the peer's id: a resync then overwrites the tombstone
+                // instead of adding a copy. Copies doubled with every sync
+                // between two nodes, and every copy is a predicate the
+                // query engine splices into each query on the measurement.
                 self.metadata
-                    .store_tombstone(db, rp, meas, predicate)
+                    .import_tombstone(db, rp, meas, id, predicate)
                     .await?;
             }
         } else if entry.key.starts_with("cq:") {
@@ -531,6 +580,7 @@ impl CatchUpService {
             entry.points.clone(),
             entry.origin_node_id,
             self.max_points_per_request,
+            entry.version,
         )
         .await?;
         Ok(())
@@ -567,17 +617,38 @@ fn verify_catchup_progress(
     Ok(())
 }
 
-#[cfg(test)]
+// Real TCP listeners (or a second runtime): not under `cfg(madsim)`.
+#[cfg(all(test, not(madsim)))]
 mod tests {
-    use super::{remote_map_is_newer, verify_catchup_progress};
+    use super::{owning_database, remote_map_is_newer, verify_catchup_progress};
     use crate::error::HyperbytedbError;
 
+    #[test]
+    fn metadata_keys_name_their_database() {
+        assert_eq!(owning_database("db:db0"), Some("db0"));
+        assert_eq!(owning_database("meas:db0:autogen:cpu"), Some("db0"));
+        assert_eq!(owning_database("cq:db0:cq1"), Some("db0"));
+        assert_eq!(owning_database("mv:db0:mv1"), Some("db0"));
+        assert_eq!(owning_database("tombstone:db0:autogen:cpu:id"), Some("db0"));
+        assert_eq!(owning_database("user:alice"), None);
+        assert_eq!(owning_database("setting:query_pool_size"), None);
+    }
+
+    /// A snapshot taken before this node's DROP DATABASE is skipped; one taken
+    /// after it (the database was created again) and one from a peer that
+    /// sends no index are imported.
+    #[test]
+    fn a_drop_after_the_snapshot_skips_the_database() {
+        let dropped = crate::domain::cluster::dropped::DroppedDatabases::default();
+        dropped.record("db0", 50);
+        assert!(dropped.dropped_after("db0", 40));
+        assert!(!dropped.dropped_after("db0", 60));
+        assert!(!dropped.dropped_after("db0", 0));
+        assert!(!dropped.dropped_after("db1", 40));
+    }
+
     fn test_rpc() -> crate::ports::peer_rpc::SharedPeerRpc {
-        std::sync::Arc::new(
-            crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                reqwest::Client::new(),
-            ),
-        )
+        std::sync::Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::plain())
     }
 
     /// A peer that answers sync calls and counts WAL catch-up requests.
