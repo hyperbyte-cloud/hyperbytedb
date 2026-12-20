@@ -1,6 +1,6 @@
 [package]
 name = "hyperbytedb"
-version = "0.9.4-beta"
+version = "0.9.5-beta"
 edition = "2024"
 
 [dependencies]
