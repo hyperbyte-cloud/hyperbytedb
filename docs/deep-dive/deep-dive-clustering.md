@@ -413,6 +413,9 @@ a stale view would otherwise be purged by a `DROP DATABASE` the node applies
 afterwards. Concurrent writes share one request. When the node cannot
 confirm it is caught up within 2 s, the write is refused with
 `503 ClusterUnavailable` (`hyperbytedb_write_refused_behind_total`).
+A leader from 0.9.4-beta or older answers the read-index request with `404`;
+the write then passes without the wait, so a rolling upgrade does not refuse
+writes (`hyperbytedb_write_gate_skipped_old_leader_total`).
 Replicated writes carry the applied index of their origin, and a replica
 drops a write for a database or measurement it dropped after that index.
 
@@ -671,6 +674,7 @@ Shard handlers validate `region_id`, `epoch`, and local peer membership before a
 | `hyperbytedb_replication_sync_apply_errors_total` | counter | Receiver errors while applying a `sync_quorum` request (returned as `500` to coordinator) |
 | `hyperbytedb_replication_held_for_absent_peer_total` | counter | Writes held as hints for a region peer that is down, instead of being left out |
 | `hyperbytedb_write_refused_behind_total` | counter | Client writes refused because this node could not confirm it had applied the cluster's commit index |
+| `hyperbytedb_write_gate_skipped_old_leader_total` | counter | Client writes let through without the catch-up wait because the leader predates the read-index endpoint (mixed-version upgrade) |
 | `hyperbytedb_schema_announcements_total` | counter | Schemas with new keys shared with peers (sharded clusters) |
 
 ### Cluster state metrics

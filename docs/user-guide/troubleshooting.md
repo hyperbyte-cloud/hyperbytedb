@@ -253,6 +253,9 @@ had committed when the write arrived. A `503` with this message means the
 node could not reach the leader, or did not catch up, within 2 s
 (`hyperbytedb_write_refused_behind_total`). Retry the write; persistent
 refusals point to a partitioned node or one with no leader.
+While the leader still runs 0.9.4-beta, which has no read-index endpoint,
+writes pass without the wait
+(`hyperbytedb_write_gate_skipped_old_leader_total`).
 
 ### Split-brain detection
 

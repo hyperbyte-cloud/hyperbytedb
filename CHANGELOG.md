@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5-beta] - 2026-12-20
+
 Releases 0.9.1-beta to 0.9.4-beta are described in their release notes
-(`docs/user-guide/release-notes-*.md`). This section covers the changes since
+(`docs/user-guide/release-notes-*.md`). This release covers the changes since
 0.9.4-beta: the work found and fixed with the deterministic simulation rig
-(`hyperbytedb-sim`), merged with the 0.9.4 code-health refactors.
+(`hyperbytedb-sim`), merged with the 0.9.4 code-health refactors. Summary:
+`docs/user-guide/release-notes-0.9.5-beta.md`.
 
 ### Upgrade notes
 
@@ -91,6 +94,10 @@ Releases 0.9.1-beta to 0.9.4-beta are described in their release notes
 - Bootstrap places a new measurement's regions only on nodes that hold
   placement.
 - Writes no longer queue on the catch-up gate's lock.
+- During a rolling upgrade, a node whose Raft leader still runs 0.9.4-beta
+  (no read-index endpoint, `404`) takes writes without the catch-up wait
+  instead of refusing them all
+  (`hyperbytedb_write_gate_skipped_old_leader_total`).
 
 ## [0.8.3] - 2025-06-01
 
@@ -114,6 +121,7 @@ Releases 0.9.1-beta to 0.9.4-beta are described in their release notes
 - `hyperbytedb-cli` interactive shell ([#8](https://github.com/hyperbyte-cloud/hyperbytedb/pull/8)).
 - Materialized views ([#11](https://github.com/hyperbyte-cloud/hyperbytedb/pull/11)).
 
-[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.4-beta...HEAD
+[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.5-beta...HEAD
+[0.9.5-beta]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.4-beta...v0.9.5-beta
 [0.8.3]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.8.0...v0.8.3
 [0.8.0]: https://github.com/hyperbyte-cloud/hyperbytedb/releases/tag/v0.8.0

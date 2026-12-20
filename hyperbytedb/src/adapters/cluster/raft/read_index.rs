@@ -17,6 +17,7 @@ use openraft::ServerState;
 use tokio::sync::watch;
 
 use super::HyperbytedbRaft;
+use crate::domain::cluster::peer_rpc::PeerRpcError;
 use crate::error::HyperbytedbError;
 use crate::ports::peer_rpc::PeerRpc;
 
@@ -175,9 +176,23 @@ async fn fetch_read_index(
     }
     let addr = leader_addr.ok_or("no known leader")?;
     let rpc = rpc.ok_or("no peer client")?;
-    rpc.raft_read_index(&addr, TIMEOUT)
-        .await
+    leader_answer(rpc.raft_read_index(&addr, TIMEOUT).await)
         .map_err(|e| format!("leader {addr}: {e}"))
+}
+
+/// The leader's answer as a read index. A leader from before the gate
+/// (0.9.4-beta and older) has no such endpoint and answers 404, which the
+/// current handler never does: during a rolling upgrade, writes pass as they
+/// did before rather than every upgraded follower refusing them until the
+/// leader is upgraded too.
+fn leader_answer(answer: Result<Option<u64>, PeerRpcError>) -> Result<Option<u64>, PeerRpcError> {
+    match answer {
+        Err(e) if e.status() == Some(404) => {
+            metrics::counter!("hyperbytedb_write_gate_skipped_old_leader_total").increment(1);
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 /// This node's commit index, once a quorum confirms it still leads. A deposed
@@ -308,6 +323,23 @@ mod tests {
 
     fn gate_started(gate: &CatchUpGate) -> u64 {
         gate.started.load(Ordering::SeqCst)
+    }
+
+    /// A 0.9.4 leader has no read-index endpoint: writes pass, as before the
+    /// gate. Any other refusal still refuses the write.
+    #[test]
+    fn a_leader_without_the_endpoint_lets_writes_pass() {
+        let status = |code| {
+            Err(PeerRpcError::Status {
+                code,
+                body: String::new(),
+            })
+        };
+        assert_eq!(leader_answer(status(404)).unwrap(), None);
+        assert!(leader_answer(status(503)).is_err());
+        assert!(leader_answer(status(400)).is_err());
+        assert!(leader_answer(Err(PeerRpcError::Unreachable("down".into()))).is_err());
+        assert_eq!(leader_answer(Ok(Some(9))).unwrap(), Some(9));
     }
 
     #[tokio::test]
