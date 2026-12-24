@@ -272,6 +272,8 @@ pub struct ChdbNativeAdapter {
     /// serialization + re-parsing and is several times faster. Set
     /// `HYPERBYTEDB_DISABLE_ARROW_INSERT=1` to fall back to the SQL path.
     use_arrow: bool,
+    /// Latest-row tables and overwrite logs; see [`fact_extras`].
+    extras: Arc<crate::adapters::chdb::fact_extras::FactExtras>,
     /// ClickHouse insert SETTINGS for Arrow bulk paths (from `[chdb]` config).
     insert_options: InsertOptions,
     /// Distinct tag values per key above which DDL uses plain `String`.
@@ -312,9 +314,95 @@ impl ChdbNativeAdapter {
             ddl_locks: Arc::new(tokio::sync::Mutex::new(LruCache::new(cache_capacity))),
             cache_capacity,
             use_arrow,
+            extras: Arc::default(),
             insert_options,
             tag_low_cardinality_max,
         }
+    }
+
+    /// Screen `batch` for overwrites and insert it (see [`fact_extras`]).
+    /// Inserts run side by side under the table's gate held shared; one
+    /// that may overwrite stored keys takes it alone for its lookup.
+    async fn screened_insert(
+        &self,
+        key: &TableKey,
+        ensured: &EnsuredTable,
+        batch: RecordBatch,
+    ) -> Result<(), HyperbytedbError> {
+        let extras = self.extras.table(&key.db, &key.rp, &key.measurement);
+        let fields: Vec<(String, u8)> = ensured
+            .field_phys
+            .iter()
+            .map(|(_, phys, d)| (phys.clone(), *d))
+            .collect();
+        if !extras.is_set_up(&fields) {
+            let _setup = extras.gate.write().await;
+            extras.ensure(&self.session, &fields).await;
+        }
+        let shared = extras.gate.read().await;
+        let screened = match extras.screen(&self.session, &batch).await {
+            Ok(None) => return self.insert_batch(&ensured.table, batch).await,
+            Ok(Some(s)) => s,
+            Err(e) => {
+                self.screening_failed(&extras, &ensured.table, &e).await;
+                return self.insert_batch(&ensured.table, batch).await;
+            }
+        };
+        drop(shared);
+        let _alone = extras.gate.write().await;
+        let batch = match extras.resolve(&self.session, batch.clone(), screened).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.screening_failed(&extras, &ensured.table, &e).await;
+                batch
+            }
+        };
+        self.insert_batch(&ensured.table, batch).await
+    }
+
+    async fn screening_failed(
+        &self,
+        extras: &crate::adapters::chdb::fact_extras::TableExtras,
+        table: &str,
+        e: &HyperbytedbError,
+    ) {
+        counter!("hyperbytedb_fact_extras_setup_failures_total").increment(1);
+        tracing::warn!(table, error = %e, "overwrite screening failed; reads deduplicate every row");
+        extras.disable(&self.session).await;
+    }
+
+    async fn insert_batch(&self, table: &str, batch: RecordBatch) -> Result<(), HyperbytedbError> {
+        let pool = self.session.pool()?;
+        let table = table.to_string();
+        let insert_options = self.insert_options.clone();
+        tokio::task::spawn_blocking(move || {
+            pool.with_connection(|conn| {
+                checked_insert_direct(conn, &table, batch, insert_options)
+                    .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
+            })
+        })
+        .await
+        .map_err(|e| {
+            HyperbytedbError::Internal(format!("chDB arrow insert join error: {e}").into())
+        })?
+    }
+
+    /// Start the task that retires logged overwrite ranges once their
+    /// duplicates are merged away.
+    pub fn spawn_overwrite_tidier(&self) {
+        let extras = self.extras.clone();
+        let session = self.session.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                for t in extras.with_overwrites() {
+                    t.tidy_overwrites(&session, std::time::Duration::from_secs(300))
+                        .await;
+                }
+            }
+        });
     }
 
     /// Re-warm schema caches from metadata (e.g. after peer metadata sync).
@@ -1578,6 +1666,19 @@ impl PointsSinkPort for ChdbNativeAdapter {
         true
     }
 
+    fn fact_read_state(
+        &self,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+    ) -> crate::ports::points_sink::FactReadState {
+        self.extras.read_state(db, rp, measurement)
+    }
+
+    fn overwrite_generation(&self, db: &str, rp: &str, measurement: &str) -> Option<u64> {
+        self.extras.overwrite_generation(db, rp, measurement)
+    }
+
     async fn delete_rows(
         &self,
         db: &str,
@@ -1593,10 +1694,17 @@ impl PointsSinkPort for ChdbNativeAdapter {
             "ALTER TABLE {fact} DELETE WHERE {predicate} \
              SETTINGS mutations_sync = 2, allow_nondeterministic_mutations = 1"
         );
-        match self.execute(sql).await {
+        self.extras
+            .before_delete(&self.session, db, rp, measurement)
+            .await;
+        let out = match self.execute(sql).await {
             Err(e) if is_unknown_table(&e.to_string()) => Ok(()),
             other => other,
-        }
+        };
+        self.extras
+            .after_delete(&self.session, db, rp, measurement)
+            .await;
+        out
     }
 
     async fn delete_series_id_range(
@@ -1619,6 +1727,9 @@ impl PointsSinkPort for ChdbNativeAdapter {
         self.execute(format!("ALTER TABLE {fact} DELETE WHERE {range}"))
             .await?;
         self.execute(format!("ALTER TABLE {series} DELETE WHERE {range}"))
+            .await?;
+        self.extras
+            .delete_series_range(&self.session, db, rp, measurement, &range)
             .await?;
         // The series rows are gone from the table, so `known_series` must stop
         // claiming they are registered. `series_known` gates the dimension-row
@@ -1661,6 +1772,9 @@ impl PointsSinkPort for ChdbNativeAdapter {
         self.execute(format!("DROP TABLE IF EXISTS {table}"))
             .await?;
         self.execute(format!("DROP TABLE IF EXISTS {series_table}"))
+            .await?;
+        self.extras
+            .drop_tables(&self.session, db, rp, measurement)
             .await?;
         self.schemas.write().pop(&key);
         self.series_schemas.write().pop(&key);
@@ -1722,21 +1836,8 @@ impl ChdbNativeAdapter {
             histogram!("hyperbytedb_flush_sink_build_insert_sql_seconds")
                 .record(build_start.elapsed().as_secs_f64());
 
-            let pool = self.session.pool()?;
-            let table = ensured.table.clone();
             let insert_start = std::time::Instant::now();
-            let insert_options = self.insert_options.clone();
-            tokio::task::spawn_blocking(move || {
-                pool.with_connection(|conn| {
-                    checked_insert_direct(conn, &table, batch, insert_options).map_err(|e| {
-                        HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e))
-                    })
-                })
-            })
-            .await
-            .map_err(|e| {
-                HyperbytedbError::Internal(format!("chDB arrow insert join error: {e}").into())
-            })??;
+            self.screened_insert(&key, &ensured, batch).await?;
             histogram!("hyperbytedb_flush_sink_chdb_insert_seconds")
                 .record(insert_start.elapsed().as_secs_f64());
             (min_time, max_time)
@@ -1799,23 +1900,8 @@ impl ChdbNativeAdapter {
         }
 
         let padded = pad_record_batch_to_ensured(&batch.batch, &ensured)?;
-
-        let pool = self.session.pool()?;
-        let table = batch.table_name.clone();
-        let fact = Arc::new(padded);
         let insert_start = std::time::Instant::now();
-        let insert_options = self.insert_options.clone();
-        tokio::task::spawn_blocking(move || {
-            let batch = (*fact).clone();
-            pool.with_connection(|conn| {
-                checked_insert_direct(conn, &table, batch, insert_options)
-                    .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
-            })
-        })
-        .await
-        .map_err(|e| {
-            HyperbytedbError::Internal(format!("chDB prepared insert join: {e}").into())
-        })??;
+        self.screened_insert(&key, &ensured, padded).await?;
         histogram!("hyperbytedb_flush_sink_chdb_insert_seconds", "path" => "prepared")
             .record(insert_start.elapsed().as_secs_f64());
 
@@ -1897,10 +1983,12 @@ fn build_create_table_sql(
     sql.push_str("CREATE TABLE IF NOT EXISTS ");
     sql.push_str(table);
     sql.push_str(" (\n");
-    // `time` at a regular interval within a series is constant after
-    // DoubleDelta: 68 MB took 0.4 MB on TSBS data (Delta(4) on an 8-byte
-    // column barely helped). `ingest_seq` rises along a series: 101 to 64 MB.
-    sql.push_str("    `time` DateTime64(9, 'UTC') CODEC(DoubleDelta, ZSTD(1)),\n");
+    // `time` at a regular interval within a series is a run of equal deltas,
+    // which ZSTD packs to almost nothing: on TSBS, 36 MB of time took 393 KB
+    // as Delta(8) + ZSTD, smaller than DoubleDelta's 431 KB. DoubleDelta was
+    // slow to decode: a 12-hour scan of 4,000 series took 0.48 s of CPU with
+    // it and 0.33 s with Delta. `ingest_seq` rises along a series: 101 to 64 MB.
+    sql.push_str("    `time` DateTime64(9, 'UTC') CODEC(Delta(8), ZSTD(1)),\n");
     sql.push_str("    `origin_node_id` UInt64,\n");
     sql.push_str("    `ingest_seq` UInt64 CODEC(Delta, ZSTD(1)),\n");
     sql.push_str("    `series_id` UInt64");

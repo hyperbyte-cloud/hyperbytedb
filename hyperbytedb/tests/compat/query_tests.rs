@@ -1554,3 +1554,171 @@ async fn overwritten_points_count_once_across_parts() {
     assert_eq!(n(3), 10.0, "count(w): {row:?}");
     assert_eq!((n(4), n(5), n(6)), (1.0, 1.0, 1.0), "x, y, z: {row:?}");
 }
+
+fn count_of(json: &str) -> u64 {
+    let v: serde_json::Value = serde_json::from_str(json.lines().next().unwrap_or("{}")).unwrap();
+    match &v["n"] {
+        serde_json::Value::String(s) => s.parse().unwrap(),
+        other => other.as_u64().unwrap_or(0),
+    }
+}
+
+/// Two writes of one point with different fields: the second write merges
+/// the stored fields in, so the one row a merge keeps has both. Before, a
+/// merge kept the second write's row and the first write's field was lost.
+#[tokio::test]
+#[serial(chdb)]
+async fn a_merge_keeps_every_field_of_a_point_written_in_parts() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    ctx.write_and_flush("testdb", &format!("m,host=a x=1 {t}"))
+        .await
+        .unwrap();
+    ctx.write_and_flush("testdb", &format!("m,host=a y=2 {t}"))
+        .await
+        .unwrap();
+    ctx.query_port
+        .execute_sql("OPTIMIZE TABLE `testdb_autogen_m` FINAL")
+        .await
+        .unwrap();
+    let rows = ctx
+        .query_port
+        .execute_sql("SELECT count() AS n FROM `testdb_autogen_m`")
+        .await
+        .unwrap();
+    assert_eq!(count_of(&rows), 1, "merged to one row: {rows}");
+    let resp = ctx.query("testdb", "SELECT x, y FROM m").await.unwrap();
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    assert_eq!(
+        (row[1].as_f64(), row[2].as_f64()),
+        (Some(1.0), Some(2.0)),
+        "{row:?}"
+    );
+}
+
+/// Only a key already stored is an overwrite: a point older than the
+/// series' newest but never written is not logged, and reads stay raw.
+#[tokio::test]
+#[serial(chdb)]
+async fn only_points_already_stored_are_logged_as_overwrites() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    let logged = || async {
+        count_of(
+            &ctx.query_port
+                .execute_sql("SELECT count() AS n FROM `testdb_autogen_m__hb_overwrites`")
+                .await
+                .unwrap(),
+        )
+    };
+    ctx.write_and_flush("testdb", &format!("m,host=a v=1 {}", t + 2))
+        .await
+        .unwrap();
+    // Out of order, but a new point.
+    ctx.write_and_flush("testdb", &format!("m,host=a v=2 {}", t + 1))
+        .await
+        .unwrap();
+    assert_eq!(logged().await, 0);
+    // The same point again.
+    ctx.write_and_flush("testdb", &format!("m,host=a v=3 {}", t + 1))
+        .await
+        .unwrap();
+    assert_eq!(logged().await, 1);
+    let resp = ctx
+        .query("testdb", "SELECT count(v), sum(v) FROM m")
+        .await
+        .unwrap();
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    assert_eq!(
+        (row[1].as_f64(), row[2].as_f64()),
+        (Some(2.0), Some(4.0)),
+        "{row:?}"
+    );
+}
+
+/// The last point of each series, read from the latest-row table: the
+/// newest time, each field's value there (from whichever write set it),
+/// and after a DELETE the point before.
+#[tokio::test]
+#[serial(chdb)]
+async fn last_point_of_each_series_comes_from_the_latest_rows() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t0 = 1_780_000_000_000_000_000i64;
+    let t1 = t0 + 10_000_000_000;
+    ctx.write_and_flush(
+        "testdb",
+        &format!("m,host=a x=1,y=1 {t0}\nm,host=a x=2 {t1}\nm,host=b x=5,y=6 {t0}"),
+    )
+    .await
+    .unwrap();
+    ctx.write_and_flush("testdb", &format!("m,host=a y=3 {t1}"))
+        .await
+        .unwrap();
+    let rows = ctx
+        .query_port
+        .execute_sql("SELECT count() AS n FROM `testdb_autogen_m__hb_latest`")
+        .await
+        .unwrap();
+    assert!(count_of(&rows) >= 2, "{rows}");
+    assert!(
+        ctx.points_sink
+            .fact_read_state("testdb", "autogen", "m")
+            .latest
+            .is_some(),
+        "queries may use the latest-row table"
+    );
+
+    let last = |q: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let resp = ctx.query("testdb", q).await.unwrap();
+            assert!(
+                resp.results[0].error.is_none(),
+                "{:?}",
+                resp.results[0].error
+            );
+            let mut out: Vec<(String, Vec<serde_json::Value>)> = resp.results[0]
+                .series
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let host = s.tags.as_ref().unwrap()["host"].clone();
+                    (host, s.values[0].clone())
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+    };
+    let q = "SELECT * FROM m GROUP BY host ORDER BY time DESC LIMIT 1";
+    let got = last(q).await;
+    let xy = |v: &Vec<serde_json::Value>| {
+        let cols: Vec<Option<f64>> = v.iter().skip(1).map(serde_json::Value::as_f64).collect();
+        cols
+    };
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(xy(&got[0].1), vec![Some(2.0), Some(3.0)], "{got:?}");
+    assert_eq!(xy(&got[1].1), vec![Some(5.0), Some(6.0)], "{got:?}");
+    // a's newest point is t1, ten seconds after b's.
+    assert!(
+        got[0].1[0].as_str() > got[1].1[0].as_str(),
+        "a at t1, b at t0: {got:?}"
+    );
+
+    let resp = ctx
+        .query("testdb", &format!("DELETE FROM m WHERE time >= {t1}"))
+        .await
+        .unwrap();
+    assert!(
+        resp.results[0].error.is_none(),
+        "{:?}",
+        resp.results[0].error
+    );
+    ctx.flush_service.flush().await.unwrap();
+    let got = last(q).await;
+    assert_eq!(xy(&got[0].1), vec![Some(1.0), Some(1.0)], "{got:?}");
+}

@@ -15,8 +15,32 @@ pub struct WriteAck {
     pub row_count: usize,
 }
 
+/// What queries may use for a measurement's fact table besides the table
+/// itself; see [`PointsSinkPort::fact_read_state`].
+#[derive(Debug, Clone, Default)]
+pub struct FactReadState {
+    /// The latest-row table (one aggregate row per series: its newest time
+    /// and each field's newest value) and the field columns it carries.
+    pub latest: Option<(String, Vec<String>)>,
+    /// The only time ranges, `[start, end)` in nanoseconds, where a
+    /// `(series_id, time)` key can have more than one row, with the
+    /// generation of that list (it rises when a range is added).
+    pub overwrites: Option<(u64, Vec<(i64, i64)>)>,
+}
+
 #[async_trait]
 pub trait PointsSinkPort: Send + Sync {
+    /// See [`FactReadState`]. Empty (read the fact table, deduplicate every
+    /// row) unless the sink keeps them for this table.
+    fn fact_read_state(&self, _db: &str, _rp: &str, _measurement: &str) -> FactReadState {
+        FactReadState::default()
+    }
+
+    /// The current generation of [`FactReadState::overwrites`].
+    fn overwrite_generation(&self, _db: &str, _rp: &str, _measurement: &str) -> Option<u64> {
+        None
+    }
+
     async fn write_points(
         &self,
         db: &str,

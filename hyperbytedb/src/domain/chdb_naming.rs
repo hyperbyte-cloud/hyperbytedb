@@ -181,6 +181,37 @@ pub fn quoted_series_table_name(db: &str, rp: &str, measurement: &str) -> Quoted
     unquoted_series_table_name(db, rp, measurement).quoted()
 }
 
+/// Unquoted name of a fact table's latest-row table: `<fact>__hb_latest`,
+/// one aggregate row per series holding its newest time and each field's
+/// newest value. The double underscore keeps it apart from measurement names.
+#[must_use]
+pub fn unquoted_latest_table_name(db: &str, rp: &str, measurement: &str) -> SanitizedIdent {
+    SanitizedIdent(format!(
+        "{}__hb_latest",
+        unquoted_table_name(db, rp, measurement).0
+    ))
+}
+
+/// Prefix of the materialized views that feed [`unquoted_latest_table_name`]
+/// (one per field set, suffixed with its fingerprint).
+#[must_use]
+pub fn latest_mv_prefix(db: &str, rp: &str, measurement: &str) -> String {
+    format!(
+        "{}__hb_latest_mv_",
+        unquoted_table_name(db, rp, measurement).0
+    )
+}
+
+/// Unquoted name of a fact table's overwrite log: `<fact>__hb_overwrites`,
+/// the time ranges where a `(series_id, time)` key can have two rows.
+#[must_use]
+pub fn unquoted_overwrites_table_name(db: &str, rp: &str, measurement: &str) -> SanitizedIdent {
+    SanitizedIdent(format!(
+        "{}__hb_overwrites",
+        unquoted_table_name(db, rp, measurement).0
+    ))
+}
+
 /// Unquoted ClickHouse object name for a fact-table materialized view:
 /// `<db>_<rp>_<mv_name>_mv`.
 #[must_use]
