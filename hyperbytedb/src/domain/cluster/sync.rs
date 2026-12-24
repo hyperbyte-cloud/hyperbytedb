@@ -94,6 +94,10 @@ pub struct WalSyncRequest {
 pub struct WalSyncResponse {
     pub entries: Vec<WalSyncEntry>,
     pub last_seq: u64,
+    /// The Raft index the peer had applied before it read the entries; 0 from
+    /// one that does not say.
+    #[serde(default)]
+    pub applied_index: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

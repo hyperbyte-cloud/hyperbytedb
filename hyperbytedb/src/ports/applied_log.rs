@@ -16,4 +16,15 @@ pub trait AppliedLog: Send + Sync {
         measurement: &str,
         applied_index: u64,
     ) -> bool;
+
+    /// Remove from `points` those a `DELETE` or `DROP SERIES` covers that was
+    /// applied after a write this node accepted at `applied_index`. Removes
+    /// nothing without a record or for index 0 (unknown).
+    fn remove_deleted(
+        &self,
+        database: &str,
+        rp: &str,
+        points: &mut Vec<crate::domain::point::Point>,
+        applied_index: u64,
+    );
 }

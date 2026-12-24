@@ -537,7 +537,8 @@ impl CatchUpService {
 
             let batch_count = wal_resp.entries.len();
             for entry in &wal_resp.entries {
-                self.append_catchup_entry(entry).await?;
+                self.append_catchup_entry(entry, wal_resp.applied_index)
+                    .await?;
             }
 
             cursor = wal_resp.last_seq;
@@ -557,8 +558,18 @@ impl CatchUpService {
     async fn append_catchup_entry(
         &self,
         entry: &crate::domain::cluster::sync::WalSyncEntry,
+        applied_index: u64,
     ) -> Result<(), HyperbytedbError> {
-        if entry.points.is_empty() {
+        let mut points = entry.points.clone();
+        if let Some(dropped) = &self.dropped {
+            dropped.remove_deleted(
+                &entry.database,
+                &entry.retention_policy,
+                &mut points,
+                applied_index,
+            );
+        }
+        if points.is_empty() {
             return Ok(());
         }
 
@@ -566,7 +577,7 @@ impl CatchUpService {
             &self.metadata,
             &entry.database,
             &entry.retention_policy,
-            &entry.points,
+            &points,
             &IngestCardinalityLimits::unlimited(),
             None,
         )
@@ -577,7 +588,7 @@ impl CatchUpService {
             self.points_sink.as_ref(),
             &entry.database,
             &entry.retention_policy,
-            entry.points.clone(),
+            points,
             entry.origin_node_id,
             self.max_points_per_request,
             entry.version,

@@ -312,6 +312,12 @@ impl WalPort for BatchingWal {
         self.inner.flushed_through()
     }
 
+    async fn kept_delete_markers(
+        &self,
+    ) -> Result<Vec<crate::ports::wal::DeleteMarker>, HyperbytedbError> {
+        self.inner.kept_delete_markers().await
+    }
+
     fn request_flush(&self) {
         self.inner.request_flush();
     }

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use crate::application::materialized_view_service::MaterializedViewService;
-use crate::application::shard_routing::{self, ShardRoutingContext};
 use crate::domain::cluster::types::MutationRequest;
 use crate::error::HyperbytedbError;
 use crate::ports::metadata::MetadataPort;
@@ -69,7 +68,6 @@ pub struct SchemaMutationDeps<'a> {
     pub mv_service: Option<&'a MaterializedViewService>,
     pub points_sink: Option<&'a Arc<dyn PointsSinkPort>>,
     pub wal: Option<&'a Arc<dyn WalPort>>,
-    pub shard_routing: Option<&'a Arc<ShardRoutingContext>>,
     /// This node's runtime settings, so a replicated `SET` applies at once.
     pub runtime_settings: Option<&'a crate::application::runtime_settings::RuntimeSettings>,
 }
@@ -218,7 +216,6 @@ async fn apply_schema_mutation_inner(
         mv_service,
         points_sink,
         wal,
-        shard_routing,
         runtime_settings,
     } = deps;
     match mutation {
@@ -251,37 +248,25 @@ async fn apply_schema_mutation_inner(
             rp,
             measurement,
             predicate_sql,
+            condition: _,
         } => {
             let sink = points_sink.or_else(|| mv_service.map(|mv| mv.points_sink()));
-            if let Some(ctx) = shard_routing {
-                shard_routing::scatter_delete_to_regions(
-                    ctx,
-                    metadata.as_ref(),
-                    sink.map(|s| crate::application::predicate_sql::LocalRows {
-                        wal: wal.map(|w| w.as_ref()),
-                        sink: s.as_ref(),
-                    }),
-                    &database,
-                    &rp,
-                    &measurement,
-                    &predicate_sql,
-                )
+            // Only this node's rows, also with sharding: every node applies
+            // the entry, and one that is behind (a joiner replaying the log)
+            // would otherwise delete again on the others, after later writes.
+            delete_replicated_rows(
+                metadata,
+                sink,
+                wal,
+                &database,
+                &rp,
+                &measurement,
+                &predicate_sql,
+            )
+            .await?;
+            metadata
+                .delete_series_matching(&database, &rp, Some(&measurement), &predicate_sql)
                 .await?;
-            } else {
-                delete_replicated_rows(
-                    metadata,
-                    sink,
-                    wal,
-                    &database,
-                    &rp,
-                    &measurement,
-                    &predicate_sql,
-                )
-                .await?;
-                metadata
-                    .delete_series_matching(&database, &rp, Some(&measurement), &predicate_sql)
-                    .await?;
-            }
             Ok(())
         }
         MutationRequest::CreateContinuousQuery {
@@ -326,6 +311,7 @@ async fn apply_schema_mutation_inner(
             rp,
             measurement,
             predicate_sql,
+            condition: _,
         } => {
             let sink = points_sink.or_else(|| mv_service.map(|mv| mv.points_sink()));
             if let Some(meas) = measurement.as_deref() {
@@ -629,7 +615,6 @@ mod drop_measurement_tests {
                 mv_service: Some(&mv),
                 points_sink: None,
                 wal: None,
-                shard_routing: None,
                 runtime_settings: None,
             },
             MutationRequest::DropMeasurement {

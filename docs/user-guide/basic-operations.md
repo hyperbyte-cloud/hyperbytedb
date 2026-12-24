@@ -291,7 +291,7 @@ A background service runs every 12 hours (by default) and issues `ALTER TABLE â€
 
 A node keeps the WAL entries behind its last flush for crash recovery and writes them again when it restarts. Each `DELETE` is recorded with the point the WAL had reached, and a restarted node applies it again at that point, so deleted rows stay deleted.
 
-In a cluster, a write that reaches a replica after the replica applied the `DELETE` (from the replication queue or hinted handoff) is not removed. Avoid deleting data that is still being written.
+In a cluster, a write taken before the `DELETE` that reaches a replica after it (from the replication queue, hinted handoff or a restarted node catching up) is discarded there too. Two limits: each node remembers the last 256 different `DELETE` and `DROP SERIES` statements, and a write on its way while more than that many run is not checked against the oldest; and a write taken at the same moment as the `DELETE` may fall on either side of it.
 
 ```sql
 -- Delete all data older than 30 days

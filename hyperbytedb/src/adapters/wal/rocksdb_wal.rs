@@ -881,6 +881,21 @@ impl WalPort for RocksDbWal {
         })?
     }
 
+    async fn kept_delete_markers(&self) -> Result<Vec<DeleteMarker>, HyperbytedbError> {
+        if self.delete_markers.load(Ordering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || read_delete_markers(&db))
+            .await
+            .map_err(|e| {
+                HyperbytedbError::Wal(crate::error::ChainedError::with_context(
+                    "WAL delete marker task panicked",
+                    e,
+                ))
+            })?
+    }
+
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
         self.arrow_cache.purge_database(database);
         let db = self.db.clone();

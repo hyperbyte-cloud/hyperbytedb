@@ -152,15 +152,7 @@ async fn start_cluster_node_with_listener(
             sink.clone(),
         ));
         let raft = bootstrap
-            .start_raft(
-                &cfg,
-                metadata.clone(),
-                mv,
-                sink.clone(),
-                wal.clone(),
-                None,
-                None,
-            )
+            .start_raft(&cfg, metadata.clone(), mv, sink.clone(), wal.clone(), None)
             .await
             .unwrap();
         peer_query.set_consensus(Arc::new(

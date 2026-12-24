@@ -142,6 +142,12 @@ pub trait WalPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every delete marker the WAL still keeps, recorded by this process or
+    /// before it: what has been deleted here since an entry was written.
+    async fn kept_delete_markers(&self) -> Result<Vec<DeleteMarker>, HyperbytedbError> {
+        Ok(Vec::new())
+    }
+
     /// Remove all durable and in-memory WAL entries for `database`.
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
         let _ = database;

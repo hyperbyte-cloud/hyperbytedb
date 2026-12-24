@@ -218,7 +218,6 @@ pub async fn run_node(
                             .as_ref()
                             .zip(Some(app_state.shard_location_cache.clone()))
                             .map(|(m, cache)| (m.clone(), cache)),
-                        app_state.shard_routing.clone(),
                     ),
                 )
                 .await?,

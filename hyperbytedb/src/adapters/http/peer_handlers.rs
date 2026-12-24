@@ -806,7 +806,23 @@ pub async fn handle_sync_wal(
         params.max_entries
     };
 
-    match state.wal.read_range(params.from_seq, max).await {
+    // Read before the entries: each was taken at or below this index, so the
+    // peer leaves out what a delete it applied later covers.
+    let applied_index = state
+        .raft
+        .as_ref()
+        .and_then(|r| r.metrics().borrow().last_applied)
+        .map_or(0, |id| id.index);
+    let read = async {
+        let mut entries = state.wal.read_range(params.from_seq, max).await?;
+        // Read after the entries, so that a delete that ran meanwhile counts.
+        let markers = state.wal.kept_delete_markers().await?;
+        state
+            .dropped_databases
+            .remove_deleted_here(&mut entries, &markers);
+        Ok::<_, crate::error::HyperbytedbError>(entries)
+    };
+    match read.await {
         Ok(entries) => {
             let last_seq = entries
                 .iter()
@@ -828,6 +844,7 @@ pub async fn handle_sync_wal(
             let resp = WalSyncResponse {
                 entries: sync_entries,
                 last_seq,
+                applied_index,
             };
             (StatusCode::OK, Json(serde_json::json!(resp)))
         }
@@ -898,7 +915,6 @@ async fn apply_mutation(
             mv_service: Some(state.mv_service.as_ref()),
             points_sink: Some(&state.points_sink),
             wal: Some(&state.wal),
-            shard_routing: state.shard_routing.as_ref(),
             runtime_settings: Some(&state.runtime_settings),
         },
         req,

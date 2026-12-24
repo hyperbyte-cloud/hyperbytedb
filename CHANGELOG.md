@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **WAL format.** Columnar writes are stored as `HBWC` entries, which earlier
+  releases cannot read: before rolling a node back, let it flush its WAL.
+
+### Fixed
+
+- A columnar write acknowledged before a crash survives it, and reaches a peer
+  that catches up from the WAL. Its rows were only in memory until the next
+  flush.
+- `DELETE` and `DROP SERIES` flush the WAL at once instead of waiting up to
+  15 s for the next flush, and return an error if that fails. They answered
+  200 with the unflushed rows still to come.
+- A write taken before a `DELETE` or `DROP SERIES` that reaches a replica after
+  it no longer brings the deleted rows back there.
+- With sharding, a node that applies a `DELETE` late, such as a new node
+  replaying the Raft log, no longer repeats it on the other nodes, where it
+  removed rows written since.
+
 ## [0.9.5-beta] - 2026-12-20
 
 Releases 0.9.1-beta to 0.9.4-beta are described in their release notes

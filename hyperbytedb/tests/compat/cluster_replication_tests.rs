@@ -230,7 +230,6 @@ async fn a_replica_applies_drop_series_without_from_to_its_rows() {
             mv_service: None,
             points_sink: Some(&replica.points_sink),
             wal: Some(&replica.wal),
-            shard_routing: None,
             runtime_settings: None,
         },
         mutation,
@@ -326,7 +325,6 @@ async fn a_replica_drop_series_without_from_waits_for_the_flush_once() {
             mv_service: None,
             points_sink: Some(&replica.points_sink),
             wal: Some(&wal),
-            shard_routing: None,
             runtime_settings: None,
         },
         MutationRequest::DropSeries {
@@ -334,6 +332,7 @@ async fn a_replica_drop_series_without_from_waits_for_the_flush_once() {
             rp: "autogen".into(),
             measurement: None,
             predicate_sql: "`host` = 'a'".into(),
+            condition: None,
         },
     )
     .await

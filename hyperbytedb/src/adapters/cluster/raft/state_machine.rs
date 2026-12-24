@@ -19,9 +19,14 @@ pub struct StateMachineData {
     /// applied.
     #[serde(default)]
     pub dropped_measurements: std::collections::BTreeMap<String, u64>,
+    /// The latest `DELETE`s and `DROP SERIES` applied, oldest first.
+    #[serde(default)]
+    pub recorded_deletes: Vec<RecordedDelete>,
 }
 
-pub use crate::domain::cluster::dropped::{DroppedDatabases, measurement_key};
+pub use crate::domain::cluster::dropped::{
+    DroppedDatabases, RecordedDelete, measurement_key, record_delete,
+};
 
 /// Apply a schema mutation to the local metadata store (metadata-only fallback).
 pub async fn apply_schema_mutation(
@@ -34,7 +39,6 @@ pub async fn apply_schema_mutation(
             mv_service: None,
             points_sink: None,
             wal: None,
-            shard_routing: None,
             runtime_settings: None,
         },
         mutation,
