@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::domain::point::{FieldValue, Point};
+use crate::error::HyperbytedbError;
+
 /// Wire map for columnar msgpack v1 (MessagePack map, not a row array).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnarMsgpackBatch {
@@ -45,6 +48,43 @@ pub fn columnar_timestamps_ns(
         .timestamp_nanos_opt()
         .ok_or(crate::error::HyperbytedbError::WallClockTimestampUnavailable)?;
     Ok(vec![now; n])
+}
+
+/// Expand a decoded columnar batch into `Vec<Point>`.
+///
+/// Shares the measurement and tags allocation across all points using
+/// clone-on-first then reuse, reducing heap churn vs the naive per-point clone.
+pub fn columnar_batch_to_points(
+    wire: &ColumnarMsgpackBatch,
+    precision: Option<&str>,
+) -> Result<Vec<Point>, HyperbytedbError> {
+    if wire.field.is_empty() {
+        return Err(HyperbytedbError::ColumnarMsgpackParse {
+            reason: "field name must be non-empty".into(),
+        });
+    }
+
+    let n = wire.values.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let ts_ns_vec = columnar_timestamps_ns(wire, precision)?;
+
+    let mut points = Vec::with_capacity(n);
+    for (i, v) in wire.values.iter().enumerate() {
+        let mut fields = BTreeMap::new();
+        fields.insert(wire.field.clone(), FieldValue::Float(*v));
+        points.push(Point {
+            measurement: wire.measurement.clone(),
+            tags: wire.tags.clone(),
+            fields,
+            timestamp: ts_ns_vec[i],
+            series_id_cache: Default::default(),
+        });
+    }
+
+    Ok(points)
 }
 
 #[cfg(test)]

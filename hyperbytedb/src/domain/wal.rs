@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::domain::columnar_batch::{ColumnarMsgpackBatch, columnar_batch_to_points};
 use crate::domain::point::Point;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -21,6 +22,32 @@ pub struct WalEntry {
 /// bincode, which starts with the database name's length, never these bytes.
 const VERSIONED_MAGIC: &[u8; 4] = b"HBW2";
 
+/// Marks a durable entry whose rows are a columnar batch, not points.
+const COLUMNAR_MAGIC: &[u8; 4] = b"HBWC";
+
+/// Durable encoding of a columnar write: magic, version, then the entry's
+/// names and origin and the batch as it arrived, which is a fraction of the
+/// size and cost of its points. `batch` must carry nanosecond timestamps:
+/// [`decode_entry`] expands it to the points it stands for, on whatever node
+/// and at whatever time it is read. `entry.points` is not written.
+pub fn encode_columnar_entry_into(
+    out: &mut Vec<u8>,
+    entry: &WalEntry,
+    batch: &ColumnarMsgpackBatch,
+) -> Result<(), bincode::Error> {
+    out.extend_from_slice(COLUMNAR_MAGIC);
+    out.extend_from_slice(&entry.version.to_le_bytes());
+    bincode::serialize_into(
+        out,
+        &(
+            &entry.database,
+            &entry.retention_policy,
+            entry.origin_node_id,
+            batch,
+        ),
+    )
+}
+
 /// Durable encoding of a [`WalEntry`]: magic, version, then the bincode body.
 pub fn encode_entry_into(out: &mut Vec<u8>, entry: &WalEntry) -> Result<(), bincode::Error> {
     if entry.version != 0 {
@@ -30,8 +57,8 @@ pub fn encode_entry_into(out: &mut Vec<u8>, entry: &WalEntry) -> Result<(), binc
     bincode::serialize_into(out, entry)
 }
 
-/// Inverse of [`encode_entry_into`]; also reads entries written before
-/// versions.
+/// Inverse of [`encode_entry_into`] and [`encode_columnar_entry_into`]; also
+/// reads entries written before versions.
 pub fn decode_entry(bytes: &[u8]) -> Result<WalEntry, bincode::Error> {
     if let Some(rest) = bytes.strip_prefix(VERSIONED_MAGIC)
         && let Some((version, body)) = rest.split_first_chunk::<8>()
@@ -39,6 +66,21 @@ pub fn decode_entry(bytes: &[u8]) -> Result<WalEntry, bincode::Error> {
         let mut entry: WalEntry = bincode::deserialize(body)?;
         entry.version = u64::from_le_bytes(*version);
         return Ok(entry);
+    }
+    if let Some(rest) = bytes.strip_prefix(COLUMNAR_MAGIC)
+        && let Some((version, body)) = rest.split_first_chunk::<8>()
+    {
+        let (database, retention_policy, origin_node_id, batch): (_, _, _, ColumnarMsgpackBatch) =
+            bincode::deserialize(body)?;
+        let points = columnar_batch_to_points(&batch, None)
+            .map_err(|e| bincode::ErrorKind::Custom(e.to_string()))?;
+        return Ok(WalEntry {
+            database,
+            retention_policy,
+            points,
+            origin_node_id,
+            version: u64::from_le_bytes(*version),
+        });
     }
     bincode::deserialize(bytes)
 }

@@ -1243,10 +1243,16 @@ mod tests {
             .with_membership(1, new_shared(ClusterMembership::new()))
             .with_sharding(true, Some(map as Arc<dyn ShardMapPort>), 1);
         // A budget of two and a half entries keeps the newest two.
-        let one =
-            crate::adapters::wal::wal_ipc::encode_wal_value(WalFormat::Bincode, None, &entry())
-                .unwrap()
-                .len() as u64;
+        let one = crate::adapters::wal::wal_ipc::encode_wal_value(
+            WalFormat::Bincode,
+            &crate::ports::wal::WalAppendBundle {
+                entry: entry(),
+                prepared: None,
+                columnar: None,
+            },
+        )
+        .unwrap()
+        .len() as u64;
         let flush = flush.with_sharded_wal_retention_bytes(one * 5 / 2);
         for _ in 0..5 {
             wal.append(entry()).await.unwrap();

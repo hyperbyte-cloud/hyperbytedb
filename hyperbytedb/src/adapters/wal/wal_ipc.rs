@@ -8,9 +8,9 @@ use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 
 use crate::domain::prepared_wal::{PreparedMeasurementBatch, PreparedWalSlot};
-use crate::domain::wal::{WalEntry, decode_entry, encode_entry_into};
+use crate::domain::wal::{WalEntry, decode_entry};
 use crate::error::HyperbytedbError;
-use crate::ports::wal::WalFormat;
+use crate::ports::wal::{WalAppendBundle, WalFormat};
 
 const MAGIC: &[u8; 4] = b"HBWA";
 const VERSION: u8 = 1;
@@ -79,10 +79,11 @@ fn decode_record_batch(bytes: &[u8]) -> Result<Arc<RecordBatch>, HyperbytedbErro
     Ok(Arc::new(batch))
 }
 
-/// Encode a prepared slot (and optional legacy WalEntry for peer sync) to bytes.
+/// Encode a prepared slot, with the encoded WalEntry for peer sync (empty for
+/// none), to bytes.
 pub fn encode_prepared_slot(
     slot: &PreparedWalSlot,
-    legacy_entry: Option<&WalEntry>,
+    legacy: &[u8],
 ) -> Result<Vec<u8>, HyperbytedbError> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -115,14 +116,9 @@ pub fn encode_prepared_slot(
         }
     }
 
-    let mut legacy = Vec::new();
-    if let Some(entry) = legacy_entry {
-        encode_entry_into(&mut legacy, entry)
-            .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
-    }
     out.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
     if !legacy.is_empty() {
-        out.extend_from_slice(&legacy);
+        out.extend_from_slice(legacy);
     }
 
     Ok(out)
@@ -276,21 +272,17 @@ pub fn decode_prepared_slot(
 
 pub fn encode_wal_value(
     format: WalFormat,
-    slot: Option<&PreparedWalSlot>,
-    entry: &WalEntry,
+    bundle: &WalAppendBundle,
 ) -> Result<Vec<u8>, HyperbytedbError> {
+    let mut entry = Vec::new();
+    bundle.encode_entry_into(&mut entry)?;
     match format {
-        WalFormat::Bincode => {
-            let mut bytes = Vec::new();
-            encode_entry_into(&mut bytes, entry)
-                .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
-            Ok(bytes)
-        }
+        WalFormat::Bincode => Ok(entry),
         WalFormat::ArrowIpc => {
-            let slot = slot.ok_or_else(|| {
+            let slot = bundle.prepared.as_ref().ok_or_else(|| {
                 HyperbytedbError::Wal("arrow IPC WAL requires prepared slot".into())
             })?;
-            encode_prepared_slot(slot, Some(entry))
+            encode_prepared_slot(slot, &entry)
         }
     }
 }
@@ -389,7 +381,9 @@ mod tests {
     fn ipc_round_trip() {
         let slot = sample_slot();
         let entry = sample_entry();
-        let bytes = encode_prepared_slot(&slot, Some(&entry)).unwrap();
+        let mut legacy = Vec::new();
+        crate::domain::wal::encode_entry_into(&mut legacy, &entry).unwrap();
+        let bytes = encode_prepared_slot(&slot, &legacy).unwrap();
         let (decoded_slot, decoded_entry) = decode_prepared_slot(&bytes).unwrap();
         assert_eq!(decoded_slot.database, "db");
         assert_eq!(decoded_entry.expect("legacy entry").points.len(), 1);

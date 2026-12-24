@@ -199,8 +199,7 @@ impl BatchingWal {
                 64 + bundle.entry.points.len()
                     * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT,
             );
-            crate::domain::wal::encode_entry_into(&mut bytes, &bundle.entry)
-                .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
+            bundle.encode_entry_into(&mut bytes)?;
             Some(bytes)
         } else {
             None
@@ -253,6 +252,7 @@ impl WalPort for BatchingWal {
         self.append_bundle(WalAppendBundle {
             entry,
             prepared: None,
+            columnar: None,
         })
         .await
     }

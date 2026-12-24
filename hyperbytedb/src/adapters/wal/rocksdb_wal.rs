@@ -431,6 +431,7 @@ impl RocksDbWal {
             .map(|entry| WalAppendBundle {
                 entry,
                 prepared: None,
+                columnar: None,
             })
             .collect();
         self.append_bundle_batch_sync(bundles)
@@ -520,7 +521,7 @@ fn write_bundle_batch(
         // inline (e.g. ArrowIpc, whose payload depends on the assigned seq).
         let value = match pre_encoded.get_mut(i).and_then(|slot| slot.take()) {
             Some(bytes) => bytes,
-            None => wal_ipc::encode_wal_value(wal_format, bundle.prepared.as_ref(), &bundle.entry)?,
+            None => wal_ipc::encode_wal_value(wal_format, bundle)?,
         };
         lens.push(value.len() as u64);
         wb.put_cf(&wal_cf, u64_to_be_bytes(wal_seq), value);
@@ -552,6 +553,7 @@ impl WalPort for RocksDbWal {
         self.append_bundle(WalAppendBundle {
             entry,
             prepared: None,
+            columnar: None,
         })
         .await
     }
@@ -674,9 +676,12 @@ impl WalPort for RocksDbWal {
                         format!("invalid WAL key length: expected 8, got {}", key.len()).into(),
                     ));
                 }
-                read_bytes += value.len();
                 let seq = be_bytes_to_u64(&key);
                 let (prepared, entry) = wal_ipc::decode_wal_value(wal_format, &value)?;
+                // A columnar entry is 16 bytes a row until it is decoded.
+                read_bytes += value
+                    .len()
+                    .max(entry.points.len() * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT);
                 if arrow_wal_enabled && let Some(slot) = prepared {
                     arrow_cache.insert(seq, slot);
                 }
@@ -953,7 +958,12 @@ impl WalPort for RocksDbWal {
                 if entry.points.len() == before && !slot_changed {
                     continue;
                 }
-                let bytes = wal_ipc::encode_wal_value(wal_format, slot.as_ref(), &entry)?;
+                let bundle = WalAppendBundle {
+                    entry,
+                    prepared: slot,
+                    columnar: None,
+                };
+                let bytes = wal_ipc::encode_wal_value(wal_format, &bundle)?;
                 batch.put_cf(&wal_cf, key, bytes);
             }
             if !batch.is_empty() {
@@ -1309,6 +1319,7 @@ mod tests {
             let bundle = WalAppendBundle {
                 entry: test_entry(),
                 prepared: Some(relative_slot()),
+                columnar: None,
             };
             seqs.push(wal.append_bundle(bundle).await.unwrap());
         }
@@ -1411,6 +1422,7 @@ mod tests {
         wal.append_bundle(WalAppendBundle {
             entry: test_entry(),
             prepared: Some(relative_slot()),
+            columnar: None,
         })
         .await
         .unwrap();

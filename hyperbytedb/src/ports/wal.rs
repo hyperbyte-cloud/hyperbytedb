@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 
+use crate::domain::columnar_batch::{ColumnarMsgpackBatch, columnar_batch_to_points};
 use crate::domain::prepared_wal::PreparedWalSlot;
 use crate::error::HyperbytedbError;
 
@@ -27,6 +28,21 @@ pub struct WalAppendBundle {
     pub entry: WalEntry,
     /// chDB-ready slot; required when `arrow_wal_enabled` or `WalFormat::ArrowIpc`.
     pub prepared: Option<PreparedWalSlot>,
+    /// The rows of a columnar write, with nanosecond timestamps. When set,
+    /// `entry.points` is empty and this is what the durable WAL stores: the
+    /// prepared slot is only in memory, and is gone after a crash.
+    pub columnar: Option<ColumnarMsgpackBatch>,
+}
+
+impl WalAppendBundle {
+    /// The durable encoding of the entry, whichever form its rows are in.
+    pub fn encode_entry_into(&self, out: &mut Vec<u8>) -> Result<(), HyperbytedbError> {
+        match &self.columnar {
+            Some(batch) => crate::domain::wal::encode_columnar_entry_into(out, &self.entry, batch),
+            None => crate::domain::wal::encode_entry_into(out, &self.entry),
+        }
+        .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))
+    }
 }
 
 #[async_trait]
@@ -35,8 +51,11 @@ pub trait WalPort: Send + Sync {
 
     /// Append with optional prepared Arrow slot for the in-memory fast path.
     async fn append_bundle(&self, bundle: WalAppendBundle) -> Result<u64, HyperbytedbError> {
-        let _ = bundle.prepared;
-        self.append(bundle.entry).await
+        let mut entry = bundle.entry;
+        if let Some(batch) = &bundle.columnar {
+            entry.points = columnar_batch_to_points(batch, None)?;
+        }
+        self.append(entry).await
     }
 
     /// Like `read_range` with no entry limit; still one bounded page.
