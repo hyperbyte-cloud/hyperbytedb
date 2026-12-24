@@ -164,6 +164,43 @@ async fn start_server(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<
     (url, handle)
 }
 
+/// A node still copying its peers' rows would answer from part of the data.
+/// It says so instead, in the shape a proxy retries on another node, and stays
+/// healthy so that the cluster can admit it.
+#[tokio::test]
+#[serial(chdb)]
+async fn a_node_copying_rows_refuses_queries_until_it_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _flush) = setup(&dir);
+    state.rows_copy.owe().unwrap();
+    let rows_copy = state.rows_copy.clone();
+    let (url, _handle) = start_server(state).await;
+    let client = reqwest::Client::new();
+    let query = || {
+        client
+            .get(format!("{url}/query"))
+            .query(&[("q", "SHOW DATABASES")])
+            .send()
+    };
+    let health = || async {
+        let resp = client.get(format!("{url}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json::<serde_json::Value>().await.unwrap()
+    };
+
+    let resp = query().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().contains_key("retry-after"));
+    let body = resp.text().await.unwrap();
+    assert!(body.contains(r#""status":"warn""#), "{body}");
+    assert!(body.contains(r#""error":"#), "{body}");
+    assert_eq!(health().await["rows_copy_pending"], true);
+
+    rows_copy.done().unwrap();
+    assert_eq!(query().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(health().await["rows_copy_pending"], false);
+}
+
 #[tokio::test]
 #[serial(chdb)]
 async fn test_auth_blocks_unauthenticated() {

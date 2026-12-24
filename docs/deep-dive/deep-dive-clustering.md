@@ -190,10 +190,19 @@ A page carries the Raft index it was read at. The node waits until it has
 applied that index, and leaves out rows that a later drop or `DELETE` it has
 applied covers.
 
-A failed copy starts again from the first page at the next trigger. The node
-answers queries while it copies, from the rows it has so far: check
-`needs_sync` in its `/health` body before sending it reads. A materialized
-view on it can count a row twice when the row reached it both ways.
+A failed copy starts again from the first page at the next trigger. A
+materialized view on the node can count a row twice when the row reached it
+both ways.
+
+Until the copy is done the node answers every `/query` with 503 and
+`Retry-After`, statements that change the schema included. It still takes
+writes. `/health` stays 200, because the operator admits only a Ready pod and
+the copy needs the node admitted, and says `"rows_copy_pending": true`.
+hyperbytedb-proxy reads that and sends the node nothing, neither reads nor
+writes. Clients that reach the nodes without the proxy have to retry the 503.
+
+The nodes of a cluster that is just forming, all but node 1, refuse queries
+too, until the leader's first sync finds that there is nothing to copy.
 
 ---
 

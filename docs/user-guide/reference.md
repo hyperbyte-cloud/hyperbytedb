@@ -80,8 +80,12 @@ Returns `204 No Content` with version headers. Compatible with InfluxDB client l
 
 Returns JSON health status:
 ```json
-{"status": "pass", "message": "ready for queries and writes"}
+{"status": "pass", "message": "ready for queries and writes", "rows_copy_pending": false}
 ```
+
+`rows_copy_pending` is `true` on a node that joined the cluster and is still
+copying its rows. Such a node is healthy, takes writes, and answers `/query`
+with 503 until the copy is done.
 
 ### GET /metrics
 

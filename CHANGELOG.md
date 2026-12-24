@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   releases cannot read: before rolling a node back, let it flush its WAL.
 - **Adding nodes.** A new node copies its rows from an upgraded peer: upgrade
   the cluster before scaling it up. Nodes added by an earlier release are not
-  repaired; replace their volumes, one at a time, to have them copied.
+  repaired; replace their volumes, one at a time, to have them copied. A node
+  that cannot copy, for lack of an upgraded peer, keeps refusing queries.
 
 ### Fixed
 
@@ -27,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it no longer brings the deleted rows back there.
 - Without sharding, a node added to a cluster, or back on an empty volume,
   copies the rows its peers store. It got only what their WALs still held and
-  reported itself in sync without anything flushed before it came.
+  reported itself in sync without anything flushed before it came. Until the
+  copy is done it answers queries with 503, and hyperbytedb-proxy sends it no
+  traffic.
 - With sharding, a node that applies a `DELETE` late, such as a new node
   replaying the Raft log, no longer repeats it on the other nodes, where it
   removed rows written since.

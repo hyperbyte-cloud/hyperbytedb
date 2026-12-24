@@ -325,7 +325,13 @@ impl BackendPool {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    Health::Active
+                    // Healthy, so that the cluster can admit it, but without
+                    // the cluster's rows yet.
+                    match resp.bytes().await {
+                        Ok(body) if reports_rows_copy(&body) => Health::Copying,
+                        Ok(_) => Health::Active,
+                        Err(_) => Health::Down,
+                    }
                 } else if status == http::StatusCode::SERVICE_UNAVAILABLE {
                     // hyperbytedb returns 503 with a body like
                     // {"status":"warn","message":"node is Draining, ..."}
@@ -340,7 +346,7 @@ impl BackendPool {
             Err(_) => Health::Down,
         };
 
-        backend.record_probe_outcome(matches!(new_health, Health::Active | Health::Draining));
+        backend.record_probe_outcome(!matches!(new_health, Health::Down));
 
         if let Some(prev) = backend.set_health(new_health) {
             tracing::info!(
@@ -362,4 +368,15 @@ impl BackendPool {
             }
         }
     }
+}
+
+/// Whether a `/health` body says the node is still copying its peers' rows.
+/// Nodes that predate the field, and bodies that are not JSON, do not.
+fn reports_rows_copy(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        #[serde(default)]
+        rows_copy_pending: bool,
+    }
+    serde_json::from_slice::<Body>(body).is_ok_and(|b| b.rows_copy_pending)
 }
