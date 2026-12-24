@@ -19,9 +19,8 @@ pub struct WriteAck {
 /// itself; see [`PointsSinkPort::fact_read_state`].
 #[derive(Debug, Clone, Default)]
 pub struct FactReadState {
-    /// The latest-row table (one aggregate row per series: its newest time
-    /// and each field's newest value) and the field columns it carries.
-    pub latest: Option<(String, Vec<String>)>,
+    /// The latest-row table: per series, its newest time.
+    pub latest: Option<String>,
     /// The only time ranges, `[start, end)` in nanoseconds, where a
     /// `(series_id, time)` key can have more than one row, with the
     /// generation of that list (it rises when a range is added).

@@ -1,13 +1,12 @@
 //! Per fact table: a latest-row table, and a log of where overwrites are.
 //!
-//! **Latest rows.** `<fact>__hb_latest` holds one aggregate row per series:
-//! its newest `time` and, per field, the value at that time (the newest
-//! `ingest_seq` that set it). A materialized view keeps it in step with every
-//! insert into the fact table. "The last point of every series" then reads
-//! one row per series instead of every series' newest granule: TSBS
-//! `lastpoint` on 4,000 hosts took 25 ms of CPU from it against 340 ms from
-//! the fact table. A table that existed before is backfilled once; until a
-//! table is complete (`comment = 'hb:ready'`) queries do not use it.
+//! **Latest rows.** `<fact>__hb_latest` holds each series' newest `time`,
+//! kept in step with every insert by a materialized view. "The last point of
+//! every series" takes those times from it instead of a pass over the fact
+//! table's whole time column (TSBS `lastpoint` on 4,000 hosts spent 250 of
+//! its 340 ms of CPU there), and screening (below) starts from them. A table
+//! that existed before is backfilled once; until a table is complete
+//! (`comment = 'hb:ready'`) queries do not use it.
 //!
 //! **Overwrites.** A fact table is `ReplacingMergeTree`: two writes of one
 //! `(series_id, time)` are two rows until a merge, so every read used to
@@ -26,7 +25,7 @@
 //! clients deliver a series out of order by a batch or two all the time;
 //! the filter keeps those from being looked up.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -50,16 +49,16 @@ const READY: &str = "hb:ready";
 /// again as series come.
 const MAX_WATERMARKS: usize = 4_000_000;
 /// Keys a Bloom generation is sized for at first, and the bounds it adapts
-/// in: 2^18 keys is 512 KB, 2^23 is 16 MB.
+/// in: 2^18 keys is 768 KB, 2^23 is 24 MB.
 const BLOOM_MIN_KEYS: usize = 1 << 18;
 const BLOOM_MAX_KEYS: usize = 1 << 23;
 /// A full generation is replaced; one that filled in less than this sizes
 /// the next for twice as many keys, so two generations cover at least about
 /// this long once ingest is steady.
 const BLOOM_GENERATION: Duration = Duration::from_secs(10);
-/// Keys per lookup query: each is about 40 bytes of SQL, and a query is
-/// capped at 256 KB.
-const LOOKUP_CHUNK: usize = 4_000;
+/// Keys per lookup query: each is up to about 66 bytes of SQL (its tuple
+/// and its series id), and a query is capped at 256 KB.
+const LOOKUP_CHUNK: usize = 2_500;
 /// Overwritten times further apart than this are logged as separate ranges.
 const WINDOW_GAP_NS: i64 = 3_600_000_000_000;
 
@@ -186,9 +185,15 @@ pub struct TableExtras {
     overwrites: String,
     mv_prefix: String,
     /// Held shared from an insert's screening until it is inserted, and
-    /// exclusively to set up, or to look up possible overwrites: a lookup
-    /// then sees every row screened before it.
+    /// exclusively to set up, rebuild, or retire logged ranges.
     pub gate: tokio::sync::RwLock<()>,
+    /// Inserts screened and not yet stored, by the order they were screened
+    /// in. A lookup waits for every one screened before it, so it sees their
+    /// rows; inserts screened after it carry on. Taking the gate alone for
+    /// each lookup stalled every insert behind it: on TSBS, about 40 of
+    /// them cost 12% of ingest.
+    in_flight: parking_lot::Mutex<InFlight>,
+    landed: tokio::sync::Notify,
     state: parking_lot::RwLock<State>,
     /// Bumped whenever an overwrite range is logged.
     generation: AtomicU64,
@@ -196,9 +201,6 @@ pub struct TableExtras {
 
 #[derive(Default)]
 struct State {
-    /// Field columns (physical name, type discriminant) the latest-row table
-    /// and its current view carry.
-    latest_fields: BTreeMap<String, u8>,
     latest_ready: bool,
     /// Set up failed: nothing here is used until the process restarts.
     broken: bool,
@@ -223,6 +225,8 @@ impl TableExtras {
             fact_unquoted,
             latest_unquoted,
             gate: tokio::sync::RwLock::new(()),
+            in_flight: parking_lot::Mutex::new(InFlight::default()),
+            landed: tokio::sync::Notify::new(),
             state: parking_lot::RwLock::new(State::default()),
             generation: AtomicU64::new(0),
         }
@@ -252,10 +256,7 @@ impl TableExtras {
             return FactReadState::default();
         }
         FactReadState {
-            latest: Some((
-                self.latest.clone(),
-                s.latest_fields.keys().cloned().collect(),
-            )),
+            latest: Some(self.latest.clone()),
             overwrites: s.tracking.as_ref().map(|t| {
                 (
                     self.generation.load(Ordering::Acquire),
@@ -265,91 +266,47 @@ impl TableExtras {
         }
     }
 
-    /// Make the latest-row table, its view and the overwrite log match
-    /// `fields`, and load what screening needs. Call with
-    /// [`Self::gate`] held exclusively. A failure turns this table's extras off
-    /// (queries fall back to reading the fact table) without failing the
-    /// insert.
-    /// Whether [`Self::ensure`] has nothing to do for `fields`.
-    pub fn is_set_up(&self, fields: &[(String, u8)]) -> bool {
+    /// Whether [`Self::ensure`] has nothing to do.
+    pub fn is_set_up(&self) -> bool {
         let s = self.state.read();
-        s.broken
-            || (s.tracking.is_some()
-                && fields
-                    .iter()
-                    .all(|(f, d)| s.latest_fields.get(f) == Some(d)))
+        s.broken || s.tracking.is_some()
     }
 
-    pub async fn ensure(&self, session: &SharedSession, fields: &[(String, u8)]) {
-        if self.is_set_up(fields) {
+    /// Create the latest-row table, its view and the overwrite log, and load
+    /// what screening needs. Call with [`Self::gate`] held exclusively. A
+    /// failure turns this table's extras off (queries fall back to reading
+    /// the fact table) without failing the insert.
+    pub async fn ensure(&self, session: &SharedSession) {
+        if self.is_set_up() {
             return;
         }
         if disabled() {
             self.state.write().broken = true;
             return;
         }
-        if let Err(e) = self.setup(session, fields).await {
+        if let Err(e) = self.setup(session).await {
             counter!("hyperbytedb_fact_extras_setup_failures_total").increment(1);
             tracing::warn!(table = %self.fact, error = %e, "latest-row table / overwrite log setup failed; reads deduplicate every row");
             self.disable(session).await;
         }
     }
 
-    async fn setup(
-        &self,
-        session: &SharedSession,
-        fields: &[(String, u8)],
-    ) -> Result<(), HyperbytedbError> {
-        let mut want: BTreeMap<String, u8> = self.state.read().latest_fields.clone();
-        let mut retyped = false;
-        for (f, d) in fields {
-            if let Some(old) = want.insert(f.clone(), *d)
-                && old != *d
-            {
-                retyped = true;
-            }
-        }
-        if retyped {
-            // A widened field changes its state type: start the table over.
-            for mv in self.latest_views(session).await? {
-                run(
-                    session,
-                    format!("DROP TABLE IF EXISTS {}", quote_backticks(&mv)),
-                )
-                .await?;
-            }
-            run(session, format!("DROP TABLE IF EXISTS {}", self.latest)).await?;
-            self.state.write().latest_ready = false;
-        }
-        let cols: Vec<(String, u8)> = want.iter().map(|(f, d)| (f.clone(), *d)).collect();
-        run(session, build_create_latest_table_sql(&self.latest, &cols)).await?;
-        for sql in build_add_latest_columns_sql(&self.latest, &cols) {
-            run(session, sql).await?;
-        }
-        let mv = format!("{}{:016x}", self.mv_prefix, field_fingerprint(&cols));
+    async fn setup(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
+        run(session, build_create_latest_table_sql(&self.latest)).await?;
+        let mv = format!("{}v1", self.mv_prefix);
         run(
             session,
-            build_create_latest_view_sql(&quote_backticks(&mv), &self.latest, &self.fact, &cols),
+            build_create_latest_view_sql(&quote_backticks(&mv), &self.latest, &self.fact),
         )
         .await?;
-        for old in self.latest_views(session).await? {
-            if old != mv {
-                run(
-                    session,
-                    format!("DROP TABLE IF EXISTS {}", quote_backticks(&old)),
-                )
-                .await?;
-            }
-        }
         run(session, build_create_overwrites_table_sql(&self.overwrites)).await?;
-        self.state.write().latest_fields = want;
 
         let ready = self.latest_ready_on_disk(session).await?;
         if !ready {
             // Every row inserted from here on reaches the table through the
             // view; the backfill adds the rows already in the fact table.
             if scalar_u64(session, &format!("SELECT count() FROM {}", self.fact)).await? > 0 {
-                self.backfill_latest(session, &cols).await?;
+                self.backfill_latest(session).await?;
                 self.log_existing_days(session).await?;
             }
             run(
@@ -422,35 +379,20 @@ impl TableExtras {
         Ok(raw.trim() == READY)
     }
 
-    async fn backfill_latest(
-        &self,
-        session: &SharedSession,
-        cols: &[(String, u8)],
-    ) -> Result<(), HyperbytedbError> {
+    async fn backfill_latest(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
         let started = Instant::now();
-        run(
-            session,
-            build_latest_backfill_sql(&self.latest, &self.fact, cols),
-        )
-        .await?;
+        run(session, build_latest_backfill_sql(&self.latest, &self.fact)).await?;
         tracing::info!(table = %self.fact, elapsed = ?started.elapsed(), "backfilled latest-row table");
         Ok(())
     }
 
     async fn rebuild_latest(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
         let _g = self.gate.write().await;
-        let cols: Vec<(String, u8)> = self
-            .state
-            .read()
-            .latest_fields
-            .iter()
-            .map(|(f, d)| (f.clone(), *d))
-            .collect();
-        if cols.is_empty() {
+        if self.state.read().broken {
             return Ok(());
         }
         run(session, format!("TRUNCATE TABLE IF EXISTS {}", self.latest)).await?;
-        self.backfill_latest(session, &cols).await?;
+        self.backfill_latest(session).await?;
         run(
             session,
             format!("ALTER TABLE {} MODIFY COMMENT '{READY}'", self.latest),
@@ -480,20 +422,25 @@ impl TableExtras {
     /// First half of screening `batch` (columns `time`, `origin_node_id`,
     /// `ingest_seq`, `series_id`, then fields), with [`Self::gate`] held
     /// shared: note its keys as inserted, and return the rows whose key may
-    /// already be stored. None: insert it as it is, under the same guard.
+    /// already be stored. Hold the returned [`Landing`] until the batch is
+    /// stored (or not). With no rows to look up, insert it as it is.
     pub async fn screen(
         &self,
         session: &SharedSession,
         batch: &RecordBatch,
-    ) -> Result<Option<Screened>, HyperbytedbError> {
+    ) -> Result<(Landing<'_>, Option<Screened>), HyperbytedbError> {
+        let idle = Landing {
+            extras: self,
+            ticket: None,
+        };
         if self.state.read().tracking.is_none() {
-            return Ok(None);
+            return Ok((idle, None));
         }
         let keys = batch_keys(batch)?;
         let unknown: Vec<u64> = {
             let mut s = self.state.write();
             let Some(t) = s.tracking.as_mut() else {
-                return Ok(None);
+                return Ok((idle, None));
             };
             t.unknown_series(&keys)
         };
@@ -503,22 +450,47 @@ impl TableExtras {
                 t.learn(&unknown, &loaded);
             }
         }
-        let candidates: Vec<usize> = {
+        let (candidates, ticket) = {
             let mut s = self.state.write();
             let Some(t) = s.tracking.as_mut() else {
-                return Ok(None);
+                return Ok((idle, None));
             };
             let c = t.candidates(&keys);
             t.record(&keys);
-            c
+            // Numbered under the same lock as `record`: in screening order.
+            let mut f = self.in_flight.lock();
+            let ticket = f.next;
+            f.next += 1;
+            f.active.insert(ticket);
+            (c, ticket)
         };
-        Ok((!candidates.is_empty()).then_some(Screened { keys, candidates }))
+        let landing = Landing {
+            extras: self,
+            ticket: Some(ticket),
+        };
+        Ok((
+            landing,
+            (!candidates.is_empty()).then_some(Screened { keys, candidates }),
+        ))
     }
 
-    /// Second half, with [`Self::gate`] held exclusively (so every row
-    /// screened before is stored): look the candidates up, log the times of
-    /// those already stored, and merge their stored fields into `batch`.
-    /// Insert what it returns under the same guard.
+    /// Wait until every insert screened before `landing` is stored.
+    pub async fn wait_for_earlier(&self, landing: &Landing<'_>) {
+        let Some(mine) = landing.ticket else {
+            return;
+        };
+        loop {
+            let landed = self.landed.notified();
+            if self.in_flight.lock().active.range(..mine).next().is_none() {
+                return;
+            }
+            landed.await;
+        }
+    }
+
+    /// Second half, after [`Self::wait_for_earlier`] (so every row screened
+    /// before is stored): look the candidates up, log the times of those
+    /// already stored, and merge their stored fields into `batch`.
     pub async fn resolve(
         &self,
         session: &SharedSession,
@@ -622,15 +594,26 @@ impl TableExtras {
     ) -> Result<Vec<RecordBatch>, HyperbytedbError> {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         let mut tuples = String::with_capacity(candidates.len() * 32);
+        let mut series: Vec<u64> = Vec::with_capacity(candidates.len());
         for (n, &i) in candidates.iter().enumerate() {
             let (sid, t) = keys[i];
             lo = lo.min(t);
             hi = hi.max(t);
+            series.push(sid);
             if n > 0 {
                 tuples.push_str(", ");
             }
             tuples.push_str(&format!("({sid}, {t})"));
         }
+        series.sort_unstable();
+        series.dedup();
+        // The bare `series_id IN` lets the primary key skip other series'
+        // granules; the tuple IN, over a function of `time`, cannot.
+        let ids = series
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let mut select = String::from(
             "SELECT `series_id`, toInt64(toUnixTimestamp64Nano(`time`)) AS `__hb_t`, max(`ingest_seq`) AS `__hb_seq`",
         );
@@ -643,6 +626,7 @@ impl TableExtras {
         let sql = format!(
             "{select} FROM {} WHERE `time` >= fromUnixTimestamp64Nano(toInt64({lo}), 'UTC') \
              AND `time` <= fromUnixTimestamp64Nano(toInt64({hi}), 'UTC') \
+             AND `series_id` IN ({ids}) \
              AND (`series_id`, toInt64(toUnixTimestamp64Nano(`time`))) IN ({tuples}) \
              GROUP BY `series_id`, `time`",
             self.fact
@@ -701,6 +685,27 @@ impl TableExtras {
                 }
                 Err(_) => {}
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InFlight {
+    next: u64,
+    active: std::collections::BTreeSet<u64>,
+}
+
+/// An insert screened and not yet stored; dropping it says it is done.
+pub struct Landing<'a> {
+    extras: &'a TableExtras,
+    ticket: Option<u64>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            self.extras.in_flight.lock().active.remove(&t);
+            self.extras.landed.notify_waiters();
         }
     }
 }
@@ -907,11 +912,11 @@ impl Watermark {
 
 /// A split-block Bloom filter over `(series_id, time)` (Parquet's layout):
 /// each key sets one bit in each of the eight 32-bit words of one 32-byte
-/// block, so a lookup or insert touches one cache line. At 16 bits a key it
-/// gives about 0.1% false positives at capacity. Every row inserted out of
-/// order is checked against it, and on TSBS that was about half of them; a
-/// plain filter's eight probes into a 16 MB array were eight cache misses a
-/// row.
+/// block, so a lookup or insert touches one cache line. Every row inserted
+/// out of order is checked against it, and on TSBS that was about half of
+/// them: a plain filter's eight probes into a 16 MB array were eight cache
+/// misses a row, and at 16 bits a key 0.18% of rows were looked up for
+/// nothing. At 24 bits a key, far fewer.
 struct Bloom {
     blocks: Vec<[u32; 8]>,
     count: usize,
@@ -932,7 +937,8 @@ const SALT: [u32; 8] = [
 impl Bloom {
     fn with_keys(capacity: usize) -> Self {
         Self {
-            blocks: vec![[0; 8]; (capacity / 16).max(1)],
+            // 24 bits a key: a 256-bit block per 32/3 keys.
+            blocks: vec![[0; 8]; (capacity * 3 / 32).max(1)],
             count: 0,
             capacity,
         }
@@ -1148,104 +1154,36 @@ fn partition_days(a: i64, b: i64) -> Vec<String> {
     out
 }
 
-fn field_fingerprint(cols: &[(String, u8)]) -> u64 {
-    let mut h = 0u64;
-    for (f, d) in cols {
-        for b in f.bytes() {
-            h = splitmix(h ^ u64::from(b));
-        }
-        h = splitmix(h ^ (0x100 | u64::from(*d)));
-    }
-    h
-}
-
-fn field_ch_type(disc: u8) -> &'static str {
-    match disc {
-        1 => "Nullable(Int64)",
-        2 => "Nullable(UInt64)",
-        3 => "Nullable(String)",
-        4 => "Nullable(UInt8)",
-        _ => "Nullable(Float64)",
-    }
-}
-
-fn state_type(disc: u8) -> String {
+/// The latest-row table: per series, its newest time. One row per series
+/// per insert until merges fold them, 16 bytes each. Holding each field's
+/// newest value as well (an `argMax` state per field) made it nearly as big
+/// as the fact table at a million series, where every insert touches as
+/// many series as rows, and halved ingest there.
+pub fn build_create_latest_table_sql(latest: &str) -> String {
     format!(
-        "AggregateFunction(argMax, Tuple({}), UInt128)",
-        field_ch_type(disc)
+        "CREATE TABLE IF NOT EXISTS {latest} (`series_id` UInt64 CODEC(Delta, ZSTD(1)), \
+         `time` SimpleAggregateFunction(max, DateTime64(9, 'UTC')) CODEC(ZSTD(1))) \
+         ENGINE = AggregatingMergeTree ORDER BY `series_id`"
     )
 }
 
-/// One field's state: the value at the newest time, preferring a write that
-/// set it (a null from a later write of the same point does not hide it),
-/// then the newest `ingest_seq`. The value is wrapped in a tuple so a null is
-/// a value rather than skipped. The order is one `UInt128`: time with its
-/// sign bit flipped (so it sorts as unsigned), then whether the field is set,
-/// then the low 63 bits of `ingest_seq`. A tuple key ordered the same way
-/// made every insert cost four times as much (500,000 rows: 0.17 s without
-/// the view, 0.79 s with tuples, 0.21 s with this).
-fn state_expr(col: &str) -> String {
-    let q = quote_backticks(col);
+fn latest_select(fact: &str) -> String {
     format!(
-        "argMaxState(tuple({q}), bitShiftLeft(toUInt128(bitXor(reinterpretAsUInt64(toUnixTimestamp64Nano(`time`)), 9223372036854775808)), 64) \
-         + bitShiftLeft(toUInt128(isNotNull({q})), 63) + toUInt128(bitAnd(`ingest_seq`, 9223372036854775807)))"
+        "SELECT `series_id`, `__hb_t` AS `time` FROM (SELECT `series_id`, max(`time`) AS `__hb_t` FROM {fact} GROUP BY `series_id`)"
     )
 }
 
-pub fn build_create_latest_table_sql(latest: &str, cols: &[(String, u8)]) -> String {
-    let mut sql = format!(
-        "CREATE TABLE IF NOT EXISTS {latest} (`series_id` UInt64, `time` SimpleAggregateFunction(max, DateTime64(9, 'UTC'))"
-    );
-    for (f, d) in cols {
-        sql.push_str(&format!(", {} {}", quote_backticks(f), state_type(*d)));
-    }
-    sql.push_str(") ENGINE = AggregatingMergeTree ORDER BY `series_id`");
-    sql
-}
-
-pub fn build_add_latest_columns_sql(latest: &str, cols: &[(String, u8)]) -> Vec<String> {
-    cols.iter()
-        .map(|(f, d)| {
-            format!(
-                "ALTER TABLE {latest} ADD COLUMN IF NOT EXISTS {} {}",
-                quote_backticks(f),
-                state_type(*d)
-            )
-        })
-        .collect()
-}
-
-fn latest_select(fact: &str, cols: &[(String, u8)]) -> String {
-    let mut inner = String::from("SELECT `series_id`, max(`time`) AS `__hb_t`");
-    let mut outer = String::from("SELECT `series_id`, `__hb_t` AS `time`");
-    for (i, (f, _)) in cols.iter().enumerate() {
-        inner.push_str(&format!(", {} AS `__hb_s{i}`", state_expr(f)));
-        outer.push_str(&format!(", `__hb_s{i}` AS {}", quote_backticks(f)));
-    }
-    format!("{outer} FROM ({inner} FROM {fact} GROUP BY `series_id`)")
-}
-
-pub fn build_create_latest_view_sql(
-    mv: &str,
-    latest: &str,
-    fact: &str,
-    cols: &[(String, u8)],
-) -> String {
+pub fn build_create_latest_view_sql(mv: &str, latest: &str, fact: &str) -> String {
     format!(
         "CREATE MATERIALIZED VIEW IF NOT EXISTS {mv} TO {latest} AS {}",
-        latest_select(fact, cols)
+        latest_select(fact)
     )
 }
 
-pub fn build_latest_backfill_sql(latest: &str, fact: &str, cols: &[(String, u8)]) -> String {
-    let names = std::iter::once("`series_id`".to_string())
-        .chain(std::iter::once("`time`".to_string()))
-        .chain(cols.iter().map(|(f, _)| quote_backticks(f)))
-        .collect::<Vec<_>>()
-        .join(", ");
+pub fn build_latest_backfill_sql(latest: &str, fact: &str) -> String {
     format!(
-        "INSERT INTO {latest} ({names}) {} SETTINGS max_threads = 2",
-        latest_select(fact, cols)
+        "INSERT INTO {latest} (`series_id`, `time`) {} SETTINGS max_threads = 2",
+        latest_select(fact)
     )
 }
 
@@ -1454,18 +1392,18 @@ mod tests {
 
     #[test]
     fn latest_view_keeps_time_apart_from_its_alias() {
-        let cols = vec![("usage".to_string(), 0u8), ("n".to_string(), 1u8)];
-        let sql = build_create_latest_view_sql("`v`", "`l`", "`f`", &cols);
-        assert!(sql.contains("max(`time`) AS `__hb_t`"), "{sql}");
-        assert!(sql.contains("argMaxState(tuple(`usage`), bitShiftLeft(toUInt128(bitXor(reinterpretAsUInt64(toUnixTimestamp64Nano(`time`))"), "{sql}");
-        assert!(sql.contains("+ bitShiftLeft(toUInt128(isNotNull(`usage`)), 63) + toUInt128(bitAnd(`ingest_seq`, 9223372036854775807))) AS `__hb_s0`"), "{sql}");
+        let sql = build_create_latest_view_sql("`v`", "`l`", "`f`");
         assert!(
-            sql.contains("`__hb_t` AS `time`, `__hb_s0` AS `usage`, `__hb_s1` AS `n`"),
+            sql.contains("max(`time`) AS `__hb_t` FROM `f` GROUP BY `series_id`"),
             "{sql}"
         );
-        let ddl = build_create_latest_table_sql("`l`", &cols);
         assert!(
-            ddl.contains("`n` AggregateFunction(argMax, Tuple(Nullable(Int64)), UInt128)"),
+            sql.contains("SELECT `series_id`, `__hb_t` AS `time` FROM ("),
+            "{sql}"
+        );
+        let ddl = build_create_latest_table_sql("`l`");
+        assert!(
+            ddl.contains("`time` SimpleAggregateFunction(max, DateTime64(9, 'UTC'))"),
             "{ddl}"
         );
     }

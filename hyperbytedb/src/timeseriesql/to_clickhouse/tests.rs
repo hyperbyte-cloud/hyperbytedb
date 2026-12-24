@@ -1923,7 +1923,7 @@ fn per_series_aggregation_is_only_for_plain_aggregates_split_by_side() {
     assert!(!sql.contains("__hb_pa"), "{sql}");
 }
 
-fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping, fields: &[String]) -> String {
+fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping) -> String {
     let table = test_table();
     let series = test_series_table();
     translate_native_table(
@@ -1937,7 +1937,6 @@ fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping, fields: &[
             dedup_windows: Some(&[]),
             latest: Some(LatestSource {
                 table: "`mydb_autogen_cpu__hb_latest`",
-                fields,
             }),
         }),
         None,
@@ -1945,40 +1944,29 @@ fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping, fields: &[
     .unwrap()
 }
 
-/// TSBS `lastpoint` / Grafana's last value per series: read from the
-/// latest-row table, one row per series.
+/// TSBS `lastpoint` / Grafana's last value per series: each series' newest
+/// time comes from the latest-row table, and only those rows of the fact
+/// table are read.
 #[test]
-fn last_point_per_series_reads_the_latest_rows() {
+fn last_point_per_series_takes_newest_times_from_the_latest_rows() {
     let m = cpu_mapping();
-    let fields = vec!["usage_idle".to_string()];
     for q in [
         r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
         r#"SELECT * FROM cpu WHERE host = 'a' GROUP BY * ORDER BY time DESC LIMIT 1"#,
     ] {
-        let sql = translate_series_latest(&parse_select(q), &m, &fields);
+        let sql = translate_series_latest(&parse_select(q), &m);
         assert!(
-            sql.contains("FROM `mydb_autogen_cpu__hb_latest`")
-                && sql.contains(
-                    "max(`time`) AS `time`, argMaxMerge(\"usage_idle\").1 AS \"usage_idle\""
-                ),
+            sql.contains("(`series_id`, `time`) IN (SELECT `series_id`, max(`time`) FROM `mydb_autogen_cpu__hb_latest`"),
             "{q}\n{sql}"
         );
     }
     for q in [
-        // A time range, a field condition, ascending order, more than one point.
+        // A time range, ascending order, more than one point.
         r#"SELECT * FROM cpu WHERE time > 0 GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
-        r#"SELECT * FROM cpu WHERE usage_idle > 1 GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
         r#"SELECT * FROM cpu GROUP BY "host" LIMIT 1"#,
         r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 2"#,
     ] {
-        let sql = translate_series_latest(&parse_select(q), &m, &fields);
+        let sql = translate_series_latest(&parse_select(q), &m);
         assert!(!sql.contains("__hb_latest"), "{q}\n{sql}");
     }
-    // A field the latest-row table does not carry yet.
-    let sql = translate_series_latest(
-        &parse_select(r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#),
-        &m,
-        &[],
-    );
-    assert!(!sql.contains("__hb_latest"), "{sql}");
 }

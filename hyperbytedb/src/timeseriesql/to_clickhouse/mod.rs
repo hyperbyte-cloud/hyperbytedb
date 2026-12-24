@@ -70,16 +70,14 @@ pub struct SeriesJoin<'a> {
     /// Where the fact table can hold two rows for one key, from
     /// [`dedup_windows`]; rows elsewhere skip the dedup. `None`: everywhere.
     pub dedup_windows: Option<&'a [(i64, i64)]>,
-    /// The measurement's latest-row table, when complete: one aggregate row
-    /// per series with its newest time and each field's newest value.
+    /// The measurement's latest-row table, when complete: per series, its
+    /// newest time.
     pub latest: Option<LatestSource<'a>>,
 }
 
-/// A latest-row table and the field columns it carries; see
-/// [`SeriesJoin::latest`].
+/// A latest-row table; see [`SeriesJoin::latest`].
 #[derive(Debug, Clone, Copy)]
 pub struct LatestSource<'a> {
     /// Backtick-quoted table name.
     pub table: &'a str,
-    pub fields: &'a [String],
 }

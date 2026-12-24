@@ -321,8 +321,8 @@ impl ChdbNativeAdapter {
     }
 
     /// Screen `batch` for overwrites and insert it (see [`fact_extras`]).
-    /// Inserts run side by side under the table's gate held shared; one
-    /// that may overwrite stored keys takes it alone for its lookup.
+    /// Inserts run side by side; one that may overwrite stored keys waits
+    /// for those screened before it, then looks its keys up.
     async fn screened_insert(
         &self,
         key: &TableKey,
@@ -330,26 +330,20 @@ impl ChdbNativeAdapter {
         batch: RecordBatch,
     ) -> Result<(), HyperbytedbError> {
         let extras = self.extras.table(&key.db, &key.rp, &key.measurement);
-        let fields: Vec<(String, u8)> = ensured
-            .field_phys
-            .iter()
-            .map(|(_, phys, d)| (phys.clone(), *d))
-            .collect();
-        if !extras.is_set_up(&fields) {
+        if !extras.is_set_up() {
             let _setup = extras.gate.write().await;
-            extras.ensure(&self.session, &fields).await;
+            extras.ensure(&self.session).await;
         }
-        let shared = extras.gate.read().await;
-        let screened = match extras.screen(&self.session, &batch).await {
-            Ok(None) => return self.insert_batch(&ensured.table, batch).await,
-            Ok(Some(s)) => s,
+        let _shared = extras.gate.read().await;
+        let (landing, screened) = match extras.screen(&self.session, &batch).await {
+            Ok((landing, Some(s))) => (landing, s),
+            Ok((_landing, None)) => return self.insert_batch(&ensured.table, batch).await,
             Err(e) => {
                 self.screening_failed(&extras, &ensured.table, &e).await;
                 return self.insert_batch(&ensured.table, batch).await;
             }
         };
-        drop(shared);
-        let _alone = extras.gate.write().await;
+        extras.wait_for_earlier(&landing).await;
         let batch = match extras.resolve(&self.session, batch.clone(), screened).await {
             Ok(b) => b,
             Err(e) => {
@@ -357,7 +351,9 @@ impl ChdbNativeAdapter {
                 batch
             }
         };
-        self.insert_batch(&ensured.table, batch).await
+        let out = self.insert_batch(&ensured.table, batch).await;
+        drop(landing);
+        out
     }
 
     async fn screening_failed(

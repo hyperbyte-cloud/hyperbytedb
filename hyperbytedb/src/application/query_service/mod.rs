@@ -1992,7 +1992,7 @@ async fn execute_local_measurement_query(
         let latest = read_state
             .latest
             .as_ref()
-            .map(|(table, fields)| to_clickhouse::LatestSource { table, fields });
+            .map(|table| to_clickhouse::LatestSource { table });
         let series_join = effective_mapping
             .as_ref()
             .map(|_| to_clickhouse::SeriesJoin {
