@@ -2478,7 +2478,7 @@ async fn fact_dedup_windows(
     let table_ident = unquoted_table_name(db, rp, measurement);
     let sql = format!(
         "SELECT toUnixTimestamp(min_time), toUnixTimestamp(max_time), level FROM system.parts \
-         WHERE active AND table = '{}' FORMAT TabSeparated",
+         WHERE active AND database = currentDatabase() AND table = '{}' FORMAT TabSeparated",
         table_ident.as_str().replace('\'', "''")
     );
     let raw = svc.query_port.execute_sql(&sql).await.ok()?;
