@@ -1198,6 +1198,7 @@ async fn execute_select_from_source(
                         force: false,
                         tag_columns: &sub_series_tag_columns,
                         dedup_windows: None,
+                        latest: None,
                     });
             let sub_tag_keys = tag_keys_from_mapping(sub_effective_mapping.as_ref());
             let (sub_stmt_expanded, _) = select_with_expanded_group_by(sub_stmt, &sub_tag_keys);
@@ -1720,6 +1721,7 @@ async fn execute_sharded_measurement_query(
             tag_columns: &series_tag_columns,
             // Region SQL runs on peers, whose parts are not these.
             dedup_windows: None,
+            latest: None,
         });
 
     let t_min = time_min.unwrap_or(i64::MIN);
@@ -1968,32 +1970,71 @@ async fn execute_local_measurement_query(
     let effective_mapping = reconcile_column_mapping_with(column_mapping, &table_cols.fact);
 
     let series_tag_columns: Vec<String> = table_cols.series.iter().cloned().collect();
-    let windows = if spans_over(time_min, time_max, DEDUP_SPLIT_MIN_SPAN_NS)
-        && effective_mapping
+    // A query that ran while an overwrite was logged in its range may have
+    // read the overwriting row without deduplicating it: run it again with
+    // the new ranges. Logging is rare, so one more run is almost always
+    // enough.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let read_state = svc.points_sink.fact_read_state(db, rp, measurement);
+        let windows = match &read_state.overwrites {
+            Some((_, logged)) => Some(logged.clone()),
+            None if spans_over(time_min, time_max, DEDUP_SPLIT_MIN_SPAN_NS)
+                && effective_mapping
+                    .as_ref()
+                    .is_some_and(|m| to_clickhouse::wants_dedup_windows(&effective_stmt, m)) =>
+            {
+                fact_dedup_windows(svc, db, rp, measurement).await
+            }
+            None => None,
+        };
+        let latest = read_state
+            .latest
             .as_ref()
-            .is_some_and(|m| to_clickhouse::wants_dedup_windows(&effective_stmt, m))
-    {
-        fact_dedup_windows(svc, db, rp, measurement).await
-    } else {
-        None
-    };
-    let series_join = effective_mapping
-        .as_ref()
-        .map(|_| to_clickhouse::SeriesJoin {
-            table: &series_table,
-            force: !tombstones.is_empty(),
-            tag_columns: &series_tag_columns,
-            dedup_windows: windows.as_deref(),
+            .map(|(table, fields)| to_clickhouse::LatestSource { table, fields });
+        let series_join = effective_mapping
+            .as_ref()
+            .map(|_| to_clickhouse::SeriesJoin {
+                table: &series_table,
+                force: !tombstones.is_empty(),
+                tag_columns: &series_tag_columns,
+                dedup_windows: windows.as_deref(),
+                latest,
+            });
+        let mut sql = to_clickhouse::translate_native_table(
+            &effective_stmt,
+            table.as_str(),
+            effective_mapping.as_ref(),
+            series_join,
+            Some((time_min, time_max)),
+        )?;
+        sql = inject_tombstone_predicates(sql, &tombstones);
+        let out = run_series_query(svc, &sql, measurement, epoch, &resolved_group_by_tags).await;
+        let Some((generation, used)) = read_state.overwrites else {
+            return out;
+        };
+        if attempt >= 3
+            || svc.points_sink.overwrite_generation(db, rp, measurement) == Some(generation)
+        {
+            return out;
+        }
+        let now = svc.points_sink.fact_read_state(db, rp, measurement);
+        let grew = now.overwrites.as_ref().is_none_or(|(_, w)| {
+            w.iter().any(|&(a, b)| {
+                overlaps(a, b, time_min, time_max) && !used.iter().any(|&(x, y)| x <= a && b <= y)
+            })
         });
-    let mut sql = to_clickhouse::translate_native_table(
-        &effective_stmt,
-        table.as_str(),
-        effective_mapping.as_ref(),
-        series_join,
-        Some((time_min, time_max)),
-    )?;
-    sql = inject_tombstone_predicates(sql, &tombstones);
-    run_series_query(svc, &sql, measurement, epoch, &resolved_group_by_tags).await
+        if !grew {
+            return out;
+        }
+        metrics::counter!("hyperbytedb_query_overwrite_retries_total").increment(1);
+    }
+}
+
+/// Whether `[a, b)` meets the query's time range.
+fn overlaps(a: i64, b: i64, time_min: Option<i64>, time_max: Option<i64>) -> bool {
+    time_min.is_none_or(|lo| b > lo) && time_max.is_none_or(|hi| a <= hi)
 }
 
 /// A SHOW's OFFSET then LIMIT over its rows (they were ignored).

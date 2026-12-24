@@ -556,9 +556,15 @@ impl FlushServiceImpl {
         let inserts = Arc::new(tokio::sync::Semaphore::new(FLUSH_INSERT_CONCURRENCY));
         for work in work_items {
             let sink = sink.clone();
-            let inserts = inserts.clone();
+            // Take the slot before spawning, so slices start in WAL order. A
+            // spawned task waiting for one started in whatever order the
+            // runtime polled it, newest first more often than not (tokio runs
+            // the last task spawned next), so a backlog went into chDB in
+            // close to reverse time order: every part overlapped the next,
+            // and later rows of a series landed before earlier ones.
+            let slot = inserts.clone().acquire_owned().await;
             handles.push(tokio::spawn(async move {
-                let _slot = inserts.acquire_owned().await;
+                let _slot = slot;
                 let count = work.batch.row_count;
                 let written = sink
                     .write_prepared_batch(&work.db, &work.rp, &work.batch)
@@ -851,9 +857,10 @@ impl FlushServiceImpl {
             let inserts = Arc::new(tokio::sync::Semaphore::new(FLUSH_INSERT_CONCURRENCY));
             for work in work_items {
                 let sink = sink.clone();
-                let inserts = inserts.clone();
+                // In WAL order; see the prepared path.
+                let slot = inserts.clone().acquire_owned().await;
                 handles.push(tokio::spawn(async move {
-                    let _slot = inserts.acquire_owned().await;
+                    let _slot = slot;
                     let count = work.points.len();
                     tracing::debug!(
                         db = %work.db,
