@@ -1197,6 +1197,7 @@ async fn execute_select_from_source(
                         table: &sub_series_table,
                         force: false,
                         tag_columns: &sub_series_tag_columns,
+                        dedup_windows: None,
                     });
             let sub_tag_keys = tag_keys_from_mapping(sub_effective_mapping.as_ref());
             let (sub_stmt_expanded, _) = select_with_expanded_group_by(sub_stmt, &sub_tag_keys);
@@ -1717,6 +1718,8 @@ async fn execute_sharded_measurement_query(
             table: &series_table,
             force: !tombstones.is_empty() || missing_local_schema,
             tag_columns: &series_tag_columns,
+            // Region SQL runs on peers, whose parts are not these.
+            dedup_windows: None,
         });
 
     let t_min = time_min.unwrap_or(i64::MIN);
@@ -1965,12 +1968,22 @@ async fn execute_local_measurement_query(
     let effective_mapping = reconcile_column_mapping_with(column_mapping, &table_cols.fact);
 
     let series_tag_columns: Vec<String> = table_cols.series.iter().cloned().collect();
+    let windows = if spans_over(time_min, time_max, DEDUP_SPLIT_MIN_SPAN_NS)
+        && effective_mapping
+            .as_ref()
+            .is_some_and(|m| to_clickhouse::wants_dedup_windows(&effective_stmt, m))
+    {
+        fact_dedup_windows(svc, db, rp, measurement).await
+    } else {
+        None
+    };
     let series_join = effective_mapping
         .as_ref()
         .map(|_| to_clickhouse::SeriesJoin {
             table: &series_table,
             force: !tombstones.is_empty(),
             tag_columns: &series_tag_columns,
+            dedup_windows: windows.as_deref(),
         });
     let mut sql = to_clickhouse::translate_native_table(
         &effective_stmt,
@@ -2437,6 +2450,49 @@ async fn tag_values_for_measurement(
 
 /// Query the non-system column names that exist in the fact table for a given
 /// (db, rp, measurement). Excludes columns managed by the engine.
+/// Below this time span a query deduplicates every row: the dedup costs
+/// little there, less than reading the part list.
+const DEDUP_SPLIT_MIN_SPAN_NS: i64 = 3_600_000_000_000;
+
+fn spans_over(time_min: Option<i64>, time_max: Option<i64>, span: i64) -> bool {
+    match (time_min, time_max) {
+        (Some(a), Some(b)) => b.saturating_sub(a) > span,
+        _ => true,
+    }
+}
+
+/// Where the measurement's fact table can hold two rows for one key, from its
+/// active parts ([`to_clickhouse::dedup_windows`]). `None` when the part list
+/// cannot be read: the query then deduplicates everything.
+///
+/// A part written after this read and before the query runs is not in the
+/// windows: a point it overwrites in a time no other part covered reads twice
+/// in that one query.
+async fn fact_dedup_windows(
+    svc: &QueryServiceImpl,
+    db: &str,
+    rp: &str,
+    measurement: &str,
+) -> Option<Vec<(i64, i64)>> {
+    use crate::domain::chdb_naming::unquoted_table_name;
+    let table_ident = unquoted_table_name(db, rp, measurement);
+    let sql = format!(
+        "SELECT toUnixTimestamp(min_time), toUnixTimestamp(max_time), level FROM system.parts \
+         WHERE active AND table = '{}' FORMAT TabSeparated",
+        table_ident.as_str().replace('\'', "''")
+    );
+    let raw = svc.query_port.execute_sql(&sql).await.ok()?;
+    let mut parts = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let mut cols = line.split('\t').map(str::trim);
+        let min = cols.next()?.parse::<i64>().ok()?;
+        let max = cols.next()?.parse::<i64>().ok()?;
+        let level = cols.next()?.parse::<u64>().ok()?;
+        parts.push((min, max, level));
+    }
+    Some(to_clickhouse::dedup_windows(&parts))
+}
+
 async fn fact_table_columns(
     svc: &QueryServiceImpl,
     db: &str,
