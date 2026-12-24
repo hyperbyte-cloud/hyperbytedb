@@ -175,6 +175,8 @@ async fn delete_series_rows_everywhere(
     // measurement, so the rest do not wait again inside the Raft apply.
     let wal = wal.map(|w| w.as_ref());
     let mut waited = false;
+    // One that fails must not leave the others' rows: it is reported at the end.
+    let mut failed = None;
     for meas in metadata.list_measurements(db).await? {
         let series = crate::domain::chdb_naming::quoted_series_table_name(db, rp, &meas);
         let predicate = format!(
@@ -193,10 +195,13 @@ async fn delete_series_rows_everywhere(
         waited = true;
         match result {
             Err(e) if is_unknown_column(&e.to_string()) => {}
-            other => other?,
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+            Ok(()) => {}
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// A chDB error for a column the table does not have.
@@ -634,5 +639,81 @@ mod drop_measurement_tests {
             .map(|v| v.name)
             .collect();
         assert_eq!(left, vec!["over_mem".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod drop_series_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::adapters::metadata::rocksdb_meta::RocksDbMetadata;
+    use crate::domain::measurement::MeasurementMeta;
+    use crate::domain::point::Point;
+    use crate::ports::points_sink::WriteAck;
+
+    /// Fails the delete on `bad`; records the others.
+    #[derive(Default)]
+    struct FailsOnBad(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl PointsSinkPort for FailsOnBad {
+        async fn write_points(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _origins: &[u64],
+            _ingest_seq_base: u64,
+            _points: &[Point],
+        ) -> Result<WriteAck, HyperbytedbError> {
+            Err(HyperbytedbError::Internal("not used".into()))
+        }
+
+        fn deletes_rows(&self) -> bool {
+            true
+        }
+
+        async fn delete_rows(
+            &self,
+            _db: &str,
+            _rp: &str,
+            measurement: &str,
+            _predicate: &str,
+        ) -> Result<(), HyperbytedbError> {
+            if measurement == "bad" {
+                return Err(HyperbytedbError::Internal("delete failed".into()));
+            }
+            self.0.lock().unwrap().push(measurement.to_string());
+            Ok(())
+        }
+    }
+
+    /// `DROP SERIES` without `FROM` covers every measurement: one that fails
+    /// is reported, and must not leave the others' rows.
+    #[tokio::test]
+    async fn a_failed_measurement_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = RocksDbMetadata::open(dir.path()).unwrap();
+        metadata.create_database("db").await.unwrap();
+        for name in ["bad", "cpu", "mem"] {
+            let meta = MeasurementMeta {
+                name: name.into(),
+                tag_keys: vec!["host".into()],
+                ..Default::default()
+            };
+            metadata
+                .register_measurement("db", "autogen", &meta)
+                .await
+                .unwrap();
+        }
+        let sink = FailsOnBad::default();
+        let result =
+            delete_series_rows_everywhere(&metadata, &sink, None, "db", "autogen", "`host` = 'a'")
+                .await;
+        assert!(result.unwrap_err().to_string().contains("delete failed"));
+        let mut deleted = sink.0.lock().unwrap().clone();
+        deleted.sort();
+        assert_eq!(deleted, ["cpu", "mem"]);
     }
 }

@@ -806,24 +806,26 @@ pub async fn handle_sync_wal(
         params.max_entries
     };
 
-    // Read before the entries: each was taken at or below this index, so the
-    // peer leaves out what a delete it applied later covers.
-    let applied_index = state
-        .raft
-        .as_ref()
-        .and_then(|r| r.metrics().borrow().last_applied)
-        .map_or(0, |id| id.index);
     let read = async {
         let mut entries = state.wal.read_range(params.from_seq, max).await?;
-        // Read after the entries, so that a delete that ran meanwhile counts.
+        // The order matters. The index is read after the entries, so each was
+        // taken at or below it: the peer leaves out what a later delete
+        // covers. Read before them, a write that followed a delete applied in
+        // between would look older than it. The markers are read last, so
+        // they include every delete up to the index.
+        let applied_index = state
+            .raft
+            .as_ref()
+            .and_then(|r| r.metrics().borrow().last_applied)
+            .map_or(0, |id| id.index);
         let markers = state.wal.kept_delete_markers().await?;
         state
             .dropped_databases
             .remove_deleted_here(&mut entries, &markers);
-        Ok::<_, crate::error::HyperbytedbError>(entries)
+        Ok::<_, crate::error::HyperbytedbError>((entries, applied_index))
     };
     match read.await {
-        Ok(entries) => {
+        Ok((entries, applied_index)) => {
             let last_seq = entries
                 .iter()
                 .map(|(s, _)| *s)
