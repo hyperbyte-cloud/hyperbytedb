@@ -1,3 +1,7 @@
+---
+description: "hyperbytedb-proxy, a health-aware reverse proxy for HyperbyteDB: it routes InfluxDB v1 clients such as Grafana and Telegraf to healthy nodes."
+---
+
 # hyperbytedb-proxy
 
 `hyperbytedb-proxy` is a **health-aware HTTP reverse proxy** for HyperbyteDB. It sits between clients (Grafana, Telegraf, anything that speaks the InfluxDB v1 HTTP API) and the database pods—typically a Kubernetes headless Service that resolves to one A record per StatefulSet replica.

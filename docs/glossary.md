@@ -1,3 +1,7 @@
+---
+description: "Terms used across the HyperbyteDB docs: chDB, WAL, flush, cardinality, hinted handoff, drain, materialized views, OpenRaft, and more."
+---
+
 # Glossary
 
 Shared terminology used across HyperbyteDB documentation.

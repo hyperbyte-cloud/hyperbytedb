@@ -1,3 +1,7 @@
+---
+description: "A module-by-module guide to the HyperbyteDB source tree and its hexagonal layering: domain, ports, application, adapters and composition."
+---
+
 # Core Modules
 
 A module-by-module guide to the HyperbyteDB source code under `src/`. The tree follows strict hexagonal layering: `domain/` → `ports/` → `application/` → `adapters/`.

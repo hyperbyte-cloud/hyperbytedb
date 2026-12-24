@@ -1,3 +1,7 @@
+---
+description: "The checklist used to review HyperbyteDB changes: every gate needs evidence, such as a green CI job, a named test, or a code trace."
+---
+
 # Code review rubric
 
 Checklist for reviewing changes in this repository. Every gate needs cited evidence: a green CI job, a test name, or a code trace.

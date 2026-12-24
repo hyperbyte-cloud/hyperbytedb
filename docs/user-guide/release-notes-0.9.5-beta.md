@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB 0.9.5-beta: simulation-found cluster fixes. Replicas agree on overwrites, empty-volume nodes rejoin safely, and drops stay dropped."
+---
+
 # HyperbyteDB 0.9.5-beta
 
 Fixes for clusters, found with the deterministic simulation rig: replicas now

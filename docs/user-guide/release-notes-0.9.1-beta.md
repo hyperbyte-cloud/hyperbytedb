@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB 0.9.1-beta: sharded clusters whose write throughput grows with node count, lossless scale-up and scale-down, and per-database grants."
+---
+
 # HyperbyteDB 0.9.1-beta
 
 The beta of sharded clusters whose write throughput grows with the number of

@@ -1,3 +1,7 @@
+---
+description: "Step-by-step guides to extending HyperbyteDB: new TimeseriesQL statements, points sink backends, background services, and ports."
+---
+
 # Extension Points
 
 Step-by-step guides for extending HyperbyteDB with new functionality.

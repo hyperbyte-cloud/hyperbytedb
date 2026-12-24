@@ -1,3 +1,7 @@
+---
+description: "Install HyperbyteDB from the container image or with Helm, start a node on port 8086, and check it with /ping and /health. No compiler needed."
+---
+
 # Installation
 
 Deploy HyperbyteDB using pre-built images and charts — no compiler required.

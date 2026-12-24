@@ -1,3 +1,7 @@
+---
+description: "Administer HyperbyteDB: monitoring and metrics, backup and restore, retention, cluster operations, and the background services."
+---
+
 # Administration
 
 Monitoring, backup and restore, retention, cluster operations, and background services.

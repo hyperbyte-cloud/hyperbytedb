@@ -1,3 +1,7 @@
+---
+description: "The design behind HyperbyteDB: WAL, metadata registration, flush pipeline, chDB storage, hybrid replication, node states, safe WAL truncation, and drain."
+---
+
 # Key Design Decisions
 
 Deep technical dives into the major subsystems of HyperbyteDB. Each section explains the design rationale, algorithm details, and implementation specifics.

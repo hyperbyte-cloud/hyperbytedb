@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB's architecture: the hexagonal layout, the InfluxDB v1 API, RocksDB WAL, embedded chDB MergeTree storage, and Raft clustering."
+---
+
 # Architecture
 
 HyperbyteDB uses embedded chDB MergeTree tables as the sole time-series storage backend. The source tree follows strict hexagonal layering under `domain/`, `ports/`, `application/`, and `adapters/`.

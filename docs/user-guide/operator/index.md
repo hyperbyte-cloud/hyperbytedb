@@ -1,3 +1,7 @@
+---
+description: "The HyperbyteDB Kubernetes operator: deploy and manage clusters, scale them, back them up and restore them with custom resources."
+---
+
 # Kubernetes Operator
 
 The HyperbyteDB Operator is a Kubernetes operator that automates deploying and managing HyperbyteDB database clusters. It extends the Kubernetes API with three custom resources:

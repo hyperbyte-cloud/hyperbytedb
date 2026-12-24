@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB API and query reference: /write, /query, /ping, /health and /metrics, InfluxQL support, response codes, and differences from InfluxDB v1."
+---
+
 # API & TimeseriesQL Reference
 
 Core HTTP routes for writes, queries, and health, plus TimeseriesQL. **Authentication** (which routes need credentials, `401` vs `403` on internal APIs, `Basic`/`Token`/`u`&`p`) is covered in [Authentication](authentication.md). For **cluster, replication, Raft, and internal** route lists, see [Cluster, replication, and internal routes](#cluster-replication-and-internal-routes) below; the authoritative list is [`src/adapters/http/router.rs`](../../src/adapters/http/router.rs).
@@ -461,7 +465,7 @@ DELETE marks data with tombstone records. Tombstoned data is excluded from queri
 - Use `fill(null)` or `fill(none)` when exact InfluxDB behavior is required at time boundaries.
 - Test `fill(previous)` and `fill(linear)` results for critical dashboards.
 - Avoid `SELECT INTO` with regex measurement sources.
-- Plan authorization around admin/non-admin roles only.
+- Recreate users and per-database grants before cutover: they are not part of a data export.
 
 ---
 

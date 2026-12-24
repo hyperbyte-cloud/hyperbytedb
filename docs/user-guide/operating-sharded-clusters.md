@@ -1,3 +1,7 @@
+---
+description: "Run, scale and restart a sharded HyperbyteDB cluster on Kubernetes: measured timings, scale-up and scale-down behaviour, and the metrics to watch."
+---
+
 # Operating a sharded cluster
 
 What to expect when you run, scale and restart a sharded HyperbyteDB cluster

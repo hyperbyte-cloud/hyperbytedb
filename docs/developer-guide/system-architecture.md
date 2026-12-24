@@ -1,3 +1,7 @@
+---
+description: "A long-form walkthrough of HyperbyteDB's system design, complementing the architecture page and the deep-dive series."
+---
+
 # HyperbyteDB system architecture
 
 This document is a long-form internal design walkthrough. It complements the shorter [Architecture](architecture.md) page and the [deep dive series](../deep-dive/README.md). If anything disagrees with `src/`, prefer the code and the focused deep dive.

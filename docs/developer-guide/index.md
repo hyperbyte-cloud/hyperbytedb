@@ -1,3 +1,7 @@
+---
+description: "The HyperbyteDB developer guide: architecture, local setup, coding standards, testing, the simulation seams, CI, and how to contribute."
+---
+
 # Developer Guide
 
 Technical documentation for contributors and engineers extending HyperbyteDB.

@@ -1,3 +1,7 @@
+---
+description: "Install the HyperbyteDB operator into a Kubernetes cluster with Helm, then create your first HyperbytedbCluster."
+---
+
 # Installation
 
 Install the HyperbyteDB operator into a Kubernetes cluster with Helm.

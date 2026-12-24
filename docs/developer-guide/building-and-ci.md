@@ -1,3 +1,7 @@
+---
+description: "Building HyperbyteDB: Cargo profiles, binaries and features, the Rust CI pipeline, container builds, and the multi-stage Dockerfile."
+---
+
 # Building & CI
 
 Build system, CI pipeline, Docker image builds, and release process.

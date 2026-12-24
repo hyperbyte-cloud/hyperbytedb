@@ -1,3 +1,7 @@
+---
+description: "Set up a local HyperbyteDB development environment: toolchain, chdb-rust and libchdb, building, running a node, and debugging."
+---
+
 # Development Setup
 
 Set up a local environment for building, running, and debugging HyperbyteDB. For production deployment paths (Docker, Compose, Kubernetes operator), see [Installation](../user-guide/installation.md).

@@ -1,3 +1,7 @@
+---
+description: "How HyperbyteDB audits its dependencies: cargo audit on Rust crates, Docker image scans, libchdb pinning, and pinned GitHub Actions."
+---
+
 # Dependency Audit Process
 
 ## Scope
