@@ -3170,7 +3170,7 @@ async fn aggregates_survive_a_restarting_primary() {
     for node in [&nodes[0], &nodes[2]] {
         let mut rows = 0;
         for _ in 0..50 {
-            rows = chdb_row_count(node.query_port.as_ref(), "rdb_autogen_cpu").await;
+            rows = chdb_point_count(node.query_port.as_ref(), "rdb_autogen_cpu").await;
             if rows >= 50 {
                 break;
             }

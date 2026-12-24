@@ -527,7 +527,6 @@ pub(super) fn build_from_source(
         outer_condition: stmt.condition.clone(),
     };
     let pushed_fact = pushed.as_ref().and_then(|p| p.fact.as_deref());
-    let latest = mapping.and_then(|m| latest_rows_view(stmt, m, series.as_ref(), pushed_fact));
     let fact_filter = match (
         mapping.and_then(|m| {
             latest_points_filter(stmt, m, series.as_ref(), fact_table, pushed_fact)
@@ -539,15 +538,14 @@ pub(super) fn build_from_source(
         (Some(latest), None) => Some(latest),
         (None, f) => f.map(str::to_string),
     };
-    let fact = match (mapping, latest) {
-        (Some(_), Some(view)) => view,
-        (Some(m), None) => build_coalesced_fact_view_filtered(
+    let fact = match mapping {
+        Some(m) => build_coalesced_fact_view_filtered(
             &QuotedTableName::new_quoted(fact_table.to_string()),
             m,
             fact_filter.as_deref(),
             split_windows(series.as_ref(), stmt, m),
         ),
-        (None, _) => fact_table.to_string(),
+        None => fact_table.to_string(),
     };
     let (Some(sj), Some(m)) = (series, mapping) else {
         return unchanged(fact);
@@ -758,78 +756,6 @@ pub(super) fn split_windows<'a>(
         .filter(|w| w.is_empty() || wants_dedup_windows(stmt, m))
 }
 
-/// For `SELECT * ... ORDER BY time DESC LIMIT 1` with no time range (the
-/// last point of every series, as Grafana and TSBS `lastpoint` ask), the
-/// series' rows from the latest-row table in place of the fact table: one
-/// row per series, from a table of one row per series per part. On 4,000
-/// series that was 25 ms of CPU against 340 ms for the newest rows of the
-/// fact table, which read each series' whole newest granule.
-///
-/// Only with nothing that could drop the newest point: a condition of
-/// pushed tag selectors alone, no tombstones, no `INTO`, no rollups, and a
-/// latest-row table carrying every field.
-fn latest_rows_view(
-    stmt: &SelectStatement,
-    m: &ColumnMapping,
-    series: Option<&SeriesJoin<'_>>,
-    pushed_fact: Option<&str>,
-) -> Option<String> {
-    let sj = series?;
-    let latest = sj.latest?;
-    if sj.force || stmt.into.is_some() || !m.field_rollups.is_empty() {
-        return None;
-    }
-    if stmt.limit != Some(1) || stmt.offset.unwrap_or(0) != 0 {
-        return None;
-    }
-    if !stmt.order_by.as_ref().is_some_and(|o| o.time_desc) {
-        return None;
-    }
-    let star = !stmt.fields.is_empty()
-        && stmt
-            .fields
-            .iter()
-            .all(|f| matches!(f.expr, Expr::Star | Expr::Wildcard));
-    if !star
-        || stmt
-            .group_by
-            .as_ref()
-            .is_some_and(|gb| gb.time_dimension().is_some())
-    {
-        return None;
-    }
-    if let Some(cond) = stmt.condition.as_ref() {
-        let mut terms = Vec::new();
-        and_terms(cond, &mut terms);
-        if !terms.into_iter().all(|t| {
-            let mut tags = Vec::new();
-            tag_selector(t, m, &mut tags)
-        }) {
-            return None;
-        }
-    }
-    let mut fields: Vec<&String> = m.field_names.iter().collect();
-    if fields.iter().any(|f| !latest.fields.contains(f)) {
-        return None;
-    }
-    fields.sort();
-    let merged: String = fields
-        .iter()
-        .map(|f| {
-            let q = quote_phys_identifier(f);
-            format!(", argMaxMerge({q}).1 AS {q}")
-        })
-        .collect();
-    // With no time terms the pushed filter is the series lookup alone.
-    let filter = pushed_fact
-        .map(|f| format!(" WHERE {f}"))
-        .unwrap_or_default();
-    Some(format!(
-        "(SELECT `series_id`, max(`time`) AS `time`{merged} FROM {}{filter} GROUP BY `series_id`)",
-        latest.table
-    ))
-}
-
 /// For `SELECT * ... [ORDER BY time DESC] LIMIT n` (InfluxDB's "last point
 /// per series" query), the fact rows that can be in the answer: each series'
 /// newest (or oldest) `n` distinct times. LIMIT counts points per series and
@@ -885,10 +811,24 @@ fn latest_points_filter(
     let filter = pushed_fact
         .map(|f| format!(" WHERE {f}"))
         .unwrap_or_default();
+    // With no time range, each series' newest time is in the latest-row
+    // table, one row per series, instead of a pass over the fact table's
+    // whole time column: TSBS lastpoint on 4,000 series spent 250 of its
+    // 340 ms of CPU there. Without time terms the pushed filter is the
+    // series lookup alone, which applies to that table as well.
+    let no_time_terms = stmt.condition.as_ref().is_none_or(|c| {
+        let mut terms = Vec::new();
+        and_terms(c, &mut terms);
+        !terms.into_iter().any(is_time_only_comparison)
+    });
+    let newest_from = match sj.latest {
+        Some(l) if desc && n == 1 && no_time_terms => l.table,
+        _ => fact_table,
+    };
     Some(if n == 1 {
         let pick = if desc { "max" } else { "min" };
         format!(
-            "(`series_id`, `time`) IN (SELECT `series_id`, {pick}(`time`) FROM {fact_table}{filter} GROUP BY `series_id`)"
+            "(`series_id`, `time`) IN (SELECT `series_id`, {pick}(`time`) FROM {newest_from}{filter} GROUP BY `series_id`)"
         )
     } else {
         let dir = if desc { "DESC" } else { "ASC" };
