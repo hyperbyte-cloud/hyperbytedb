@@ -86,6 +86,8 @@ pub struct RocksDbWal {
     db: Arc<DB>,
     seq: Arc<AtomicU64>,
     flushed_through: AtomicU64,
+    /// Set by [`WalPort::request_flush`], taken by the flush service.
+    flush_request: tokio::sync::Notify,
     /// Every entry below this sequence has been deleted (or never existed):
     /// where the next truncation starts. See [`WalPort::truncate_before`].
     truncated_through: Arc<AtomicU64>,
@@ -305,6 +307,7 @@ impl RocksDbWal {
             // Only the flush truncates, so every entry below the oldest one
             // left was flushed.
             flushed_through: AtomicU64::new(first.saturating_sub(1)),
+            flush_request: tokio::sync::Notify::new(),
             truncated_through: Arc::new(AtomicU64::new(first)),
             range_deletes_unflushed: Arc::new(AtomicU64::new(0)),
             delete_markers: Arc::new(AtomicU64::new(delete_markers)),
@@ -790,6 +793,14 @@ impl WalPort for RocksDbWal {
 
     fn flushed_through(&self) -> u64 {
         self.flushed_through.load(Ordering::Acquire)
+    }
+
+    fn request_flush(&self) {
+        self.flush_request.notify_one();
+    }
+
+    async fn flush_requested(&self) {
+        self.flush_request.notified().await;
     }
 
     fn set_flushed_through(&self, sequence: u64) {

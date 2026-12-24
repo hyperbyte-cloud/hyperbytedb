@@ -287,7 +287,7 @@ A background service runs every 12 hours (by default) and issues `ALTER TABLE â€
 
 ## Deleting Data
 
-`DELETE` removes the matching rows from storage. The statement waits for points still in the WAL to be written first (up to 15 s), so a point written before the `DELETE` is removed and one written after it is kept.
+`DELETE` removes the matching rows from storage. Points still in the WAL are written to storage first, at once rather than at the next flush, so a point written before the `DELETE` is removed and one written after it is kept. If that takes longer than 15 s the statement returns an error: the points already in storage are deleted, and the statement must be repeated for the rest.
 
 A node keeps the WAL entries behind its last flush for crash recovery and writes them again when it restarts. Each `DELETE` is recorded with the point the WAL had reached, and a restarted node applies it again at that point, so deleted rows stay deleted.
 

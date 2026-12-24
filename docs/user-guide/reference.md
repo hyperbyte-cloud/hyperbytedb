@@ -429,7 +429,7 @@ is in progress: nodes on the older build cannot decode it.
 DELETE FROM "<measurement>" [WHERE <condition>]
 ```
 
-DELETE marks data with tombstone records. Tombstoned data is excluded from queries at read time; underlying MergeTree rows are not rewritten in place.
+Removes the matching rows from storage. The condition may use tags and `time`, not fields. See [Deleting Data](basic-operations.md#deleting-data).
 
 ---
 

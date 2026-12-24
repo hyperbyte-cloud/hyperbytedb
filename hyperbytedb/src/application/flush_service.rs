@@ -260,7 +260,7 @@ impl FlushServiceImpl {
 
     pub async fn run(&self, interval: std::time::Duration, mut shutdown_rx: watch::Receiver<bool>) {
         tracing::info!("flush service started, interval = {:?}", interval);
-        let mut next = tokio::time::Instant::now();
+        let mut last = tokio::time::Instant::now();
         loop {
             // Fixed rate, re-read each time: `SET flush_interval_secs`
             // changes it. A flush that overran its slot starts the next one
@@ -275,10 +275,20 @@ impl FlushServiceImpl {
                     )
                 });
             let pause = std::time::Duration::from_secs(secs.max(1));
-            next = (next + pause).max(tokio::time::Instant::now());
+            let next = (last + pause).max(tokio::time::Instant::now());
             tokio::select! {
                 _ = tokio::time::sleep_until(next) => {
+                    last = next;
                     tracing::debug!("flush tick");
+                    if let Err(e) = self.flush().await {
+                        tracing::error!("flush error: {}", e);
+                        counter!("hyperbytedb_flush_errors_total").increment(1);
+                    }
+                }
+                // A delete needs the WAL's rows stored; the interval's own
+                // schedule does not move.
+                _ = self.wal.flush_requested() => {
+                    tracing::debug!("flush requested");
                     if let Err(e) = self.flush().await {
                         tracing::error!("flush error: {}", e);
                         counter!("hyperbytedb_flush_errors_total").increment(1);

@@ -312,6 +312,14 @@ impl WalPort for BatchingWal {
         self.inner.flushed_through()
     }
 
+    fn request_flush(&self) {
+        self.inner.request_flush();
+    }
+
+    async fn flush_requested(&self) {
+        self.inner.flush_requested().await;
+    }
+
     fn set_flushed_through(&self, sequence: u64) {
         self.inner.set_flushed_through(sequence);
     }

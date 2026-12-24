@@ -112,6 +112,15 @@ pub trait WalPort: Send + Sync {
     /// Record that every entry up to `sequence` is in the local store.
     fn set_flushed_through(&self, sequence: u64);
 
+    /// Ask the flush service to flush now rather than at its next interval.
+    /// A request made during a flush starts another one after it.
+    fn request_flush(&self) {}
+
+    /// Resolves once [`Self::request_flush`] was called.
+    async fn flush_requested(&self) {
+        std::future::pending::<()>().await;
+    }
+
     /// Where to truncate so that at most `max_bytes` of the entries up to
     /// `through` stay: the highest sequence that may go. Entries whose size
     /// is not known (written before this process started) count as over the
