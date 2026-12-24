@@ -41,6 +41,7 @@ fn translate_series(stmt: &SelectStatement, m: &ColumnMapping) -> String {
             force: false,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -937,6 +938,7 @@ fn mean_on_rollup_measurement_rewrites_to_sum_over_count() {
             force: false,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -964,6 +966,7 @@ fn test_tag_field_collision_uses_column_mapping() {
             force: false,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -1028,6 +1031,7 @@ fn telegraf_cpu_multi_field_query_coalesces_partial_rows() {
             force: false,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -1040,7 +1044,9 @@ fn telegraf_cpu_multi_field_query_coalesces_partial_rows() {
         sql.contains("ANY LEFT JOIN (SELECT * FROM `mydb_autogen_cpu_series` WHERE"),
         "tag filter should join series table, got: {sql}"
     );
-    assert!(sql.contains("avg(\"usage_idle\")"), "got: {sql}");
+    // Grouped by host: each series' mean is kept as a state and merged per host.
+    assert!(sql.contains("avgState(\"usage_idle\")"), "got: {sql}");
+    assert!(sql.contains("avgMerge(`__hb_pa1`)"), "got: {sql}");
     assert!(
         sql.contains("toStartOfInterval(time, INTERVAL 2 SECOND)"),
         "got: {sql}"
@@ -1211,7 +1217,7 @@ fn series_group_by_tag_projects_and_groups_physical() {
         "tag projected/grouped, got: {sql}"
     );
     assert!(sql.contains("GROUP BY"), "got: {sql}");
-    assert!(sql.contains("avg(\"usage_idle\")"), "got: {sql}");
+    assert!(sql.contains("avgMerge(`__hb_pa0`)"), "got: {sql}");
 }
 
 #[test]
@@ -1241,6 +1247,7 @@ fn series_force_join_without_tag_reference() {
             force: true,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -1655,6 +1662,7 @@ fn translate_series_forced(stmt: &SelectStatement, m: &ColumnMapping) -> String 
             force: true,
             tag_columns: &[],
             dedup_windows: None,
+            latest: None,
         }),
         None,
     )
@@ -1720,9 +1728,20 @@ fn first_buckets_limit_reads_only_their_window() {
         &m,
     );
     assert!(
-        sql.contains("`time` < (SELECT min(`time`) FROM `mydb_autogen_cpu` WHERE")
-            && sql.contains("+ toIntervalNanosecond(360000000000)"),
-        "{sql}"
+        sql.contains(
+            "`time` < (SELECT min(`time`) FROM `mydb_autogen_cpu`) + toIntervalNanosecond(360000000000)"
+        ),
+        "an upper bound alone leaves the first row: the unfiltered min, {sql}"
+    );
+    let sql = translate_series(
+        &parse_select(
+            "SELECT max(usage_idle) FROM cpu WHERE time < 600000000000 AND host = 'a' GROUP BY time(1m) LIMIT 5",
+        ),
+        &m,
+    );
+    assert!(
+        sql.contains("`time` < (SELECT min(`time`) FROM `mydb_autogen_cpu` WHERE"),
+        "a tag selector can drop the first row: the filtered min, {sql}"
     );
     let sql = translate_series(
         &parse_select(
@@ -1791,6 +1810,7 @@ fn translate_with_windows(q: &str, windows: &[(i64, i64)]) -> String {
             force: false,
             tag_columns: &[],
             dedup_windows: Some(windows),
+            latest: None,
         }),
         None,
     )
@@ -1830,9 +1850,123 @@ fn rollup_tables_always_group() {
             force: false,
             tag_columns: &[],
             dedup_windows: Some(&[]),
+            latest: None,
         }),
         None,
     )
     .unwrap();
     assert!(sql.contains("GROUP BY `series_id`, `time`"), "{sql}");
+}
+
+/// TSBS `double-groupby-1`: grouped by time and a tag, each series is
+/// aggregated before its tags are joined, and the tag groups merge the
+/// partial states.
+#[test]
+fn time_and_tag_groups_aggregate_each_series_before_the_join() {
+    let mut m = cpu_mapping();
+    m.field_names.insert("usage_user".into());
+    let sql = translate_series(
+        &parse_select(
+            r#"SELECT mean(usage_idle), spread(usage_user), percentile(usage_idle, 95), count(distinct(usage_idle)) FROM cpu WHERE time >= 0 AND time < 3600000000000 AND usage_user > 5 AND region = 'eu' GROUP BY time(1m), host fill(0)"#,
+        ),
+        &m,
+    );
+    for want in [
+        "avgState(\"usage_idle\") AS `__hb_pa0`",
+        "maxState(\"usage_user\") AS `__hb_pa1`",
+        "minState(\"usage_user\") AS `__hb_pa2`",
+        "quantileExactLowState(0.95)(\"usage_idle\") AS `__hb_pa3`",
+        "uniqExactState(\"usage_idle\") AS `__hb_pa4`",
+        "ifNull(avgMerge(`__hb_pa0`), 0) AS \"mean\"",
+        "ifNull((maxMerge(`__hb_pa1`) - minMerge(`__hb_pa2`)), 0) AS \"spread\"",
+        "quantileExactLowMerge(0.95)(`__hb_pa3`)",
+        "GROUP BY `__hb_bucket`, `series_id`",
+        "ANY LEFT JOIN",
+    ] {
+        assert!(sql.contains(want), "missing {want}: {sql}");
+    }
+    // Time and field terms filter fact rows inside; the tag term stays out,
+    // where the join has put the tags.
+    let inner_end = sql.find("GROUP BY `__hb_bucket`").unwrap();
+    assert!(sql[..inner_end].contains("\"usage_user\" > 5"), "{sql}");
+    let outer_where =
+        &sql[sql.rfind("\nWHERE ").expect("outer WHERE")..sql.rfind("\nGROUP BY").unwrap()];
+    assert!(outer_where.contains("\"region\" = 'eu'"), "{sql}");
+    assert!(!outer_where.contains("time"), "{sql}");
+}
+
+#[test]
+fn per_series_aggregation_is_only_for_plain_aggregates_split_by_side() {
+    let mut m = cpu_mapping();
+    m.field_names.insert("usage_user".into());
+    for q in [
+        // No tag grouping: nothing to join.
+        "SELECT mean(usage_idle) FROM cpu GROUP BY time(1m)",
+        // No time grouping.
+        "SELECT mean(usage_idle) FROM cpu GROUP BY host",
+        // Math over aggregates and approximate ones are left alone.
+        "SELECT mean(usage_idle) * 2 FROM cpu GROUP BY time(1m), host",
+        "SELECT mode(usage_idle) FROM cpu GROUP BY time(1m), host",
+        // A term mixing a tag with a field cannot go on either side.
+        "SELECT mean(usage_idle) FROM cpu WHERE host = 'a' OR usage_idle > 1 GROUP BY time(1m), host",
+        // An aggregate of a tag.
+        "SELECT count(host) FROM cpu GROUP BY time(1m), region",
+    ] {
+        let sql = translate_series(&parse_select(q), &m);
+        assert!(!sql.contains("__hb_pa"), "{q}\n{sql}");
+    }
+    // Tombstones splice predicates on raw rows into the WHERE.
+    let sql = translate_series_forced(
+        &parse_select("SELECT mean(usage_idle) FROM cpu GROUP BY time(1m), host"),
+        &m,
+    );
+    assert!(!sql.contains("__hb_pa"), "{sql}");
+}
+
+fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping) -> String {
+    let table = test_table();
+    let series = test_series_table();
+    translate_native_table(
+        stmt,
+        table.as_str(),
+        Some(m),
+        Some(SeriesJoin {
+            table: &series,
+            force: false,
+            tag_columns: &[],
+            dedup_windows: Some(&[]),
+            latest: Some(LatestSource {
+                table: "`mydb_autogen_cpu__hb_latest`",
+            }),
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+/// TSBS `lastpoint` / Grafana's last value per series: each series' newest
+/// time comes from the latest-row table, and only those rows of the fact
+/// table are read.
+#[test]
+fn last_point_per_series_takes_newest_times_from_the_latest_rows() {
+    let m = cpu_mapping();
+    for q in [
+        r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
+        r#"SELECT * FROM cpu WHERE host = 'a' GROUP BY * ORDER BY time DESC LIMIT 1"#,
+    ] {
+        let sql = translate_series_latest(&parse_select(q), &m);
+        assert!(
+            sql.contains("(`series_id`, `time`) IN (SELECT `series_id`, max(`time`) FROM `mydb_autogen_cpu__hb_latest`"),
+            "{q}\n{sql}"
+        );
+    }
+    for q in [
+        // A time range, ascending order, more than one point.
+        r#"SELECT * FROM cpu WHERE time > 0 GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
+        r#"SELECT * FROM cpu GROUP BY "host" LIMIT 1"#,
+        r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 2"#,
+    ] {
+        let sql = translate_series_latest(&parse_select(q), &m);
+        assert!(!sql.contains("__hb_latest"), "{q}\n{sql}");
+    }
 }

@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod connection_pool;
+pub mod fact_extras;
 pub mod native_adapter;
 pub mod query_adapter;
 pub mod session;

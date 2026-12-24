@@ -788,6 +788,7 @@ async fn open_chdb(
             "failed to warm chDB native series cache from metadata; series re-register on flush"
         ),
     }
+    native_sink.spawn_overwrite_tidier();
     match native_sink.sync_materialized_from_engine().await {
         Ok(tables) => tracing::info!(
             tables,

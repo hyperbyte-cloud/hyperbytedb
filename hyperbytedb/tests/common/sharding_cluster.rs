@@ -695,6 +695,24 @@ pub async fn chdb_row_count(query_port: &dyn QueryPort, table: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Distinct `(series_id, time)` keys in `table`: the points stored, however
+/// many copies of each. The test nodes share one chDB, so a region's primary
+/// and its replica write the same table, and whether it holds one copy or
+/// two depends on which flush ran first.
+pub async fn chdb_point_count(query_port: &dyn QueryPort, table: &str) -> u64 {
+    query_port
+        .execute_sql(&format!(
+            "SELECT uniqExact(`series_id`, `time`) AS c FROM `{table}` FORMAT JSONEachRow"
+        ))
+        .await
+        .unwrap()
+        .lines()
+        .next()
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v.get("c").and_then(|c| c.as_u64()))
+        .unwrap_or(0)
+}
+
 pub async fn wait_for_show_materialized_view(
     client: &reqwest::Client,
     url: &str,
