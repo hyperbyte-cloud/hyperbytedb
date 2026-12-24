@@ -1508,6 +1508,7 @@ async fn tag_value_with_a_tab_round_trips() {
 /// more than an hour). Each flush makes a part; the two parts overlap at the
 /// point's time, so it is deduplicated there.
 #[tokio::test]
+#[serial(chdb)]
 async fn overwritten_points_count_once_across_parts() {
     let ctx = TestContext::new().unwrap();
     ctx.metadata.create_database("testdb").await.unwrap();
