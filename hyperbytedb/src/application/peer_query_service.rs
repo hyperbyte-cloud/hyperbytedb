@@ -227,6 +227,10 @@ async fn mutation_request_from_statement(
     metadata: &Arc<dyn MetadataPort>,
     shard_routing: Option<&Arc<ShardRoutingContext>>,
 ) -> Result<MutationRequest, HyperbytedbError> {
+    let condition = |cond: Option<&crate::timeseriesql::ast::Expr>| {
+        let now = chrono::Utc::now().timestamp_nanos_opt()?;
+        crate::domain::cluster::delete_condition::DeleteCondition::checked(cond, now)
+    };
     match stmt {
         Statement::CreateDatabase(stmt) => Ok(MutationRequest::CreateDatabase {
             name: stmt.name.clone(),
@@ -251,6 +255,7 @@ async fn mutation_request_from_statement(
                 rp: del_rp,
                 measurement: del.from.clone(),
                 predicate_sql,
+                condition: condition(del.condition.as_ref()),
             })
         }
         Statement::CreateContinuousQuery(cq) => {
@@ -390,6 +395,7 @@ async fn mutation_request_from_statement(
                 rp: drop_rp,
                 measurement,
                 predicate_sql,
+                condition: condition(s.condition.as_ref()),
             })
         }
         Statement::DropMeasurement { name, rp: stmt_rp } => {
@@ -781,7 +787,6 @@ mod tests {
                 mv_service,
                 sink.clone(),
                 wal.clone(),
-                None,
                 None,
             )
             .await

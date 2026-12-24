@@ -168,6 +168,14 @@ pub trait PeerRpc: Send + Sync {
         timeout: Duration,
     ) -> Result<crate::domain::cluster::sync::WalSyncResponse, PeerRpcError>;
 
+    /// `POST /internal/sync/rows`: a page of the peer's stored rows.
+    async fn sync_rows(
+        &self,
+        addr: &str,
+        req: &crate::domain::cluster::sync::RowsRequest,
+        timeout: Duration,
+    ) -> Result<crate::domain::cluster::sync::RowsResponse, PeerRpcError>;
+
     /// `GET /internal/raft/read-index`: the leader's commit index, once a
     /// quorum confirms it still leads.
     async fn raft_read_index(

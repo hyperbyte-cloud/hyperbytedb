@@ -28,7 +28,7 @@ A multi-stage [`Dockerfile`](../../../hyperbytedb-proxy/Dockerfile) is provided 
 ## Architecture (summary)
 
 1. **DNS discovery** — Periodically resolves `HYPERBYTEDB_PROXY_BACKEND_SERVICE` (e.g. `mydb-headless.myns.svc.cluster.local`) and reconciles the backend IP set.
-2. **Health probes** — Each known backend is probed on `HYPERBYTEDB_PROXY_HEALTH_PATH` (default `/health`) on a fixed interval. Responses are mapped to `Active`, `Draining`, or `Down` (see below).
+2. **Health probes** — Each known backend is probed on `HYPERBYTEDB_PROXY_HEALTH_PATH` (default `/health`) on a fixed interval. Responses are mapped to `Active`, `Copying`, `Draining`, or `Down` (see below).
 3. **Routing** — New requests use **round-robin** among backends in `Active` only.
 4. **No active backend** — The proxy **waits** up to `HYPERBYTEDB_PROXY_HOLD_TIMEOUT_SECS` for an `Active` backend (wakes early when a backend becomes active). If the hold elapses, the client receives **503**.
 5. **Retries** — On retryable failures (transport error, upstream 502/504, or 503 whose body looks like drain/sync), the proxy tries another backend. The inner loop advances `attempt` until it reaches `max_retries` (see [Retry semantics](#retry-semantics)).
@@ -44,6 +44,7 @@ Probes use a **separate** HTTP client from request forwarding so probe load cann
 | Upstream | Body (typical) | Proxy state |
 |----------|----------------|-------------|
 | HTTP 200 | `status: pass` | `Active` — included in round-robin |
+| HTTP 200 | `rows_copy_pending: true` | `Copying` — a node that joined and is still copying the cluster's rows; not selected until it is done |
 | HTTP 503 | `warn` / drain-style JSON | `Draining` — not selected; may trigger client-side retry to another node |
 | Timeout / connection error | — | `Down` |
 | Before first probe completes | — | `Unknown` — **not** routable |

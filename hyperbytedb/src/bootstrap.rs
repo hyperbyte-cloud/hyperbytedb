@@ -674,6 +674,7 @@ pub async fn build_services_with(
         catch_up: Default::default(),
         dropped_databases: Default::default(),
         lost_raft_state: Default::default(),
+        rows_copy: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: config.cluster.replication.clone(),
     };

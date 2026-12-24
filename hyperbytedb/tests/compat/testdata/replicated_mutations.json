@@ -255,6 +255,13 @@
     "replicated": [
       {
         "Delete": {
+          "condition": {
+            "Tag": {
+              "key": "host",
+              "op": "Eq",
+              "value": "a"
+            }
+          },
           "database": "mydb",
           "measurement": "cpu",
           "predicate_sql": "`series_id` IN (SELECT `series_id` FROM `mydb_autogen_cpu_series` WHERE (\"host\" = 'a'))",
@@ -271,6 +278,13 @@
     "replicated": [
       {
         "DropSeries": {
+          "condition": {
+            "Tag": {
+              "key": "host",
+              "op": "Eq",
+              "value": "b"
+            }
+          },
           "database": "mydb",
           "measurement": "cpu",
           "predicate_sql": "`series_id` IN (SELECT `series_id` FROM `mydb_autogen_cpu_series` WHERE (\"host\" = 'b'))",

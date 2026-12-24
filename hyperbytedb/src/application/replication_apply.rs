@@ -322,6 +322,8 @@ async fn apply_batch(
             )
         });
     }
+    // Likewise a DELETE or DROP SERIES that covers it.
+    dropped.remove_deleted(database, retention_policy, &mut points, applied_index);
     if points.is_empty() {
         return wal.last_sequence().await;
     }

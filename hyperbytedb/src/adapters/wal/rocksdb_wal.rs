@@ -86,6 +86,8 @@ pub struct RocksDbWal {
     db: Arc<DB>,
     seq: Arc<AtomicU64>,
     flushed_through: AtomicU64,
+    /// Set by [`WalPort::request_flush`], taken by the flush service.
+    flush_request: tokio::sync::Notify,
     /// Every entry below this sequence has been deleted (or never existed):
     /// where the next truncation starts. See [`WalPort::truncate_before`].
     truncated_through: Arc<AtomicU64>,
@@ -305,6 +307,7 @@ impl RocksDbWal {
             // Only the flush truncates, so every entry below the oldest one
             // left was flushed.
             flushed_through: AtomicU64::new(first.saturating_sub(1)),
+            flush_request: tokio::sync::Notify::new(),
             truncated_through: Arc::new(AtomicU64::new(first)),
             range_deletes_unflushed: Arc::new(AtomicU64::new(0)),
             delete_markers: Arc::new(AtomicU64::new(delete_markers)),
@@ -431,6 +434,7 @@ impl RocksDbWal {
             .map(|entry| WalAppendBundle {
                 entry,
                 prepared: None,
+                columnar: None,
             })
             .collect();
         self.append_bundle_batch_sync(bundles)
@@ -520,7 +524,7 @@ fn write_bundle_batch(
         // inline (e.g. ArrowIpc, whose payload depends on the assigned seq).
         let value = match pre_encoded.get_mut(i).and_then(|slot| slot.take()) {
             Some(bytes) => bytes,
-            None => wal_ipc::encode_wal_value(wal_format, bundle.prepared.as_ref(), &bundle.entry)?,
+            None => wal_ipc::encode_wal_value(wal_format, bundle)?,
         };
         lens.push(value.len() as u64);
         wb.put_cf(&wal_cf, u64_to_be_bytes(wal_seq), value);
@@ -552,6 +556,7 @@ impl WalPort for RocksDbWal {
         self.append_bundle(WalAppendBundle {
             entry,
             prepared: None,
+            columnar: None,
         })
         .await
     }
@@ -674,9 +679,12 @@ impl WalPort for RocksDbWal {
                         format!("invalid WAL key length: expected 8, got {}", key.len()).into(),
                     ));
                 }
-                read_bytes += value.len();
                 let seq = be_bytes_to_u64(&key);
                 let (prepared, entry) = wal_ipc::decode_wal_value(wal_format, &value)?;
+                // A columnar entry is 16 bytes a row until it is decoded.
+                read_bytes += value
+                    .len()
+                    .max(entry.points.len() * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT);
                 if arrow_wal_enabled && let Some(slot) = prepared {
                     arrow_cache.insert(seq, slot);
                 }
@@ -783,8 +791,21 @@ impl WalPort for RocksDbWal {
         Ok(self.seq.load(Ordering::Relaxed))
     }
 
+    fn skip_to(&self, sequence: u64) {
+        self.seq
+            .fetch_max(sequence.saturating_sub(1), Ordering::Relaxed);
+    }
+
     fn flushed_through(&self) -> u64 {
         self.flushed_through.load(Ordering::Acquire)
+    }
+
+    fn request_flush(&self) {
+        self.flush_request.notify_one();
+    }
+
+    async fn flush_requested(&self) {
+        self.flush_request.notified().await;
     }
 
     fn set_flushed_through(&self, sequence: u64) {
@@ -863,6 +884,21 @@ impl WalPort for RocksDbWal {
                 e,
             ))
         })?
+    }
+
+    async fn kept_delete_markers(&self) -> Result<Vec<DeleteMarker>, HyperbytedbError> {
+        if self.delete_markers.load(Ordering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || read_delete_markers(&db))
+            .await
+            .map_err(|e| {
+                HyperbytedbError::Wal(crate::error::ChainedError::with_context(
+                    "WAL delete marker task panicked",
+                    e,
+                ))
+            })?
     }
 
     async fn purge_database(&self, database: &str) -> Result<(), HyperbytedbError> {
@@ -953,7 +989,12 @@ impl WalPort for RocksDbWal {
                 if entry.points.len() == before && !slot_changed {
                     continue;
                 }
-                let bytes = wal_ipc::encode_wal_value(wal_format, slot.as_ref(), &entry)?;
+                let bundle = WalAppendBundle {
+                    entry,
+                    prepared: slot,
+                    columnar: None,
+                };
+                let bytes = wal_ipc::encode_wal_value(wal_format, &bundle)?;
                 batch.put_cf(&wal_cf, key, bytes);
             }
             if !batch.is_empty() {
@@ -1309,6 +1350,7 @@ mod tests {
             let bundle = WalAppendBundle {
                 entry: test_entry(),
                 prepared: Some(relative_slot()),
+                columnar: None,
             };
             seqs.push(wal.append_bundle(bundle).await.unwrap());
         }
@@ -1411,6 +1453,7 @@ mod tests {
         wal.append_bundle(WalAppendBundle {
             entry: test_entry(),
             prepared: Some(relative_slot()),
+            columnar: None,
         })
         .await
         .unwrap();

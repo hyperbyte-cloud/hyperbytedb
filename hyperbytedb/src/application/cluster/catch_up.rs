@@ -22,6 +22,18 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 /// WAL entries asked for per catch-up request.
 const WAL_BATCH: u32 = 5000;
 
+/// Rows asked for per page when copying a peer's stored rows.
+const ROWS_PAGE: usize = 20_000;
+/// Times one page is asked for before the copy gives up (it is triggered
+/// again, from the start).
+const ROWS_PAGE_ATTEMPTS: u32 = 5;
+
+/// Waits a short while until this node has applied a Raft index; whether it
+/// has.
+pub type AppliedThrough = Arc<
+    dyn Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 /// The database a metadata key belongs to: `db:<db>`, or
 /// `meas:`/`cq:`/`mv:`/`tombstone:<db>:...`. None for users and settings.
 fn owning_database(key: &str) -> Option<&str> {
@@ -65,6 +77,9 @@ pub struct CatchUpService {
     /// The databases this node has applied DROP DATABASE for, by Raft index:
     /// a peer snapshot from before the drop must not bring one back.
     dropped: Option<crate::domain::cluster::dropped::DroppedDatabases>,
+    applied_through: Option<AppliedThrough>,
+    /// First wait before a page is asked for again; doubles each time.
+    rows_page_retry: Duration,
 }
 
 impl CatchUpService {
@@ -115,6 +130,8 @@ impl CatchUpService {
             shard_map: None,
             runtime_settings: None,
             dropped: None,
+            applied_through: None,
+            rows_page_retry: Duration::from_secs(2),
         }
     }
 
@@ -132,6 +149,13 @@ impl CatchUpService {
         dropped: crate::domain::cluster::dropped::DroppedDatabases,
     ) -> Self {
         self.dropped = Some(dropped);
+        self
+    }
+
+    /// How to wait for this node's Raft state machine. Without it (Raft has
+    /// not started) nothing waits.
+    pub fn with_applied_through(mut self, wait: AppliedThrough) -> Self {
+        self.applied_through = Some(wait);
         self
     }
 
@@ -189,7 +213,7 @@ impl CatchUpService {
                 gap = gap,
                 "small gap detected, performing WAL catch-up (staying Active)"
             );
-            let applied = self.wal_catchup(&peer_addr, local_wal_seq).await?;
+            let (applied, _) = self.wal_catchup(&peer_addr, local_wal_seq).await?;
             let local_after = self.wal.last_sequence().await?;
             verify_catchup_progress(local_wal_seq, remote_wal_seq, applied, local_after)?;
         } else {
@@ -206,7 +230,7 @@ impl CatchUpService {
             self.sync_shard_map(&peer_addr).await?;
 
             let updated_wal_seq = self.wal.last_sequence().await?;
-            let applied = self.wal_catchup(&peer_addr, updated_wal_seq).await?;
+            let (applied, _) = self.wal_catchup(&peer_addr, updated_wal_seq).await?;
             let local_after = self.wal.last_sequence().await?;
             verify_catchup_progress(updated_wal_seq, remote_wal_seq, applied, local_after)?;
 
@@ -270,7 +294,7 @@ impl CatchUpService {
         // Sharded: no WAL catch-up (see `reconnect_sync`). A joiner gets a
         // region's rows when it is added as a learner and staged.
         if self.shard_map.is_none() {
-            let applied = self.wal_catchup(&peer_addr, local_wal_seq).await?;
+            let (applied, _) = self.wal_catchup(&peer_addr, local_wal_seq).await?;
             let local_after = self.wal.last_sequence().await?;
             verify_catchup_progress(local_wal_seq, manifest.wal_last_seq, applied, local_after)?;
         }
@@ -520,7 +544,220 @@ impl CatchUpService {
         Ok(())
     }
 
-    async fn wal_catchup(&self, peer_addr: &str, from_seq: u64) -> Result<u64, HyperbytedbError> {
+    /// Bring a node that has none of the cluster's rows up to date: the
+    /// schema, what the peers' WALs still hold, then every row one of them
+    /// stores. Peers replicate new writes to this node meanwhile.
+    ///
+    /// # Errors
+    /// Any part failed; `owed` stays pending and the copy starts over at the
+    /// next trigger. Rows copied before are kept: a row is stored under its
+    /// own version, so having it twice changes nothing.
+    pub async fn copy_rows_from_peers(
+        &self,
+        owed: &crate::application::cluster::rows_copy::RowsCopy,
+    ) -> Result<(), HyperbytedbError> {
+        let peers: Vec<String> = {
+            let m = self.membership.read().await;
+            m.replication_peers(self.node_id)
+                .into_iter()
+                .map(|p| p.addr.clone())
+                .collect()
+        };
+        if peers.is_empty() {
+            return Err(HyperbytedbError::SyncFailed(
+                "no peers known yet to copy rows from".into(),
+            ));
+        }
+        let mut manifests = Vec::new();
+        let mut unreachable = None;
+        for addr in &peers {
+            match self.get_manifest(addr).await {
+                Ok(m) => manifests.push((addr, m)),
+                Err(e) => unreachable = Some(e),
+            }
+        }
+        let source = manifests.iter().find(|(_, m)| !m.rows_copy_pending);
+        // When every peer is as new as this one, the cluster has just formed
+        // and none holds more than its WAL. One that does not answer may.
+        if source.is_none()
+            && let Some(e) = unreachable
+        {
+            return Err(e);
+        }
+        if let Some((addr, _)) = source {
+            self.sync_metadata(addr).await?;
+        }
+
+        // The WALs first: a row leaves one for the store, never the other
+        // way, so it is in what is read second if it was not in the first.
+        // Every peer's, because the source may not have a peer's last writes.
+        let mut source_cursor = 0;
+        for (addr, _) in &manifests {
+            let (_, cursor) = self.wal_catchup(addr, 0).await?;
+            if source.is_some_and(|(s, _)| s == addr) {
+                source_cursor = cursor;
+            }
+        }
+
+        if let Some((addr, manifest)) = source {
+            let mut rows = 0u64;
+            for db in &manifest.databases {
+                for m in &db.measurements {
+                    rows += self
+                        .copy_measurement(addr, &db.name, &m.rp, &m.name)
+                        .await?;
+                }
+            }
+            let (_, cursor) = self.wal_catchup(addr, source_cursor).await?;
+            self.align_wal(cursor).await?;
+            tracing::info!(peer = %addr, rows, "copied the peer's stored rows");
+        }
+        owed.done()
+            .map_err(|e| HyperbytedbError::SyncFailed(format!("rows copied, not recorded: {e}")))
+    }
+
+    /// Continue this node's WAL sequence at the peer's, as if it had taken
+    /// every write the peer did: a later reconnect asks for what lies between
+    /// the two. The entry holds no points; it is there so that the sequence
+    /// is durable and the flush gets past it.
+    async fn align_wal(&self, peer_seq: u64) -> Result<(), HyperbytedbError> {
+        if self.wal.last_sequence().await? >= peer_seq {
+            return Ok(());
+        }
+        self.wal.skip_to(peer_seq);
+        self.wal
+            .append(crate::ports::wal::WalEntry {
+                database: String::new(),
+                retention_policy: String::new(),
+                points: Vec::new(),
+                origin_node_id: self.node_id,
+                version: 0,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn copy_measurement(
+        &self,
+        peer_addr: &str,
+        db: &str,
+        rp: &str,
+        measurement: &str,
+    ) -> Result<u64, HyperbytedbError> {
+        let mut req = crate::domain::cluster::sync::RowsRequest {
+            database: db.to_string(),
+            retention_policy: rp.to_string(),
+            measurement: measurement.to_string(),
+            after: None,
+            max_rows: ROWS_PAGE,
+        };
+        let mut rows = 0;
+        loop {
+            let page = self.fetch_rows(peer_addr, &req).await?;
+            rows += self.store_rows(&req, &page).await?;
+            match page.next {
+                Some(next) => req.after = Some(next),
+                None => return Ok(rows),
+            }
+        }
+    }
+
+    async fn fetch_rows(
+        &self,
+        peer_addr: &str,
+        req: &crate::domain::cluster::sync::RowsRequest,
+    ) -> Result<crate::domain::cluster::sync::RowsResponse, HyperbytedbError> {
+        let mut attempt = 1;
+        loop {
+            match self.rpc.sync_rows(peer_addr, req, SYNC_TIMEOUT).await {
+                Ok(page) => return Ok(page),
+                Err(e) if attempt < ROWS_PAGE_ATTEMPTS => {
+                    tracing::debug!(error = %e, attempt, "page of stored rows failed, retrying");
+                    tokio::time::sleep(self.rows_page_retry * (1 << (attempt - 1))).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(sync_err(
+                        e,
+                        "stored rows request failed",
+                        "stored rows failed",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Store a page straight in chDB. Through the WAL, the copy would take
+    /// this node's sequence far past its peers' and later gaps would not show.
+    async fn store_rows(
+        &self,
+        req: &crate::domain::cluster::sync::RowsRequest,
+        page: &crate::domain::cluster::sync::RowsResponse,
+    ) -> Result<u64, HyperbytedbError> {
+        let (db, rp, m) = (&req.database, &req.retention_policy, &req.measurement);
+        let mut rows =
+            crate::application::shard_transfer::decode_transfer_body(page.body.as_bytes(), 0)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let Some(sink) = &self.points_sink else {
+            return Ok(0);
+        };
+        self.await_applied(page.applied_index).await?;
+        // From the check to the insert: see `row_gate`.
+        let _gate = match &self.dropped {
+            Some(d) => Some(d.row_gate().await),
+            None => None,
+        };
+        if let Some(d) = &self.dropped {
+            if d.dropped_after(db, page.applied_index)
+                || d.measurement_dropped_after(db, rp, m, page.applied_index)
+            {
+                return Ok(0);
+            }
+            rows.retain(|(_, p)| !d.is_deleted(db, rp, p, page.applied_index));
+        }
+        if rows.is_empty() || self.metadata.get_database(db).await?.is_none() {
+            return Ok(0);
+        }
+        let (versions, points): (Vec<u64>, Vec<crate::domain::point::Point>) =
+            rows.into_iter().unzip();
+        prepare_batch_metadata(
+            &self.metadata,
+            db,
+            rp,
+            &points,
+            &IngestCardinalityLimits::unlimited(),
+            None,
+        )
+        .await?;
+        if let Some(newest) = versions.iter().max() {
+            self.wal.observe_version(*newest);
+        }
+        let origins = vec![0; points.len()];
+        sink.write_points_versioned(db, rp, m, &origins, &versions, &points)
+            .await?;
+        Ok(points.len() as u64)
+    }
+
+    /// Wait until this node has applied `index`, which a peer had when it
+    /// read rows. A delete applied here later would remove rows written after
+    /// it.
+    async fn await_applied(&self, index: u64) -> Result<(), HyperbytedbError> {
+        match &self.applied_through {
+            Some(wait) if index != 0 && !wait(index).await => Err(HyperbytedbError::SyncFailed(
+                format!("not yet applied log index {index}, which the peer has"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The entries applied, and the peer's last sequence among them.
+    async fn wal_catchup(
+        &self,
+        peer_addr: &str,
+        from_seq: u64,
+    ) -> Result<(u64, u64), HyperbytedbError> {
         let mut cursor = from_seq;
         let mut total_entries = 0u64;
 
@@ -535,9 +772,11 @@ impl CatchUpService {
                 break;
             }
 
+            self.await_applied(wal_resp.applied_index).await?;
             let batch_count = wal_resp.entries.len();
             for entry in &wal_resp.entries {
-                self.append_catchup_entry(entry).await?;
+                self.append_catchup_entry(entry, wal_resp.applied_index)
+                    .await?;
             }
 
             cursor = wal_resp.last_seq;
@@ -551,14 +790,24 @@ impl CatchUpService {
         }
 
         tracing::info!(total_entries = total_entries, "WAL catch-up complete");
-        Ok(total_entries)
+        Ok((total_entries, cursor))
     }
 
     async fn append_catchup_entry(
         &self,
         entry: &crate::domain::cluster::sync::WalSyncEntry,
+        applied_index: u64,
     ) -> Result<(), HyperbytedbError> {
-        if entry.points.is_empty() {
+        let mut points = entry.points.clone();
+        if let Some(dropped) = &self.dropped {
+            dropped.remove_deleted(
+                &entry.database,
+                &entry.retention_policy,
+                &mut points,
+                applied_index,
+            );
+        }
+        if points.is_empty() {
             return Ok(());
         }
 
@@ -566,7 +815,7 @@ impl CatchUpService {
             &self.metadata,
             &entry.database,
             &entry.retention_policy,
-            &entry.points,
+            &points,
             &IngestCardinalityLimits::unlimited(),
             None,
         )
@@ -577,7 +826,7 @@ impl CatchUpService {
             self.points_sink.as_ref(),
             &entry.database,
             &entry.retention_policy,
-            entry.points.clone(),
+            points,
             entry.origin_node_id,
             self.max_points_per_request,
             entry.version,
@@ -787,6 +1036,223 @@ mod tests {
         assert!(client.reconnect_sync().await.unwrap());
         client.join_and_sync().await.unwrap();
         assert_eq!(wal_requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// Keeps the `(version, line)` of every row stored.
+    #[derive(Default)]
+    struct RowSink(std::sync::Mutex<Vec<(u64, i64)>>);
+
+    #[async_trait::async_trait]
+    impl crate::ports::points_sink::PointsSinkPort for RowSink {
+        async fn write_points(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _origins: &[u64],
+            ingest_seq_base: u64,
+            points: &[crate::domain::point::Point],
+        ) -> Result<crate::ports::points_sink::WriteAck, HyperbytedbError> {
+            let mut rows = self.0.lock().unwrap();
+            for (i, p) in points.iter().enumerate() {
+                rows.push((ingest_seq_base + i as u64, p.timestamp));
+            }
+            Ok(crate::ports::points_sink::WriteAck {
+                min_time: 0,
+                max_time: 0,
+                row_count: points.len(),
+            })
+        }
+    }
+
+    /// A peer at WAL sequence 500 that has flushed and trimmed all of it. It
+    /// stores two pages of rows, refuses the second page `refusals` times,
+    /// and read them at Raft index 7.
+    async fn spawn_flushed_peer(refusals: u64, pending: bool) -> String {
+        use axum::Json;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = std::sync::Arc::new(AtomicU64::new(refusals));
+        let app = axum::Router::new()
+            .route(
+                "/internal/sync/manifest",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "node_id": 2, "wal_last_seq": 500, "rows_copy_pending": pending,
+                        "databases": [{
+                            "name": "db", "retention_policies": [], "users": [],
+                            "continuous_queries": [], "tombstones": [],
+                            "measurements": [{"name": "cpu", "rp": "autogen"}],
+                        }],
+                    }))
+                }),
+            )
+            .route(
+                "/internal/sync/metadata",
+                get(|| async {
+                    let db = crate::domain::database::Database::new("db");
+                    Json(serde_json::json!({"applied_index": 7, "entries": [
+                        {"key": "db:db", "value": serde_json::to_vec(&db).unwrap()},
+                    ]}))
+                }),
+            )
+            .route(
+                "/internal/sync/wal",
+                get(|| async { Json(serde_json::json!({"entries": [], "last_seq": 1})) }),
+            )
+            .route(
+                "/internal/sync/rows",
+                post(
+                    move |Json(req): Json<crate::domain::cluster::sync::RowsRequest>| {
+                        let left = left.clone();
+                        async move {
+                            if req.after.is_none() {
+                                return Json(serde_json::json!({
+                                    "body": "#hb-versions 10:2\ncpu,host=a v=1 1\ncpu,host=a v=2 2\n",
+                                    "next": {"series_id": 5, "time_nanos": 2},
+                                    "applied_index": 7,
+                                }))
+                                .into_response();
+                            }
+                            assert_eq!(req.after.unwrap().time_nanos, 2);
+                            if left
+                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                                .is_ok()
+                            {
+                                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Json(serde_json::json!({
+                                "body": "#hb-versions 40:1\ncpu,host=b v=3 3\n",
+                                "next": null, "applied_index": 7,
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    struct Joiner {
+        _dir: tempfile::TempDir,
+        owed: crate::application::cluster::rows_copy::RowsCopy,
+        wal: std::sync::Arc<crate::adapters::wal::rocksdb_wal::RocksDbWal>,
+        sink: std::sync::Arc<RowSink>,
+        dropped: crate::domain::cluster::dropped::DroppedDatabases,
+        sync: super::CatchUpService,
+    }
+
+    fn joiner(peers: &[String]) -> Joiner {
+        use crate::adapters::metadata::rocksdb_meta::RocksDbMetadata;
+        use crate::adapters::wal::rocksdb_wal::RocksDbWal;
+        use crate::domain::cluster::membership::{
+            ClusterMembership, NodeInfo, NodeState, new_shared,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = ClusterMembership::new();
+        for (i, addr) in peers.iter().enumerate() {
+            m.add_node(NodeInfo {
+                node_id: 2 + i as u64,
+                addr: addr.clone(),
+                state: NodeState::Active,
+                joined_at: 0,
+                last_heartbeat: 0,
+                needs_sync: false,
+                consecutive_misses: 0,
+            });
+        }
+        let raft = dir.path().join("raft");
+        let owed = crate::application::cluster::rows_copy::RowsCopy::open(raft.to_str().unwrap());
+        owed.owe().unwrap();
+        let wal = std::sync::Arc::new(RocksDbWal::open(dir.path().join("wal")).unwrap());
+        let sink = std::sync::Arc::new(RowSink::default());
+        let dropped = crate::domain::cluster::dropped::DroppedDatabases::default();
+        let sync = super::CatchUpService::with_points_sink(
+            1,
+            "127.0.0.1:1".into(),
+            new_shared(m),
+            std::sync::Arc::new(RocksDbMetadata::open(dir.path().join("meta")).unwrap()),
+            wal.clone(),
+            Some(sink.clone()),
+            0,
+            Vec::new(),
+            test_rpc(),
+        )
+        .with_dropped_databases(dropped.clone());
+        Joiner {
+            _dir: dir,
+            owed,
+            wal,
+            sink,
+            dropped,
+            sync,
+        }
+    }
+
+    /// A node that joined got only what a peer's WAL still held, and
+    /// reported itself in sync without any row flushed before it came.
+    #[tokio::test]
+    async fn a_node_without_data_copies_the_rows_a_peer_has_flushed() {
+        use crate::ports::wal::WalPort;
+        let j = joiner(&[spawn_flushed_peer(1, false).await]);
+        j.sync.copy_rows_from_peers(&j.owed).await.unwrap();
+        // Under the versions the peer has them, over both pages.
+        assert_eq!(*j.sink.0.lock().unwrap(), [(10, 1), (11, 2), (40, 3)]);
+        assert!(!j.owed.is_pending());
+        // A write taken here from now on outranks the copied ones.
+        assert!(j.wal.reserve_version(1) > 40);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_fails_part_way_is_still_owed() {
+        let j = joiner(&[spawn_flushed_peer(u64::MAX, false).await]);
+        let mut sync = j.sync;
+        sync.rows_page_retry = std::time::Duration::ZERO;
+        sync.copy_rows_from_peers(&j.owed).await.unwrap_err();
+        assert!(j.owed.is_pending());
+    }
+
+    #[tokio::test]
+    async fn rows_deleted_here_since_the_peer_read_them_are_not_stored() {
+        let j = joiner(&[spawn_flushed_peer(0, false).await]);
+        j.dropped.record_measurement("db", "autogen", "cpu", 8);
+        j.sync.copy_rows_from_peers(&j.owed).await.unwrap();
+        assert!(j.sink.0.lock().unwrap().is_empty());
+    }
+
+    /// Two nodes as new as each other have nothing to copy; a third that does
+    /// not answer may hold everything.
+    #[tokio::test]
+    async fn only_a_cluster_of_new_nodes_has_nothing_to_copy() {
+        let new = spawn_flushed_peer(0, true).await;
+        let j = joiner(&[new.clone(), "127.0.0.1:1".into()]);
+        j.sync.copy_rows_from_peers(&j.owed).await.unwrap_err();
+        assert!(j.owed.is_pending());
+
+        let j = joiner(&[new]);
+        j.sync.copy_rows_from_peers(&j.owed).await.unwrap();
+        assert!(!j.owed.is_pending());
+        assert!(j.sink.0.lock().unwrap().is_empty());
+    }
+
+    /// The sequence continues at the peer's, durably, and nothing is left for
+    /// a delete to wait on forever: the entry that carries it can be flushed.
+    #[tokio::test]
+    async fn the_wal_continues_at_the_peers_sequence() {
+        use crate::ports::wal::WalPort;
+        let j = joiner(&[]);
+        j.sync.align_wal(500).await.unwrap();
+        assert_eq!(j.wal.last_sequence().await.unwrap(), 500);
+        assert_eq!(j.wal.read_from(0).await.unwrap()[0].0, 500);
+        // Never backwards.
+        j.sync.align_wal(100).await.unwrap();
+        assert_eq!(j.wal.last_sequence().await.unwrap(), 500);
     }
 
     #[test]

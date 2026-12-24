@@ -165,6 +165,45 @@ was replaced. Peers record that self-reported flag from its `/health` body,
 and the Raft leader's replication monitor triggers a sync on any peer
 flagged so, every pass, until the peer reports the flag clear.
 
+### A node without the cluster's rows
+
+Without sharding every node stores every row, and peers trim their WALs as they
+flush, so a WAL alone cannot fill an empty node. A node that starts with no
+databases and an empty WAL (any but node 1 forming a new cluster) therefore
+owes itself a copy, recorded in `<data>/rows-copy-pending` so that a restart
+part way does not forget it. It stays flagged `needs_sync` until the copy is
+done. Every sync trigger runs `copy_rows_from_peers()` while it is owed:
+
+1. Pick a peer whose manifest does not say `rows_copy_pending`, and import its
+   metadata. When every peer answers and all are as new, the cluster has just
+   formed and there is nothing to copy; a peer that does not answer fails the
+   attempt.
+2. Read every peer's retained WAL.
+3. Page through each measurement's stored rows (`POST /internal/sync/rows`)
+   and insert them straight into chDB, each under the version it has on the
+   peer, so a row that also arrives by replication counts once and an older
+   copy never hides a newer write.
+4. Read what the source's WAL gained meanwhile, and continue the local WAL
+   sequence at the source's.
+
+A page carries the Raft index it was read at. The node waits until it has
+applied that index, and leaves out rows that a later drop or `DELETE` it has
+applied covers.
+
+A failed copy starts again from the first page at the next trigger. A
+materialized view on the node can count a row twice when the row reached it
+both ways.
+
+Until the copy is done the node answers every `/query` with 503 and
+`Retry-After`, statements that change the schema included. It still takes
+writes. `/health` stays 200, because the operator admits only a Ready pod and
+the copy needs the node admitted, and says `"rows_copy_pending": true`.
+hyperbytedb-proxy reads that and sends the node nothing, neither reads nor
+writes. Clients that reach the nodes without the proxy have to retry the 503.
+
+The nodes of a cluster that is just forming, all but node 1, refuse queries
+too, until the leader's first sync finds that there is nothing to copy.
+
 ---
 
 ## 4. Startup Sync
@@ -521,7 +560,7 @@ This ensures peers that are catching up can still read needed WAL entries.
 Peers stay aligned through three mechanisms:
 
 1. **Write replication** — after local WAL append, the coordinator fans out line protocol to peers (`ReplicationPort` / `PeerClient`).
-2. **Startup and reconnect sync** — `CatchUpService` exchanges metadata snapshots and WAL tail entries via `/internal/sync/{manifest,metadata,wal}`.
+2. **Startup and reconnect sync** — `CatchUpService` exchanges metadata snapshots and WAL tail entries via `/internal/sync/{manifest,metadata,wal}`, and fills a node that starts empty from a peer's stored rows (`/internal/sync/rows`).
 3. **Local flush** — each peer replays its WAL (including replicated entries) into local MergeTree tables via `PointsSinkPort`.
 
 There is no separate file-repair loop. chDB storage on each node is derived from the shared WAL + metadata contract.

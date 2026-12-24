@@ -347,6 +347,7 @@ pub async fn start_sharded_node(
         catch_up: Default::default(),
         dropped_databases: Default::default(),
         lost_raft_state: Default::default(),
+        rows_copy: Default::default(),
         rollup_wait_since: Default::default(),
         cluster_replication: opts.replication.clone(),
     });

@@ -444,6 +444,18 @@ impl PeerRpc for HttpPeerRpc {
         Self::decode(resp, "WAL sync response").await
     }
 
+    async fn sync_rows(
+        &self,
+        addr: &str,
+        req: &crate::domain::cluster::sync::RowsRequest,
+        timeout: Duration,
+    ) -> Result<crate::domain::cluster::sync::RowsResponse, PeerRpcError> {
+        let resp = self
+            .post_json(addr, "/internal/sync/rows", req, timeout)
+            .await?;
+        Self::decode(resp, "stored rows").await
+    }
+
     async fn ping(&self, addr: &str, timeout: Duration) -> Result<(), PeerRpcError> {
         self.get(addr, "/ping", timeout).await.map(|_| ())
     }

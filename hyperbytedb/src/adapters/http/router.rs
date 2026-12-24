@@ -151,6 +151,9 @@ pub struct AppState {
     /// Whether this node came back with an empty Raft store and must not
     /// vote yet ([`crate::application::cluster::lost_raft_state`]).
     pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
+    /// Set while this node still has to copy its peers' stored rows
+    /// ([`crate::application::cluster::rows_copy`]).
+    pub rows_copy: crate::application::cluster::rows_copy::RowsCopy,
 }
 
 impl AppState {
@@ -291,6 +294,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 get(peer_handlers::handle_sync_metadata),
             )
             .route("/internal/sync/wal", get(peer_handlers::handle_sync_wal))
+            .route("/internal/sync/rows", post(peer_handlers::handle_sync_rows))
             .route(
                 "/internal/sync/trigger",
                 post(peer_handlers::handle_sync_trigger),

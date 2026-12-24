@@ -199,8 +199,7 @@ impl BatchingWal {
                 64 + bundle.entry.points.len()
                     * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT,
             );
-            crate::domain::wal::encode_entry_into(&mut bytes, &bundle.entry)
-                .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
+            bundle.encode_entry_into(&mut bytes)?;
             Some(bytes)
         } else {
             None
@@ -253,6 +252,7 @@ impl WalPort for BatchingWal {
         self.append_bundle(WalAppendBundle {
             entry,
             prepared: None,
+            columnar: None,
         })
         .await
     }
@@ -308,8 +308,26 @@ impl WalPort for BatchingWal {
         self.inner.last_sequence().await
     }
 
+    fn skip_to(&self, sequence: u64) {
+        self.inner.skip_to(sequence);
+    }
+
     fn flushed_through(&self) -> u64 {
         self.inner.flushed_through()
+    }
+
+    async fn kept_delete_markers(
+        &self,
+    ) -> Result<Vec<crate::ports::wal::DeleteMarker>, HyperbytedbError> {
+        self.inner.kept_delete_markers().await
+    }
+
+    fn request_flush(&self) {
+        self.inner.request_flush();
+    }
+
+    async fn flush_requested(&self) {
+        self.inner.flush_requested().await;
     }
 
     fn set_flushed_through(&self, sequence: u64) {

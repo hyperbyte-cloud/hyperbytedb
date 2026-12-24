@@ -25,6 +25,37 @@ pub struct SyncManifest {
     pub databases: Vec<DatabaseManifest>,
     #[serde(default)]
     pub shard_map_version: u64,
+    /// The peer still has to copy its own rows, so it cannot serve them.
+    #[serde(default)]
+    pub rows_copy_pending: bool,
+}
+
+/// `POST /internal/sync/rows`: the next page of one measurement's stored rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowsRequest {
+    pub database: String,
+    pub retention_policy: String,
+    pub measurement: String,
+    /// Where the last page ended; `None` for the first.
+    pub after: Option<RowsCursor>,
+    pub max_rows: usize,
+}
+
+/// A row's place in the fact table's sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowsCursor {
+    pub series_id: u64,
+    pub time_nanos: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowsResponse {
+    /// Line protocol with each row's version, as a region transfer sends it.
+    pub body: String,
+    /// `None` once there are no more rows.
+    pub next: Option<RowsCursor>,
+    /// The Raft index the peer had applied when it read the rows. 0: no Raft.
+    pub applied_index: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +125,10 @@ pub struct WalSyncRequest {
 pub struct WalSyncResponse {
     pub entries: Vec<WalSyncEntry>,
     pub last_seq: u64,
+    /// The Raft index the peer had applied just after it read the entries; 0
+    /// from one that does not say.
+    #[serde(default)]
+    pub applied_index: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

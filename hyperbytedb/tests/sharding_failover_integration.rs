@@ -81,7 +81,6 @@ async fn primary_failover_updates_shard_map_after_unhealthy_timeout() {
             sink.clone(),
             wal.clone(),
             Some((shard_map.clone(), location_cache.clone())),
-            None,
         )
         .await
         .unwrap();
@@ -223,7 +222,6 @@ async fn a_stale_epoch_heartbeat_from_a_region_peer_is_still_recorded() {
                 Arc::new(RocksDbShardMap::open(&raft_meta, true).unwrap()),
                 Arc::new(ShardLocationCache::new()),
             )),
-            None,
         )
         .await
         .unwrap();

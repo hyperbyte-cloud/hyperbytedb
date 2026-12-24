@@ -20,7 +20,6 @@ use rocksdb::{
 
 use crate::application::materialized_view_service::MaterializedViewService;
 use crate::application::schema_mutation_apply::{self, SchemaMutationDeps};
-use crate::application::shard_routing::ShardRoutingContext;
 use crate::domain::cluster::membership::{NodeInfo, NodeState, SharedMembership};
 use crate::domain::cluster::types::MutationRequest;
 use crate::domain::sharding::ShardLocationCache;
@@ -160,7 +159,6 @@ pub struct RaftStore {
     wal: Option<Arc<dyn WalPort>>,
     shard_map: Option<Arc<dyn ShardMapPort>>,
     shard_location_cache: Option<Arc<ShardLocationCache>>,
-    shard_routing: Option<Arc<ShardRoutingContext>>,
     runtime_settings: Option<Arc<crate::application::runtime_settings::RuntimeSettings>>,
     dropped: DroppedDatabases,
 }
@@ -246,7 +244,6 @@ impl RaftStore {
             wal: None,
             shard_map: None,
             shard_location_cache: None,
-            shard_routing: None,
             runtime_settings: None,
             dropped: DroppedDatabases::default(),
         })
@@ -276,6 +273,7 @@ impl RaftStore {
     pub fn with_dropped_databases(mut self, dropped: DroppedDatabases) -> Self {
         dropped.replace(&self.sm.dropped_databases);
         dropped.replace_measurements(&self.sm.dropped_measurements);
+        dropped.replace_deletes(&self.sm.recorded_deletes);
         self.dropped = dropped;
         self
     }
@@ -404,11 +402,6 @@ impl RaftStore {
         settings: Arc<crate::application::runtime_settings::RuntimeSettings>,
     ) -> Self {
         self.runtime_settings = Some(settings);
-        self
-    }
-
-    pub fn with_shard_routing(mut self, shard_routing: Arc<ShardRoutingContext>) -> Self {
-        self.shard_routing = Some(shard_routing);
         self
     }
 
@@ -607,7 +600,6 @@ impl RaftStorage<TypeConfig> for RaftStore {
             wal: self.wal.clone(),
             shard_map: self.shard_map.clone(),
             shard_location_cache: self.shard_location_cache.clone(),
-            shard_routing: self.shard_routing.clone(),
             runtime_settings: self.runtime_settings.clone(),
             dropped: self.dropped.clone(),
         }
@@ -753,7 +745,22 @@ impl RaftStorage<TypeConfig> for RaftStore {
                         self.dropped
                             .record_measurement(database, rp, name, entry.log_id.index);
                     }
+                    // Before the rows go: a late write that arrives while
+                    // they do is refused, and one stored already goes too.
+                    if let ClusterRequest::SchemaMutation(mutation) = req
+                        && let Some(delete) = recorded_delete(mutation, entry.log_id.index)
+                    {
+                        super::state_machine::record_delete(&mut self.sm.recorded_deletes, delete);
+                        self.dropped.replace_deletes(&self.sm.recorded_deletes);
+                    }
+                    let removes_rows = matches!(req, ClusterRequest::SchemaMutation(m)
+                        if removes_rows(m));
+                    let gate = match removes_rows {
+                        true => Some(self.dropped.row_gate().await),
+                        false => None,
+                    };
                     let resp = self.apply_request(req.clone()).await;
+                    drop(gate);
                     responses.push(resp);
                 }
                 EntryPayload::Membership(mem) => {
@@ -801,7 +808,6 @@ impl RaftStorage<TypeConfig> for RaftStore {
             wal: self.wal.clone(),
             shard_map: self.shard_map.clone(),
             shard_location_cache: self.shard_location_cache.clone(),
-            shard_routing: self.shard_routing.clone(),
             runtime_settings: self.runtime_settings.clone(),
             dropped: self.dropped.clone(),
         }
@@ -879,6 +885,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
         self.dropped.replace(&self.sm.dropped_databases);
         self.dropped
             .replace_measurements(&self.sm.dropped_measurements);
+        self.dropped.replace_deletes(&self.sm.recorded_deletes);
         self.last_purged_log_id = meta.last_log_id;
 
         // Writer precedence: a snapshot carries the LEADER'S membership view.
@@ -928,6 +935,56 @@ impl RaftStorage<TypeConfig> for RaftStore {
             }
         }
     }
+}
+
+/// Whether applying `mutation` removes stored rows.
+fn removes_rows(mutation: &MutationRequest) -> bool {
+    matches!(
+        mutation,
+        MutationRequest::DropDatabase(_)
+            | MutationRequest::DropRetentionPolicy { .. }
+            | MutationRequest::DropMeasurement { .. }
+            | MutationRequest::Delete { .. }
+            | MutationRequest::DropSeries { .. }
+    )
+}
+
+/// What to remember of a `DELETE` or `DROP SERIES` applied at `index`.
+fn recorded_delete(
+    mutation: &MutationRequest,
+    index: u64,
+) -> Option<super::state_machine::RecordedDelete> {
+    let (database, rp, measurement, predicate_sql, condition) = match mutation {
+        MutationRequest::Delete {
+            database,
+            rp,
+            measurement,
+            predicate_sql,
+            condition,
+        } => (
+            database,
+            rp,
+            Some(measurement.clone()),
+            predicate_sql,
+            condition,
+        ),
+        MutationRequest::DropSeries {
+            database,
+            rp,
+            measurement,
+            predicate_sql,
+            condition,
+        } => (database, rp, measurement.clone(), predicate_sql, condition),
+        _ => return None,
+    };
+    Some(super::state_machine::RecordedDelete {
+        index,
+        database: database.clone(),
+        rp: rp.clone(),
+        measurement,
+        predicate_sql: predicate_sql.clone(),
+        condition: condition.clone()?,
+    })
 }
 
 impl RaftStore {
@@ -1036,7 +1093,6 @@ impl RaftStore {
                             mv_service: self.mv_service.as_deref(),
                             points_sink: self.points_sink.as_ref(),
                             wal: self.wal.as_ref(),
-                            shard_routing: self.shard_routing.as_ref(),
                             runtime_settings: self.runtime_settings.as_deref(),
                         },
                         *mutation,
@@ -1269,6 +1325,7 @@ mod tests {
             cluster_membership: ClusterMembership::new(),
             dropped_databases: Default::default(),
             dropped_measurements: Default::default(),
+            recorded_deletes: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1311,6 +1368,7 @@ mod tests {
             cluster_membership: app_mem,
             dropped_databases: Default::default(),
             dropped_measurements: Default::default(),
+            recorded_deletes: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1435,6 +1493,7 @@ mod tests {
             cluster_membership: app_mem,
             dropped_databases: Default::default(),
             dropped_measurements: Default::default(),
+            recorded_deletes: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
@@ -1464,6 +1523,7 @@ mod tests {
             cluster_membership: ClusterMembership::new(),
             dropped_databases: Default::default(),
             dropped_measurements: Default::default(),
+            recorded_deletes: Default::default(),
         };
         seed_state_machine(&raft_dir, &sm);
 
