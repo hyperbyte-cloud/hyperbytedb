@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WAL format.** Columnar writes are stored as `HBWC` entries, which earlier
   releases cannot read: before rolling a node back, let it flush its WAL.
+- **Adding nodes.** A new node copies its rows from an upgraded peer: upgrade
+  the cluster before scaling it up. Nodes added by an earlier release are not
+  repaired; replace their volumes, one at a time, to have them copied.
 
 ### Fixed
 
@@ -22,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   200 with the unflushed rows still to come.
 - A write taken before a `DELETE` or `DROP SERIES` that reaches a replica after
   it no longer brings the deleted rows back there.
+- Without sharding, a node added to a cluster, or back on an empty volume,
+  copies the rows its peers store. It got only what their WALs still held and
+  reported itself in sync without anything flushed before it came.
 - With sharding, a node that applies a `DELETE` late, such as a new node
   replaying the Raft log, no longer repeats it on the other nodes, where it
   removed rows written since.

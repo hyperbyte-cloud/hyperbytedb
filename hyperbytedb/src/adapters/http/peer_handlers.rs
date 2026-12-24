@@ -712,7 +712,10 @@ pub async fn handle_sync_manifest(State(state): State<Arc<AppState>>) -> impl In
     )
     .await
     {
-        Ok(manifest) => (StatusCode::OK, Json(serde_json::json!(manifest))),
+        Ok(mut manifest) => {
+            manifest.rows_copy_pending = state.rows_copy.is_pending();
+            (StatusCode::OK, Json(serde_json::json!(manifest)))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -855,6 +858,64 @@ pub async fn handle_sync_wal(
             Json(serde_json::json!({"error": e.to_string()})),
         ),
     }
+}
+
+/// Times a page of rows is read again because Raft moved meanwhile.
+const ROWS_READ_ATTEMPTS: usize = 10;
+
+/// `POST /internal/sync/rows`: a page of this node's stored rows, for a node
+/// that has none (see [`crate::application::cluster::rows_copy`]).
+pub async fn handle_sync_rows(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::domain::cluster::sync::RowsRequest>,
+) -> impl IntoResponse {
+    let unavailable = |error: &str| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": error })),
+        )
+    };
+    if state.rows_copy.is_pending() {
+        return unavailable("this node is still copying its own rows");
+    }
+    let applied = || {
+        state
+            .raft
+            .as_ref()
+            .and_then(|r| r.metrics().borrow().last_applied)
+            .map_or(0, |id| id.index)
+    };
+    // The page must reflect exactly one index. Taken before the read, a write
+    // that followed a delete applied meanwhile would look older than it, and
+    // the peer would leave it out; taken after, a row that delete removed
+    // here would look newer than it, and the peer would keep it.
+    for _ in 0..ROWS_READ_ATTEMPTS {
+        let applied_index = applied();
+        let page = crate::application::shard_transfer::export_rows_page(
+            state.query_port.as_ref(),
+            state.metadata.as_ref(),
+            &req,
+        )
+        .await;
+        match page {
+            Ok((body, next)) if applied() == applied_index => {
+                let resp = crate::domain::cluster::sync::RowsResponse {
+                    body,
+                    next,
+                    applied_index,
+                };
+                return (StatusCode::OK, Json(serde_json::json!(resp)));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                );
+            }
+        }
+    }
+    unavailable("schema changes kept arriving while the rows were read")
 }
 
 /// Execute the full drain procedure (flush WAL, wait for acks, verify, notify leave).
@@ -1071,6 +1132,8 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
     let cluster_auth = state.cluster_auth.clone();
     let runtime_settings = state.runtime_settings.clone();
     let dropped_databases = state.dropped_databases.clone();
+    let rows_copy = state.rows_copy.clone();
+    let raft = state.raft.clone();
 
     let membership_clone = membership.clone();
 
@@ -1109,6 +1172,13 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
         sync_client = sync_client
             .with_runtime_settings(runtime_settings)
             .with_dropped_databases(dropped_databases);
+        if let Some(raft) = raft {
+            sync_client = sync_client.with_applied_through(Arc::new(move |index| {
+                let raft = raft.clone();
+                Box::pin(async move { catch_up::applied_through(&raft, index).await })
+            }));
+        }
+        let owes_rows = !sharded && rows_copy.is_pending();
         // Only a sharded node syncs a shard map. `state.shard_map` is a
         // `DisabledShardMap` otherwise, never `None`: attaching it made a
         // replicated node take the sharded reconnect path, which skips WAL
@@ -1138,7 +1208,13 @@ pub async fn handle_sync_trigger(State(state): State<Arc<AppState>>) -> impl Int
             m.get_node(node_id)
                 .is_some_and(|n| n.state == NodeState::Active && !n.needs_sync)
         };
-        let result = if !has_data && wal_seq == 0 && !synced_before {
+        let result = if owes_rows {
+            tracing::info!("sync trigger: node without its peers' rows, copying them");
+            sync_client
+                .copy_rows_from_peers(&rows_copy)
+                .await
+                .map(|()| true)
+        } else if !has_data && wal_seq == 0 && !synced_before {
             tracing::info!("sync trigger: new node, running join_and_sync");
             {
                 let mut m = membership_clone.write().await;

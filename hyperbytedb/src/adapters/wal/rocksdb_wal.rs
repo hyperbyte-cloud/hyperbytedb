@@ -791,6 +791,11 @@ impl WalPort for RocksDbWal {
         Ok(self.seq.load(Ordering::Relaxed))
     }
 
+    fn skip_to(&self, sequence: u64) {
+        self.seq
+            .fetch_max(sequence.saturating_sub(1), Ordering::Relaxed);
+    }
+
     fn flushed_through(&self) -> u64 {
         self.flushed_through.load(Ordering::Acquire)
     }

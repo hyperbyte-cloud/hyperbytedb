@@ -26,6 +26,8 @@ pub struct ClusterBootstrap {
     /// Set by [`Self::start_raft`] when this node came back with an empty
     /// Raft store; see [`crate::application::cluster::lost_raft_state`].
     pub lost_raft_state: crate::application::cluster::lost_raft_state::LostRaftState,
+    /// Set by [`Self::run_startup_sync`] when this node starts without data.
+    pub rows_copy: crate::application::cluster::rows_copy::RowsCopy,
 }
 
 impl ClusterBootstrap {
@@ -106,6 +108,7 @@ impl ClusterBootstrap {
             runtime_settings,
             dropped_databases: Default::default(),
             lost_raft_state: Default::default(),
+            rows_copy: crate::application::cluster::rows_copy::RowsCopy::open(&config.raft_dir),
         })
     }
 
@@ -146,6 +149,7 @@ impl ClusterBootstrap {
         sync_client = sync_client
             .with_runtime_settings(self.runtime_settings.clone())
             .with_dropped_databases(self.dropped_databases.clone());
+        let sharded = shard_map.is_some();
         if let Some(map) = shard_map {
             sync_client = sync_client.with_shard_map(map);
         }
@@ -156,6 +160,16 @@ impl ClusterBootstrap {
 
         const MAX_RETRIES: u32 = 5;
         let is_new_node = !has_data && wal_seq == 0;
+        // Bootstrap node (id 1) starts empty by design and is the source of
+        // truth, unless it formed the cluster before: then its volume was
+        // replaced and its peers hold what it lost.
+        let lacks_cluster_data =
+            is_new_node && (config.node_id != 1 || cluster_already_bootstrapped(&config.raft_dir));
+        // With sharding a node gets rows when it is given regions.
+        if lacks_cluster_data && !sharded {
+            self.rows_copy.owe()?;
+        }
+        let owes_rows = !sharded && self.rows_copy.is_pending();
 
         // When the cluster is operator-driven, this node may start up with no
         // knowledge of any peers — neither in static config nor in shared
@@ -172,13 +186,7 @@ impl ClusterBootstrap {
         if self.peer_addrs.is_empty() && known_peer_count == 0 {
             let mut m = self.membership.write().await;
             m.set_state(config.node_id, NodeState::Active);
-            // Only flag for re-sync if we have nothing to lose — bootstrap
-            // node (id 1) starts empty by design and is the source of truth,
-            // unless it formed the cluster before: then its volume was
-            // replaced and its peers hold what it lost.
-            if is_new_node
-                && (config.node_id != 1 || cluster_already_bootstrapped(&config.raft_dir))
-            {
+            if lacks_cluster_data || owes_rows {
                 m.set_needs_sync(config.node_id, true);
             }
             metrics::gauge!("hyperbytedb_cluster_node_state").set(1.0);
@@ -247,6 +255,11 @@ impl ClusterBootstrap {
             let mut m = self.membership.write().await;
             if sync_succeeded {
                 m.set_state(config.node_id, NodeState::Active);
+                // The copy needs Raft, which starts after this: the leader
+                // triggers it.
+                if owes_rows {
+                    m.set_needs_sync(config.node_id, true);
+                }
                 metrics::gauge!("hyperbytedb_cluster_node_state").set(1.0);
                 tracing::info!("startup phase: sync complete, node is Active");
             } else {

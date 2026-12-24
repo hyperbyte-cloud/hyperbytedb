@@ -308,6 +308,10 @@ impl WalPort for BatchingWal {
         self.inner.last_sequence().await
     }
 
+    fn skip_to(&self, sequence: u64) {
+        self.inner.skip_to(sequence);
+    }
+
     fn flushed_through(&self) -> u64 {
         self.inner.flushed_through()
     }

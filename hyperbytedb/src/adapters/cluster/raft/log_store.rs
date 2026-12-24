@@ -753,7 +753,14 @@ impl RaftStorage<TypeConfig> for RaftStore {
                         super::state_machine::record_delete(&mut self.sm.recorded_deletes, delete);
                         self.dropped.replace_deletes(&self.sm.recorded_deletes);
                     }
+                    let removes_rows = matches!(req, ClusterRequest::SchemaMutation(m)
+                        if removes_rows(m));
+                    let gate = match removes_rows {
+                        true => Some(self.dropped.row_gate().await),
+                        false => None,
+                    };
                     let resp = self.apply_request(req.clone()).await;
+                    drop(gate);
                     responses.push(resp);
                 }
                 EntryPayload::Membership(mem) => {
@@ -928,6 +935,18 @@ impl RaftStorage<TypeConfig> for RaftStore {
             }
         }
     }
+}
+
+/// Whether applying `mutation` removes stored rows.
+fn removes_rows(mutation: &MutationRequest) -> bool {
+    matches!(
+        mutation,
+        MutationRequest::DropDatabase(_)
+            | MutationRequest::DropRetentionPolicy { .. }
+            | MutationRequest::DropMeasurement { .. }
+            | MutationRequest::Delete { .. }
+            | MutationRequest::DropSeries { .. }
+    )
 }
 
 /// What to remember of a `DELETE` or `DROP SERIES` applied at `index`.

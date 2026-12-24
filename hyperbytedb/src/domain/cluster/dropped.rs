@@ -78,6 +78,7 @@ pub struct DroppedDatabases(
     std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<String, u64>>>,
     std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<String, u64>>>,
     std::sync::Arc<std::sync::RwLock<Vec<RecordedDelete>>>,
+    std::sync::Arc<tokio::sync::Mutex<()>>,
 );
 
 impl DroppedDatabases {
@@ -116,6 +117,18 @@ impl DroppedDatabases {
         }
     }
 
+    /// [`Self::remove_deleted`] for one point.
+    #[must_use]
+    pub fn is_deleted(&self, database: &str, rp: &str, point: &Point, applied_index: u64) -> bool {
+        applied_index != 0
+            && self
+                .2
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|d| d.index > applied_index && d.is_on(database, rp) && d.covers(point))
+    }
+
     /// Remove from this node's own WAL `entries` the points a delete has
     /// removed here since: `markers` say up to which entry each one did. A
     /// peer that catches up from the entries would bring them back.
@@ -135,6 +148,15 @@ impl DroppedDatabases {
                 }
             }
         }
+    }
+
+    /// Held by a drop or delete while it removes rows, after it is recorded
+    /// here, and by a copy of a peer's stored rows from its check against
+    /// what is recorded until they are stored. Those rows skip the WAL, whose
+    /// flush a delete waits for: without this one could remove its rows
+    /// between the check and the insert.
+    pub async fn row_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.3.clone().lock_owned().await
     }
 
     pub fn record(&self, database: &str, index: u64) {

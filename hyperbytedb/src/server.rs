@@ -229,6 +229,7 @@ pub async fn run_node(
     if let Some(c) = &cluster {
         app_state.dropped_databases = c.dropped_databases.clone();
         app_state.lost_raft_state = c.lost_raft_state.clone();
+        app_state.rows_copy = c.rows_copy.clone();
     }
 
     // After the startup sync: the schemas it stored came from the peers.

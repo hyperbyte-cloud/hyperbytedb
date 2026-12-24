@@ -104,6 +104,9 @@ pub trait WalPort: Send + Sync {
     async fn truncate_before(&self, sequence: u64) -> Result<(), HyperbytedbError>;
     async fn last_sequence(&self) -> Result<u64, HyperbytedbError>;
 
+    /// Have the next entry appended take at least sequence `sequence`.
+    fn skip_to(&self, _sequence: u64) {}
+
     /// Highest sequence whose entries are all in the local store, as the flush
     /// last recorded it. 0 means unknown (nothing flushed since start), and a
     /// reader must then treat every entry as possibly unflushed.

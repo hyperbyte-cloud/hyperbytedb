@@ -118,6 +118,7 @@ The following apply when the corresponding features are compiled in and enabled.
 | `/internal/sync/manifest` | GET | Sync manifest (metadata + WAL tail summary) |
 | `/internal/sync/metadata` | GET | Metadata snapshot for startup/reconnect sync |
 | `/internal/sync/wal` | GET | WAL entries for catch-up |
+| `/internal/sync/rows` | POST | A page of stored rows, for a node that starts empty |
 | `/internal/sync/trigger` | POST | Trigger reconnect sync on a peer |
 
 **Raft (when Raft is enabled)**
