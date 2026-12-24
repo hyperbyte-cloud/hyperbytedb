@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB documentation: an open-source time-series database in Rust that speaks the InfluxDB v1 API, with sharding and replication built in."
+---
+
 <div align="center" markdown="0">
 <img src="img/hyperbyte-db.png" alt="HyperbyteDB">
 </div>

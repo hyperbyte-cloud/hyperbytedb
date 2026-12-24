@@ -1,3 +1,7 @@
+---
+description: "Size HyperbyteDB: CPU and RAM for query load, disk for write throughput and retention, WAL and MergeTree storage, memory, and cluster sizing."
+---
+
 # Resource Sizing Guide
 
 Guidelines for provisioning CPU, memory, disk, and cluster topology for HyperbyteDB workloads.

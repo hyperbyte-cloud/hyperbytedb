@@ -1,3 +1,7 @@
+---
+description: "The seams that let the hyperbytedb-sim deterministic simulation rig run real HyperbyteDB nodes under madsim, at no cost to production builds."
+---
+
 # DST seams
 
 The deterministic simulation testing rig (`hyperbytedb-sim`) builds

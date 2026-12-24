@@ -1,3 +1,7 @@
+---
+description: "Troubleshoot HyperbyteDB: startup failures, empty query results, timeouts, cardinality limits, field type conflicts, and cluster replication issues."
+---
+
 # Troubleshooting
 
 Common problems and their solutions when running HyperbyteDB.

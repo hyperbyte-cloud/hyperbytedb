@@ -1,3 +1,7 @@
+---
+description: "How HyperbyteDB stores data in chDB ReplacingMergeTree tables, and why there is no compaction service: chDB merges parts in the background."
+---
+
 # Deep Dive: Compaction
 
 HyperbyteDB stores time-series data in embedded chDB `ReplacingMergeTree` tables. Background part merges and consolidation are handled by ClickHouse/chDB internally.

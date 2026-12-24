@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB internals for engineers working on the code: core modules, key design decisions, replication design, and extension points."
+---
+
 # Internals
 
 Technical deep dives into the HyperbyteDB implementation for engineers working on the codebase.

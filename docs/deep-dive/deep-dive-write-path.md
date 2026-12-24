@@ -1,3 +1,7 @@
+---
+description: "The HyperbyteDB write path from HTTP request to durable storage: line protocol parsing, the RocksDB WAL, replication, and flush to chDB MergeTree."
+---
+
 # Deep Dive: Write Path
 
 This document traces the HyperbyteDB write path from HTTP request to durable storage in embedded chDB MergeTree tables. It covers line protocol ingestion, WAL durability, the background flush pipeline, native table writes, and cluster replication.

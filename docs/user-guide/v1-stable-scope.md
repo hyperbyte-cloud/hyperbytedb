@@ -1,3 +1,7 @@
+---
+description: "What HyperbyteDB supports for its stable release: supported topologies, the availability model, what we commit to fixing, and the semver policy."
+---
+
 # V1 Stable Scope & Policy
 
 ## Supported Topologies

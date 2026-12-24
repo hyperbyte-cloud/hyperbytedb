@@ -1,3 +1,7 @@
+---
+description: "Common HyperbyteDB workflows: migrating from InfluxDB 1.x, Telegraf and Grafana setup, monitoring, backups, and downsampling."
+---
+
 # Common workflows
 
 Migration from InfluxDB 1.x, Telegraf and Grafana integration, monitoring, backups, and downsampling.
@@ -43,7 +47,7 @@ HyperbyteDB accepts the same line protocol format as InfluxDB 1.x; no separate m
 | Storage format | Embedded chDB MergeTree tables instead of TSM shards |
 | `fill(previous/linear)` | Implemented via ClickHouse `INTERPOLATE`; may differ at series boundaries |
 | `SELECT INTO` with regex | Not supported; use explicit measurement names |
-| Permissions | Admin vs non-admin only; no per-database GRANT/REVOKE |
+| Permissions | As in InfluxDB v1: admin users, plus per-database `GRANT`/`REVOKE` of `READ`, `WRITE` or `ALL`. Users and grants are not part of a data export; recreate them |
 | Subscriptions | Not supported |
 
 ---

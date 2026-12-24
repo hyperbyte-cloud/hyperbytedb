@@ -1,3 +1,7 @@
+---
+description: "How HyperbyteDB is tested: unit and integration tests, the InfluxDB compatibility suite, cluster tests, and Criterion benchmarks."
+---
+
 # Testing
 
 HyperbyteDB uses unit tests, integration tests, a compatibility suite, cluster tests, and Criterion benchmarks.

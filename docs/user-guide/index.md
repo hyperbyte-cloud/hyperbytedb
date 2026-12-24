@@ -1,3 +1,7 @@
+---
+description: "The HyperbyteDB user guide: install, configure and operate an InfluxDB v1-compatible time-series database, on one node or a sharded cluster."
+---
+
 # User Guide
 
 This guide covers deploying, configuring, and operating HyperbyteDB. You do not need to read the source code.

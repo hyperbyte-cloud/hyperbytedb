@@ -1,3 +1,7 @@
+---
+description: "Configure HyperbyteDB: config.toml and HYPERBYTEDB__ environment variables, every setting with its default, and runtime SET commands."
+---
+
 # Configuration Reference
 
 HyperbyteDB loads configuration in this order (later sources override earlier):

@@ -1,3 +1,7 @@
+---
+description: "Rate limiting in HyperbyteDB: separate token buckets for /write and /query, configuration in TOML, env vars or the operator, and handling 429s."
+---
+
 # Rate Limiting
 
 HyperbyteDB can limit how many HTTP requests each client-facing data endpoint accepts per second. Rate limiting protects the server from ingest or query storms without requiring authentication.

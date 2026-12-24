@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB 0.9.3-beta, a correctness and security release: acknowledged writes kept through rolling restarts, plus TOP, BOTTOM and SAMPLE."
+---
+
 # HyperbyteDB 0.9.3-beta
 
 A correctness and security release. Upgrade from any 0.9.x as soon as you

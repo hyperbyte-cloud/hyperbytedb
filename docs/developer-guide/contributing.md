@@ -1,3 +1,7 @@
+---
+description: "How to contribute to HyperbyteDB: what to check before opening a pull request, code review, commit conventions, dependencies, and getting help."
+---
+
 # Contributing
 
 How to contribute to HyperbyteDB.

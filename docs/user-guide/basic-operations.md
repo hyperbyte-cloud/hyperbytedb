@@ -1,3 +1,7 @@
+---
+description: "Basic HyperbyteDB operations: create databases and retention policies, write line protocol to /write, and query with InfluxQL on /query."
+---
+
 # Basic operations
 
 Create databases, ingest line protocol data, and query with TimeseriesQL.

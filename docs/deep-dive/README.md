@@ -1,3 +1,7 @@
+---
+description: "Deep dives into HyperbyteDB subsystems (clustering, write path, read path, compaction and self-repair) with pointers to the source files."
+---
+
 # Deep dives
 
 Subsystem walkthroughs with pointers to source files. When a deep dive disagrees with the code, trust `src/`.

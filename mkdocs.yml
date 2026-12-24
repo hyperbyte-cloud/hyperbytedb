@@ -7,6 +7,9 @@ edit_uri: edit/main/docs/
 
 theme:
   name: material
+  custom_dir: docs-overrides
+  # System fonts: no request to Google Fonts from readers' browsers.
+  font: false
   logo: img/logo.png
   palette:
     - scheme: slate

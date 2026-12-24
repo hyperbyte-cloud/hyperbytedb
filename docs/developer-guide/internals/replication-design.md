@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB's replication design: the wire format, per-node async and sync_quorum modes, hinted handoff, WAL truncation, flow control, and cluster sync."
+---
+
 # Replication design and migration path
 
 Aligned with `src/domain/cluster/replication_wire.rs`, `src/config.rs` (`[cluster.replication]`), `src/adapters/cluster/peer_client.rs`, and `src/adapters/http/peer_handlers.rs` (`/internal/replicate`, `/internal/replicate-mutation`).

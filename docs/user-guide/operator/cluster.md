@@ -1,3 +1,7 @@
+---
+description: "The HyperbytedbCluster custom resource: every field for deploying HyperbyteDB on Kubernetes, with examples for single-node and sharded clusters."
+---
+
 # HyperbytedbCluster
 
 The `HyperbytedbCluster` custom resource declares a HyperbyteDB database deployment. The operator reconciles this into a StatefulSet, headless Service, client Service, PVCs, ConfigMaps, and optional monitoring resources.

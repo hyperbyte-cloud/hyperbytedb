@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB 0.9.4-beta: a fix for quiet nodes that needed many times their usual memory to restart after a few days of uptime."
+---
+
 # HyperbyteDB 0.9.4-beta
 
 One fix, for nodes with little write traffic: they could need many times

@@ -1,3 +1,7 @@
+---
+description: "The HyperbyteDB query path from HTTP request to InfluxDB-compatible JSON: the query handler, TimeseriesQL parser, dispatch, and SELECT execution."
+---
+
 # Deep Dive: Read Path
 
 This document traces the HyperbyteDB query path from HTTP request to InfluxDB-compatible JSON response. It covers TimeseriesQL parsing, ClickHouse SQL translation against native MergeTree tables, chDB execution, tombstone filtering, and result formatting.

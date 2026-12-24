@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+
+# HyperbyteDB documentation. Product overview for answer engines:
+# https://docs.hyperbyte.cloud/llms.txt and https://hyperbyte.cloud/llms.txt
+
+Sitemap: https://docs.hyperbyte.cloud/sitemap.xml

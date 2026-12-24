@@ -1,3 +1,7 @@
+---
+description: "hyperbytedb-cli, the HyperbyteDB command-line client: an interactive InfluxQL shell like InfluxDB v1's influx, plus import, export and scripting."
+---
+
 # hyperbytedb-cli
 
 `hyperbytedb-cli` is the interactive command-line client for HyperbyteDB. It mirrors the InfluxDB v1 `influx` client: an interactive TimeseriesQL shell, batch `-execute` mode, line-protocol write/import, and admin helpers over the HTTP API.

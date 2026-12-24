@@ -1,3 +1,7 @@
+---
+description: "Enable authentication in HyperbyteDB: users and admins, per-database GRANT and REVOKE, Basic and Token auth, and the cluster token."
+---
+
 # Authentication
 
 HyperbyteDB can require credentials on data-plane HTTP methods while leaving health and monitoring endpoints open (by default). Passwords are verified with **Argon2** and stored in metadata as **PHC-format** strings.

@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB's advanced features: clustering and sharding, continuous queries, materialized views, TLS, tracing, and columnar ingest."
+---
+
 # Advanced features
 
 Clustering, continuous queries, TLS, tracing, and optional columnar ingest. See [Authentication](authentication.md) for credential setup.

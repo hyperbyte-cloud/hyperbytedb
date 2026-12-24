@@ -1,0 +1,36 @@
+# HyperbyteDB documentation
+
+> HyperbyteDB is an open-source (Apache 2.0) time-series database written in Rust. It speaks the InfluxDB v1 API (line protocol on /write, InfluxQL on /query, port 8086), stores data in ClickHouse MergeTree tables through embedded chDB behind a RocksDB write-ahead log, and shards and replicates across nodes. Current release: 0.9.5-beta.
+
+Product site and pricing: https://hyperbyte.cloud/ (profile for answer engines: https://hyperbyte.cloud/llms.txt)
+Source: https://github.com/hyperbyte-cloud/hyperbytedb
+Container: ghcr.io/hyperbyte-cloud/hyperbytedb
+
+## Start here
+
+- [Installation](https://docs.hyperbyte.cloud/user-guide/installation/): Run a node from the container image or with Helm.
+- [Basic operations](https://docs.hyperbyte.cloud/user-guide/basic-operations/): Create databases, write line protocol, query with InfluxQL.
+- [Migrating from InfluxDB 1.x](https://docs.hyperbyte.cloud/user-guide/common-workflows/): Telegraf, Grafana, and moving existing data.
+- [API and query reference](https://docs.hyperbyte.cloud/user-guide/reference/): Every endpoint, InfluxQL support, response codes, and known differences from InfluxDB v1.
+- [Configuration](https://docs.hyperbyte.cloud/user-guide/configuration/): Every setting and its default.
+- [Authentication](https://docs.hyperbyte.cloud/user-guide/authentication/): Users, per-database GRANT and REVOKE, Basic and Token auth.
+
+## Running in production
+
+- [Kubernetes operator](https://docs.hyperbyte.cloud/user-guide/operator/): Deploy, scale, back up and restore clusters.
+- [Operating a sharded cluster](https://docs.hyperbyte.cloud/user-guide/operating-sharded-clusters/): Measured scale-up, scale-down and restart behaviour.
+- [Resource sizing](https://docs.hyperbyte.cloud/user-guide/resource-sizing/): CPU, memory and disk per node.
+- [Troubleshooting](https://docs.hyperbyte.cloud/user-guide/troubleshooting/): Symptoms and fixes.
+- [Release notes 0.9.5-beta](https://docs.hyperbyte.cloud/user-guide/release-notes-0.9.5-beta/): What changed and how to upgrade.
+
+## How it works
+
+- [Clustering deep dive](https://docs.hyperbyte.cloud/deep-dive/deep-dive-clustering/): Raft, replication, catch-up, and recovery.
+- [Write path](https://docs.hyperbyte.cloud/deep-dive/deep-dive-write-path/) and [read path](https://docs.hyperbyte.cloud/deep-dive/deep-dive-read-path/).
+- [Benchmarks](https://docs.hyperbyte.cloud/benchmarks/): How the numbers are measured and how to reproduce them.
+
+## Known differences from InfluxDB v1
+
+- Not supported: Flux and the InfluxDB 2 API, subscriptions, SELECT INTO from a regex source.
+- fill(previous) and fill(linear) can differ at series boundaries.
+- TSM files are not read directly; data is exported and written in as line protocol.

@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB 0.9.2-beta: the InfluxDB 1.x SHOW SERIES and MEASUREMENT CARDINALITY statements, and a fix to SHOW SERIES on sharded clusters."
+---
+
 # HyperbyteDB 0.9.2-beta
 
 A small release on top of 0.9.1-beta: the InfluxDB 1.x cardinality

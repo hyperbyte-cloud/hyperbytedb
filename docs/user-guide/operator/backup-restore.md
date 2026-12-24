@@ -1,3 +1,7 @@
+---
+description: "Back up and restore HyperbyteDB on Kubernetes with the HyperbytedbBackup and HyperbytedbRestore resources and S3-compatible storage."
+---
+
 # Backup & Restore
 
 The operator provides two custom resources for data protection: `HyperbytedbBackup` for creating backups and `HyperbytedbRestore` for restoring from them. Both target S3-compatible storage.

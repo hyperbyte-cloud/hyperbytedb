@@ -1,3 +1,7 @@
+---
+description: "Coding standards for HyperbyteDB: error handling with thiserror, async rules, layering, lints, and the patterns reviewers expect."
+---
+
 # Coding Standards
 
 Conventions, patterns, and rules for writing code in the HyperbyteDB codebase.

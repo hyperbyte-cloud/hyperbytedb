@@ -1,3 +1,7 @@
+---
+description: "How HyperbyteDB clusters work: node states, bootstrap, Raft for schema and membership, replication, catch-up, and nodes that return on empty volumes."
+---
+
 # Deep Dive: Clustering
 
 This document describes HyperbyteDB's clustering subsystem: node state machine, cluster bootstrap, startup and reconnect sync, Raft consensus for schema mutations, write replication, the replication log, and graceful drain.

@@ -1,3 +1,7 @@
+---
+description: "HyperbyteDB's Criterion benchmark suites for ingest, flush and queries: what each measures, how to run them, and how to compare results fairly."
+---
+
 # Benchmarks
 
 HyperbyteDB ships four **default** Criterion benchmark suites, plus one for the proxy:
