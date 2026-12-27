@@ -328,6 +328,66 @@ pub struct RocksDbMetadata {
     schema_listener: std::sync::OnceLock<Arc<dyn crate::ports::metadata::SchemaChangeListener>>,
 }
 
+/// Delete all but one copy of each tombstone predicate per measurement,
+/// keeping the smallest key. Releases up to 0.9.4 stored a peer's whole
+/// tombstone list again, under fresh ids, on every metadata resync, so a
+/// cluster that restarted often holds thousands of copies; each is spliced
+/// into every query on its measurement. Keeping the smallest id means nodes
+/// that hold the same copies keep the same one.
+fn dedup_tombstones(db: &rocksdb::DB) -> Result<(), HyperbytedbError> {
+    let cf = db
+        .cf_handle(META_CF)
+        .ok_or_else(|| HyperbytedbError::Metadata("metadata column family not found".into()))?;
+    let prefix = b"tombstone:";
+    // (measurement prefix, predicate) -> smallest key holding it.
+    let mut kept: BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>> = BTreeMap::new();
+    let mut batch = rocksdb::WriteBatch::default();
+    let mut removed = 0usize;
+    let iter = db.iterator_cf_opt(
+        &cf,
+        rocksdb::ReadOptions::default(),
+        IteratorMode::From(prefix, rocksdb::Direction::Forward),
+    );
+    for item in iter {
+        let (key, value) = item
+            .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
+        if !key.starts_with(prefix) {
+            break;
+        }
+        // `tombstone:<db>:<rp>:<measurement>:<id>`; the id has no ':'.
+        let Some(split) = key.iter().rposition(|b| *b == b':') else {
+            continue;
+        };
+        let group = (key[..split].to_vec(), value.to_vec());
+        match kept.get_mut(&group) {
+            None => {
+                kept.insert(group, key.to_vec());
+            }
+            Some(first) => {
+                // Keys iterate in order, but a measurement name holding ':'
+                // can interleave groups; compare to be sure.
+                let drop = if key.as_ref() < first.as_slice() {
+                    std::mem::replace(first, key.to_vec())
+                } else {
+                    key.to_vec()
+                };
+                batch.delete_cf(&cf, drop);
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        db.write(batch)
+            .map_err(|e| HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e)))?;
+        tracing::info!(
+            removed,
+            kept = kept.len(),
+            "removed duplicate tombstones left by an earlier release"
+        );
+    }
+    Ok(())
+}
+
 impl RocksDbMetadata {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, HyperbytedbError> {
         // The metadata DB stores measurement schemas, catalog entries,
@@ -401,6 +461,7 @@ impl RocksDbMetadata {
                 HyperbytedbError::Metadata(crate::error::ChainedError::from_error(e))
             })?,
         );
+        dedup_tombstones(&db)?;
 
         Ok(Self {
             db,
@@ -2817,6 +2878,45 @@ mod series_range_tests {
         }
         let all = meta.list_tombstones("db", "autogen", "m").await.unwrap();
         assert_eq!(all, vec![(id, "host = 'a'".to_string())]);
+    }
+
+    /// A node upgraded from a release whose syncs copied tombstones (each
+    /// resync stored the peer's list again under fresh ids) keeps one copy of
+    /// each predicate after it restarts: every copy was spliced into every
+    /// query on the measurement. The smallest id survives, so nodes holding
+    /// the same copies keep the same one.
+    #[tokio::test]
+    async fn reopening_keeps_one_copy_of_each_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        {
+            let meta = RocksDbMetadata::open(dir.path()).unwrap();
+            for _ in 0..3 {
+                ids.push(
+                    meta.store_tombstone("db", "autogen", "m", "host = 'a'")
+                        .await
+                        .unwrap(),
+                );
+            }
+            meta.store_tombstone("db", "autogen", "m", "host = 'b'")
+                .await
+                .unwrap();
+            meta.store_tombstone("db", "autogen", "other", "host = 'a'")
+                .await
+                .unwrap();
+        }
+        let meta = RocksDbMetadata::open(dir.path()).unwrap();
+        let m = meta.list_tombstones("db", "autogen", "m").await.unwrap();
+        let mut preds: Vec<&str> = m.iter().map(|(_, p)| p.as_str()).collect();
+        preds.sort_unstable();
+        assert_eq!(preds, ["host = 'a'", "host = 'b'"]);
+        let kept = m.iter().find(|(_, p)| p == "host = 'a'").unwrap();
+        assert_eq!(&kept.0, ids.iter().min().unwrap());
+        let other = meta
+            .list_tombstones("db", "autogen", "other")
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 1);
     }
 
     /// A tag value already on disk is not new after a restart: rewriting
