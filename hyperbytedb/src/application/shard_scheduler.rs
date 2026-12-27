@@ -3215,7 +3215,6 @@ mod tests {
                 sink.clone(),
                 wal.clone(),
                 Some((shard_map.clone(), location_cache.clone())),
-                None,
             )
             .await
             .unwrap();
@@ -3372,7 +3371,6 @@ mod tests {
                 sink.clone(),
                 wal.clone(),
                 Some((shard_map.clone(), location_cache.clone())),
-                None,
             )
             .await
             .unwrap();
@@ -3511,7 +3509,6 @@ mod tests {
                 sink.clone(),
                 wal.clone(),
                 Some((shard_map.clone(), location_cache.clone())),
-                None,
             )
             .await
             .unwrap();
@@ -3936,7 +3933,6 @@ mod tests {
                     sink.clone(),
                     wal.clone(),
                     Some((shard_map.clone(), location_cache)),
-                    None,
                 )
                 .await
                 .unwrap();
@@ -4482,7 +4478,6 @@ mod tests {
                     sink.clone(),
                     wal.clone(),
                     Some((shard_map.clone(), location_cache)),
-                    None,
                 )
                 .await
                 .unwrap();

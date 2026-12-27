@@ -12,6 +12,7 @@ use std::time::SystemTime;
 /// | HTTP status | body `status` | mapped to        |
 /// |-------------|---------------|------------------|
 /// | 200         | `pass`        | [`Health::Active`]   |
+/// | 200         | `rows_copy_pending: true` | [`Health::Copying`] |
 /// | 503         | `warn`/`drain`| [`Health::Draining`] |
 /// | error/timeout                | [`Health::Down`]     |
 ///
@@ -25,6 +26,7 @@ pub enum Health {
     Active = 1,
     Draining = 2,
     Down = 3,
+    Copying = 4,
 }
 
 impl Health {
@@ -33,6 +35,7 @@ impl Health {
             1 => Health::Active,
             2 => Health::Draining,
             3 => Health::Down,
+            4 => Health::Copying,
             _ => Health::Unknown,
         }
     }
@@ -43,6 +46,7 @@ impl Health {
             Health::Active => "active",
             Health::Draining => "draining",
             Health::Down => "down",
+            Health::Copying => "copying",
         }
     }
 }

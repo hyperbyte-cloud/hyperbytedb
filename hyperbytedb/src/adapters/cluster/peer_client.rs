@@ -2238,4 +2238,16 @@ impl crate::ports::applied_log::AppliedLog for PeerClient {
     ) -> bool {
         PeerClient::measurement_dropped_after(self, database, rp, measurement, applied_index)
     }
+
+    fn remove_deleted(
+        &self,
+        database: &str,
+        rp: &str,
+        points: &mut Vec<crate::domain::point::Point>,
+        applied_index: u64,
+    ) {
+        if let Some(dropped) = self.dropped.get() {
+            dropped.remove_deleted(database, rp, points, applied_index);
+        }
+    }
 }

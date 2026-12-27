@@ -169,11 +169,13 @@ pub struct LocalRows<'a> {
 ///
 /// Rows still in the WAL are flushed first, up to the WAL's last entry when
 /// the delete arrived, so a point written before the delete is removed with
-/// the rest; one written after it is not touched. An empty `predicate`
-/// deletes nothing.
+/// the rest; one written after it is not touched. The flush runs at once, not
+/// at its next interval. An empty `predicate` deletes nothing.
 ///
 /// # Errors
-/// A chDB error from the delete.
+/// A chDB error from the delete, or [`HyperbytedbError::Internal`] when the
+/// flush did not finish within [`DELETE_FLUSH_WAIT`]: the flushed rows are
+/// deleted, the others are still to come, and the delete must be repeated.
 pub async fn delete_rows(
     wal: Option<&dyn crate::ports::wal::WalPort>,
     sink: &dyn crate::ports::points_sink::PointsSinkPort,
@@ -185,10 +187,31 @@ pub async fn delete_rows(
     if predicate.is_empty() || !sink.deletes_rows() {
         return Ok(());
     }
-    if let Some(wal) = wal {
-        wait_for_flush(wal).await?;
+    delete_rows_within(DELETE_FLUSH_WAIT, wal, sink, db, rp, measurement, predicate).await
+}
+
+async fn delete_rows_within(
+    flush_wait: std::time::Duration,
+    wal: Option<&dyn crate::ports::wal::WalPort>,
+    sink: &dyn crate::ports::points_sink::PointsSinkPort,
+    db: &str,
+    rp: &str,
+    measurement: &str,
+    predicate: &str,
+) -> Result<(), HyperbytedbError> {
+    let flushed = match wal {
+        Some(wal) => wait_for_flush(wal, flush_wait).await?,
+        None => true,
+    };
+    delete_flushed_rows(wal, sink, db, rp, measurement, predicate).await?;
+    if flushed {
+        Ok(())
+    } else {
+        Err(HyperbytedbError::Internal(
+            "delete incomplete: points written just before it are not flushed yet; repeat it"
+                .into(),
+        ))
     }
-    delete_flushed_rows(wal, sink, db, rp, measurement, predicate).await
 }
 
 /// [`delete_rows`] without the wait for the flush, for a caller that has
@@ -225,24 +248,166 @@ pub async fn delete_flushed_rows(
     Ok(())
 }
 
-/// Longest wait for the flush service to write the WAL's current entries:
-/// past one flush interval (10 s by default), well inside the query
-/// timeout (30 s by default).
+/// Longest wait for the flush a delete asks for to write the WAL's current
+/// entries: well inside the query timeout (30 s by default).
 pub(crate) const DELETE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-async fn wait_for_flush(wal: &dyn crate::ports::wal::WalPort) -> Result<(), HyperbytedbError> {
+/// Have the WAL's current entries flushed; false when that took longer than
+/// `wait`.
+async fn wait_for_flush(
+    wal: &dyn crate::ports::wal::WalPort,
+    wait: std::time::Duration,
+) -> Result<bool, HyperbytedbError> {
     let target = wal.last_sequence().await?;
-    let deadline = std::time::Instant::now() + DELETE_FLUSH_WAIT;
+    if wal.flushed_through() < target {
+        wal.request_flush();
+    }
+    let deadline = std::time::Instant::now() + wait;
     while wal.flushed_through() < target {
         if std::time::Instant::now() >= deadline {
             tracing::warn!(
                 target,
                 flushed_through = wal.flushed_through(),
-                "delete: WAL not flushed in time; points written just before the delete may remain"
+                "delete: WAL not flushed in time; points written just before the delete remain"
             );
-            break;
+            return Ok(false);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    Ok(())
+    Ok(true)
+}
+
+#[cfg(test)]
+mod delete_rows_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::adapters::wal::rocksdb_wal::RocksDbWal;
+    use crate::application::flush_service::FlushServiceImpl;
+    use crate::domain::point::{FieldValue, Point};
+    use crate::ports::points_sink::{PointsSinkPort, WriteAck};
+    use crate::ports::wal::{WalEntry, WalPort};
+
+    /// Rows held, and what the last delete left: a delete removes them all.
+    #[derive(Default)]
+    struct RowSink {
+        rows: Mutex<usize>,
+        deletes: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PointsSinkPort for RowSink {
+        async fn write_points(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _origins: &[u64],
+            _ingest_seq_base: u64,
+            points: &[Point],
+        ) -> Result<WriteAck, HyperbytedbError> {
+            *self.rows.lock().unwrap() += points.len();
+            Ok(WriteAck {
+                min_time: 0,
+                max_time: 0,
+                row_count: points.len(),
+            })
+        }
+
+        fn deletes_rows(&self) -> bool {
+            true
+        }
+
+        async fn delete_rows(
+            &self,
+            _db: &str,
+            _rp: &str,
+            _measurement: &str,
+            _predicate: &str,
+        ) -> Result<(), HyperbytedbError> {
+            *self.rows.lock().unwrap() = 0;
+            *self.deletes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    async fn wal_with_one_write(dir: &tempfile::TempDir) -> Arc<dyn WalPort> {
+        let wal: Arc<dyn WalPort> = Arc::new(RocksDbWal::open(dir.path()).unwrap());
+        wal.append(WalEntry {
+            database: "db".into(),
+            retention_policy: "autogen".into(),
+            points: vec![Point {
+                measurement: "cpu".into(),
+                tags: Default::default(),
+                fields: [("v".to_string(), FieldValue::Float(1.0))].into(),
+                timestamp: 1,
+                series_id_cache: Default::default(),
+            }],
+            origin_node_id: 0,
+            version: 0,
+        })
+        .await
+        .unwrap();
+        wal
+    }
+
+    /// A DELETE waited at most 15 s for the next flush and then answered 200
+    /// with the unflushed rows still to come (hyperbytedb-sim#1350).
+    #[tokio::test]
+    async fn a_delete_does_not_wait_for_the_flush_interval() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal = wal_with_one_write(&dir).await;
+        let sink = Arc::new(RowSink::default());
+        let flush = Arc::new(FlushServiceImpl::new(wal.clone(), 0, sink.clone()));
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn({
+            let flush = flush.clone();
+            async move {
+                flush
+                    .run(std::time::Duration::from_secs(3600), stopped)
+                    .await
+            }
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            delete_rows(
+                Some(wal.as_ref()),
+                sink.as_ref(),
+                "db",
+                "autogen",
+                "cpu",
+                "1",
+            ),
+        )
+        .await
+        .expect("the delete makes the flush run")
+        .expect("deleted");
+        assert_eq!(wal.flushed_through(), 1);
+        flush.flush().await.unwrap();
+        assert_eq!(*sink.rows.lock().unwrap(), 0);
+        run.abort();
+    }
+
+    /// With no flush (it fails, or does not run) the delete cannot cover the
+    /// rows in the WAL: it removes what is stored and says so.
+    #[tokio::test]
+    async fn a_delete_that_cannot_flush_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal = wal_with_one_write(&dir).await;
+        let sink = RowSink::default();
+        let err = delete_rows_within(
+            std::time::Duration::from_millis(100),
+            Some(wal.as_ref()),
+            &sink,
+            "db",
+            "autogen",
+            "cpu",
+            "1",
+        )
+        .await
+        .expect_err("the unflushed row stays");
+        assert!(err.to_string().contains("not flushed"), "{err}");
+        assert_eq!(*sink.deletes.lock().unwrap(), 1);
+    }
 }

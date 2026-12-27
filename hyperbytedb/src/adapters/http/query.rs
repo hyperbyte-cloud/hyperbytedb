@@ -192,12 +192,34 @@ fn result_to_csv(result: &crate::domain::query_result::QueryResponse) -> String 
     out
 }
 
+/// The answer of a node that lacks part of the cluster's rows. `status: warn`
+/// is what hyperbytedb-proxy retries on another node; `error` is where an
+/// InfluxDB client looks.
+fn copying_rows_response() -> Response {
+    let message = "this node is still copying the cluster's data; query another node";
+    let body = serde_json::json!({ "status": "warn", "error": message });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (axum::http::header::RETRY_AFTER, "5"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 async fn handle_query_impl(
     state: std::sync::Arc<AppState>,
     headers: HeaderMap,
     params: QueryParams,
     caller: Option<&crate::domain::user::StoredUser>,
 ) -> Result<Response, HyperbytedbError> {
+    if super::ping::copying_rows(&state) {
+        counter!("hyperbytedb_queries_refused_copying_total").increment(1);
+        return Ok(copying_rows_response());
+    }
+
     let mut q = params
         .q
         .filter(|s| !s.is_empty())

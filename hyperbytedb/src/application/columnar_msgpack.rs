@@ -2,20 +2,21 @@
 //!
 //! See [docs/benchmarks.md § Columnar MessagePack](../../../../docs/benchmarks.md#columnar-messagepack-write-format-v1).
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::application::ingest_metadata::validate_point_count;
 use crate::application::msgpack_limits::peek_columnar_values_len;
 use crate::domain::column_mapping::tag_col_name_for_columnar;
 use crate::domain::database::Precision;
-use crate::domain::point::{FieldValue, Point};
+use crate::domain::point::Point;
 use crate::error::HyperbytedbError;
 
 /// `Content-Type` for columnar msgpack v1 writes.
 pub const CONTENT_TYPE: &str = "application/vnd.hyperbytedb.columnar-msgpack.v1";
 
-pub use crate::domain::columnar_batch::{ColumnarMsgpackBatch, columnar_timestamps_ns};
+pub use crate::domain::columnar_batch::{
+    ColumnarMsgpackBatch, columnar_batch_to_points, columnar_timestamps_ns,
+};
 
 /// Decode the wire format from raw bytes.
 pub fn decode_columnar_batch(body: &[u8]) -> Result<ColumnarMsgpackBatch, HyperbytedbError> {
@@ -111,43 +112,6 @@ pub fn parse_columnar_msgpack_to_points(
     columnar_batch_to_points(&wire, precision)
 }
 
-/// Expand a decoded columnar batch into `Vec<Point>`.
-///
-/// Shares the measurement and tags allocation across all points using
-/// clone-on-first then reuse, reducing heap churn vs the naive per-point clone.
-pub fn columnar_batch_to_points(
-    wire: &ColumnarMsgpackBatch,
-    precision: Option<&str>,
-) -> Result<Vec<Point>, HyperbytedbError> {
-    if wire.field.is_empty() {
-        return Err(HyperbytedbError::ColumnarMsgpackParse {
-            reason: "field name must be non-empty".into(),
-        });
-    }
-
-    let n = wire.values.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-
-    let ts_ns_vec = columnar_timestamps_ns(wire, precision)?;
-
-    let mut points = Vec::with_capacity(n);
-    for (i, v) in wire.values.iter().enumerate() {
-        let mut fields = BTreeMap::new();
-        fields.insert(wire.field.clone(), FieldValue::Float(*v));
-        points.push(Point {
-            measurement: wire.measurement.clone(),
-            tags: wire.tags.clone(),
-            fields,
-            timestamp: ts_ns_vec[i],
-            series_id_cache: Default::default(),
-        });
-    }
-
-    Ok(points)
-}
-
 /// Convert a columnar batch directly to Arrow `RecordBatch` without
 /// intermediate `Vec<Point>` expansion.  Avoids O(n) clones of measurement,
 /// tags, and field name that dominate the old path.
@@ -215,6 +179,8 @@ pub fn columnar_batch_to_record_batch(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::application::line_protocol::{
         encode_points_to_line_protocol, parse_line_body_to_points,

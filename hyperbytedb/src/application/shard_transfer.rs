@@ -181,7 +181,7 @@ fn encode_versioned_body(mut rows: Vec<(u64, Point)>) -> Result<Vec<u8>, Hyperby
 
 /// Inverse of [`encode_versioned_body`]. A body without the versions line (a
 /// push from a node that predates it) gives every row version 0.
-fn decode_transfer_body(
+pub(crate) fn decode_transfer_body(
     body: &[u8],
     max_points: usize,
 ) -> Result<Vec<(u64, Point)>, HyperbytedbError> {
@@ -660,6 +660,55 @@ pub async fn export_region_points_from_chdb(
         rows,
         next,
     })
+}
+
+/// A page of one measurement's stored rows, whatever their series, for a node
+/// that copies them all. `next` is `None` after the last page.
+///
+/// # Errors
+/// As [`export_region_points_from_chdb`].
+pub async fn export_rows_page(
+    query: &dyn QueryPort,
+    metadata: &dyn MetadataPort,
+    req: &crate::domain::cluster::sync::RowsRequest,
+) -> Result<(String, Option<crate::domain::cluster::sync::RowsCursor>), HyperbytedbError> {
+    let everything = ShardRegion {
+        region_id: 0,
+        start: 0,
+        end: u64::MAX,
+        epoch: Default::default(),
+        peers: Vec::new(),
+        primary: 0,
+        last_split_at: 0,
+        transfer_verified: None,
+        transfer_first_seen: None,
+        state: Default::default(),
+        staged_from: None,
+        staging_peers: Vec::new(),
+    };
+    let max = req.max_rows.clamp(1, TRANSFER_CHUNK_POINTS);
+    let chunk = export_region_points_from_chdb(
+        query,
+        metadata,
+        &MeasurementKey::new(&req.database, &req.retention_policy, &req.measurement),
+        &everything,
+        req.after.map(|c| ExportCursor {
+            series_id: c.series_id,
+            time_nanos: c.time_nanos,
+        }),
+        max,
+    )
+    .await?;
+    let body = String::from_utf8(chunk.body).map_err(|e| {
+        HyperbytedbError::Internal(crate::error::ChainedError::with_context("stored rows", e))
+    })?;
+    let next = chunk.next.filter(|_| chunk.rows >= max).map(|c| {
+        crate::domain::cluster::sync::RowsCursor {
+            series_id: c.series_id,
+            time_nanos: c.time_nanos,
+        }
+    });
+    Ok((body, next))
 }
 
 /// Extract a point timestamp from an exported chDB row.

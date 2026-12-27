@@ -80,8 +80,12 @@ Returns `204 No Content` with version headers. Compatible with InfluxDB client l
 
 Returns JSON health status:
 ```json
-{"status": "pass", "message": "ready for queries and writes"}
+{"status": "pass", "message": "ready for queries and writes", "rows_copy_pending": false}
 ```
+
+`rows_copy_pending` is `true` on a node that joined the cluster and is still
+copying its rows. Such a node is healthy, takes writes, and answers `/query`
+with 503 until the copy is done.
 
 ### GET /metrics
 
@@ -118,6 +122,7 @@ The following apply when the corresponding features are compiled in and enabled.
 | `/internal/sync/manifest` | GET | Sync manifest (metadata + WAL tail summary) |
 | `/internal/sync/metadata` | GET | Metadata snapshot for startup/reconnect sync |
 | `/internal/sync/wal` | GET | WAL entries for catch-up |
+| `/internal/sync/rows` | POST | A page of stored rows, for a node that starts empty |
 | `/internal/sync/trigger` | POST | Trigger reconnect sync on a peer |
 
 **Raft (when Raft is enabled)**
@@ -429,7 +434,7 @@ is in progress: nodes on the older build cannot decode it.
 DELETE FROM "<measurement>" [WHERE <condition>]
 ```
 
-DELETE marks data with tombstone records. Tombstoned data is excluded from queries at read time; underlying MergeTree rows are not rewritten in place.
+Removes the matching rows from storage. The condition may use tags and `time`, not fields. See [Deleting Data](basic-operations.md#deleting-data).
 
 ---
 

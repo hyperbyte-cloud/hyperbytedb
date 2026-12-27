@@ -263,6 +263,7 @@ fn synthetic_bundle(points: &[Point], batch: &Arc<RecordBatch>) -> WalAppendBund
                 new_series_batch: None,
             }],
         }),
+        columnar: None,
     }
 }
 

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::domain::cluster::delete_condition::DeleteCondition;
 use crate::domain::continuous_query::ContinuousQueryDef;
 use crate::domain::database::RetentionPolicy;
 use crate::domain::materialized_view::MaterializedViewDef;
@@ -36,6 +37,10 @@ pub enum MutationRequest {
         rp: String,
         measurement: String,
         predicate_sql: String,
+        /// The same condition to test a late write against; absent from a
+        /// proposer older than this field, or when it cannot be expressed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        condition: Option<DeleteCondition>,
     },
     CreateContinuousQuery {
         database: String,
@@ -70,6 +75,10 @@ pub enum MutationRequest {
         rp: String,
         measurement: Option<String>,
         predicate_sql: String,
+        /// The same condition to test a late write against; absent from a
+        /// proposer older than this field, or when it cannot be expressed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        condition: Option<DeleteCondition>,
     },
     DropMeasurement {
         database: String,

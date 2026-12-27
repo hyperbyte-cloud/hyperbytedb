@@ -674,23 +674,23 @@ Data in the WAL that has not yet been flushed is not affected by retention until
 
 ## 15. DELETE and Tombstones
 
-DELETE uses a **tombstone-based** approach:
+`DELETE` and `DROP SERIES` remove rows; points written afterwards are kept.
 
-### On DELETE execution
+### On execution
 
-1. Parse the DELETE statement to extract measurement name and WHERE predicate.
-2. Convert the WHERE predicate to a ClickHouse SQL fragment.
-3. Store a tombstone record in metadata:
-   ```
-   tombstone:{db}:{measurement}:{uuid} → {"predicate_sql": "time < ...", "created_at": "..."}
-   ```
-4. In cluster mode, replicate the DELETE mutation to all peers.
+1. Translate the condition to a fact-table predicate. Tag comparisons become lookups in the series table; fields are refused.
+2. In cluster mode, commit the mutation through Raft. Every node applies the steps below to its own rows.
+3. Ask the flush service to flush the WAL now, so that points written before the statement are in storage. If that takes longer than 15 s, the stored rows are deleted and the statement returns an error.
+4. Run `ALTER TABLE ... DELETE WHERE ... SETTINGS mutations_sync = 2`.
+5. Record a delete marker in the WAL with the sequence it was flushed through. A restart flushes the kept entries again and then replays the delete.
 
-### On query execution
+### Writes that arrive late
 
-Before executing a SELECT query, the query service loads all tombstones for the measurement and appends `AND NOT (predicate)` for each tombstone to the WHERE clause.
+A write carries the Raft index its origin had applied. The state machine keeps the last 256 deletes with their log index and their condition in a form that can be tested against a point (`domain/cluster/delete_condition.rs`). A replica drops the points of a write taken before a delete it has applied, whether they come by replication, hinted handoff or the forward queue. A node that serves its WAL to a peer leaves out the points its own delete markers cover.
 
-Tombstones are applied at query time. Physical row removal is handled by retention enforcement and MergeTree background merges.
+### Legacy tombstones
+
+Versions before 0.9.5 stored a tombstone (`tombstone:{db}:{measurement}:{uuid}`) that every query applied as `AND NOT (predicate)`. Stored ones still apply; one is only written now when an older node sends a delete this node cannot run. `DROP MEASUREMENT` clears them.
 
 ---
 

@@ -90,5 +90,6 @@ pub async fn build_manifest(
         wal_last_seq,
         databases: db_manifests,
         shard_map_version,
+        rows_copy_pending: false,
     })
 }

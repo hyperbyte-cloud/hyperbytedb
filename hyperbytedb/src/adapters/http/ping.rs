@@ -41,6 +41,16 @@ fn disk_healthy(state: &AppState) -> bool {
 pub(crate) struct SelfReadiness {
     pub state: Option<NodeState>,
     pub needs_sync: Option<bool>,
+    /// The node refuses queries until it has copied its peers' rows. It stays
+    /// healthy meanwhile: the operator admits only a Ready pod, and the copy
+    /// needs the node admitted. A proxy reads this to route around it.
+    pub rows_copy_pending: bool,
+}
+
+/// Whether this node still lacks rows its peers store, and so must not answer
+/// queries. With sharding, rows come with the regions and nothing is owed.
+pub(crate) fn copying_rows(state: &AppState) -> bool {
+    state.shard_map.is_none() && state.rows_copy.is_pending()
 }
 
 fn health_body(status: &str, message: &str, readiness: SelfReadiness) -> String {
@@ -54,6 +64,7 @@ fn health_body(status: &str, message: &str, readiness: SelfReadiness) -> String 
     if let Some(needs_sync) = readiness.needs_sync {
         body["needs_sync"] = serde_json::Value::Bool(needs_sync);
     }
+    body["rows_copy_pending"] = serde_json::Value::Bool(readiness.rows_copy_pending);
     body.to_string()
 }
 
@@ -88,7 +99,7 @@ fn maybe_promote_caught_up_voter(readiness: SelfReadiness, raft_serving: bool) -
     {
         SelfReadiness {
             state: Some(NodeState::Active),
-            needs_sync: readiness.needs_sync,
+            ..readiness
         }
     } else {
         readiness
@@ -254,16 +265,22 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn self_readiness(state: &AppState) -> SelfReadiness {
+    let rows_copy_pending = copying_rows(state);
+    let unknown = SelfReadiness {
+        rows_copy_pending,
+        ..SelfReadiness::default()
+    };
     let Some(ref membership) = state.membership else {
-        return SelfReadiness::default();
+        return unknown;
     };
     let m = membership.read().await;
     match m.get_node(state.node_id) {
         Some(node) => SelfReadiness {
             state: Some(node.state),
             needs_sync: Some(node.needs_sync),
+            rows_copy_pending,
         },
-        None => SelfReadiness::default(),
+        None => unknown,
     }
 }
 
@@ -306,7 +323,10 @@ pub async fn health_ready(State(state): State<Arc<AppState>>) -> Response {
         Ok(()) => (
             StatusCode::OK,
             [("Content-Type", "application/json")],
-            r#"{"status":"pass","message":"chDB engine responsive"}"#.to_string(),
+            format!(
+                r#"{{"status":"pass","message":"chDB engine responsive","rows_copy_pending":{}}}"#,
+                copying_rows(&state)
+            ),
         )
             .into_response(),
         Err(e) => (
@@ -333,6 +353,7 @@ mod tests {
             SelfReadiness {
                 state: Some(NodeState::Syncing),
                 needs_sync: Some(true),
+                ..SelfReadiness::default()
             },
         );
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -360,6 +381,7 @@ mod tests {
             SelfReadiness {
                 state: Some(NodeState::Active),
                 needs_sync: Some(false),
+                ..SelfReadiness::default()
             },
         );
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -373,6 +395,7 @@ mod tests {
         let before = SelfReadiness {
             state: Some(NodeState::Syncing),
             needs_sync: Some(false),
+            ..SelfReadiness::default()
         };
         let after = maybe_promote_caught_up_voter(before, true);
         assert_eq!(after.state, Some(NodeState::Active));
@@ -384,6 +407,7 @@ mod tests {
         let before = SelfReadiness {
             state: Some(NodeState::Syncing),
             needs_sync: Some(false),
+            ..SelfReadiness::default()
         };
         let after = maybe_promote_caught_up_voter(before, false);
         assert_eq!(after.state, Some(NodeState::Syncing));
@@ -394,6 +418,7 @@ mod tests {
         let before = SelfReadiness {
             state: Some(NodeState::Draining),
             needs_sync: Some(false),
+            ..SelfReadiness::default()
         };
         let after = maybe_promote_caught_up_voter(before, true);
         assert_eq!(after.state, Some(NodeState::Draining));

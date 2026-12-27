@@ -655,6 +655,8 @@ impl PeerIngestionService {
                         entry.applied_index,
                     )
                 });
+                ctx.applied
+                    .remove_deleted(&entry.db, &entry.rp, &mut points, entry.applied_index);
                 if points.len() != before {
                     counter!("hyperbytedb_forward_queue_dropped_points_total")
                         .increment((before - points.len()) as u64);
