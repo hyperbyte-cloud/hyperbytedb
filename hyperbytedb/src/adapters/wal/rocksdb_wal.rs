@@ -74,6 +74,21 @@ fn be_bytes_to_u64(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(arr)
 }
 
+/// Bytes in RocksDB's own log files (`*.log`) under `dir`: what it replays
+/// on open. 0 for a new or unreadable directory.
+fn rocksdb_log_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// A truncation of at most this many entries uses point deletes; more take
 /// one range delete. See [`WalPort::truncate_before`] on [`RocksDbWal`].
 const TRUNCATE_POINT_DELETES_MAX: u64 = 1024;
@@ -240,8 +255,22 @@ impl RocksDbWal {
             ColumnFamilyDescriptor::new(WAL_META_CF, wal_meta_cf_opts),
         ];
 
+        // RocksDB replays its log files on open, before anything else is
+        // logged. Say how much, so a slow start, or one killed for memory
+        // during replay (#129), can be told apart from a hang.
+        let replay_bytes = rocksdb_log_bytes(path.as_ref());
+        tracing::info!(
+            wal_dir = %path.as_ref().display(),
+            replay_mib = replay_bytes / (1024 * 1024),
+            "opening the WAL; replaying its RocksDB logs"
+        );
+        let opened_at = std::time::Instant::now();
         let db = DB::open_cf_descriptors(&opts, path, cfs)
             .map_err(|e| HyperbytedbError::Wal(crate::error::ChainedError::from_error(e)))?;
+        tracing::info!(
+            elapsed_ms = opened_at.elapsed().as_millis() as u64,
+            "WAL opened"
+        );
 
         Self::migrate_legacy_entries(&db)?;
 
@@ -1469,5 +1498,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The startup log line counts only what RocksDB replays: its numbered
+    /// `*.log` files, not its info `LOG` or the manifest.
+    #[test]
+    fn replay_size_counts_only_rocksdb_log_files() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("000031.log"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.path().join("000036.log"), vec![0u8; 20]).unwrap();
+        std::fs::write(dir.path().join("LOG"), vec![0u8; 50]).unwrap();
+        std::fs::write(dir.path().join("MANIFEST-000005"), vec![0u8; 10]).unwrap();
+        std::fs::write(dir.path().join("000040.sst"), vec![0u8; 7]).unwrap();
+        assert_eq!(rocksdb_log_bytes(dir.path()), 120);
+        assert_eq!(rocksdb_log_bytes(&dir.path().join("missing")), 0);
     }
 }
