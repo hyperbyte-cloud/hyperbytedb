@@ -467,18 +467,11 @@ pub async fn run_node(
                 "retention.interval is invalid or zero, falling back to default"
             );
         }
-        let retention_service = Arc::new(
-            RetentionService::new(
-                app_state.metadata.clone(),
-                app_state.query_port.clone(),
-                app_state
-                    .raft
-                    .clone()
-                    .map(|r| Arc::new(r) as Arc<dyn crate::ports::leadership::LeadershipPort>),
-                config.cluster.node_id,
-            )
-            .with_sharding(config.sharding.enabled, app_state.shard_map.clone()),
-        );
+        let retention_service = Arc::new(RetentionService::new(
+            app_state.metadata.clone(),
+            app_state.query_port.clone(),
+            config.cluster.node_id,
+        ));
         let rx = service_shutdown_rx.clone();
         Some(tokio::spawn(async move {
             retention_service.run(retention_interval, rx).await;
