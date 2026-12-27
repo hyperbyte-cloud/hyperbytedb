@@ -604,7 +604,7 @@ impl ShardScheduler {
         let mut out = Vec::new();
         for space in map.spaces.values() {
             // A destination's rows are per-node rollups: never copied.
-            if self.is_rollup_dest(&space.key).await {
+            if self.is_rollup_dest(&space.key) {
                 continue;
             }
             for region in &space.regions {
@@ -736,7 +736,7 @@ impl ShardScheduler {
         }
     }
 
-    async fn is_rollup_dest(&self, key: &MeasurementKey) -> bool {
+    fn is_rollup_dest(&self, key: &MeasurementKey) -> bool {
         match self.rollup_dests.try_read() {
             Ok(set) => set.contains_key(key),
             Err(_) => true,
@@ -1072,7 +1072,7 @@ impl ShardScheduler {
         {
             let hb = self.heartbeats.read().await;
             for space in map.spaces.values() {
-                if self.is_rollup_dest(&space.key).await {
+                if self.is_rollup_dest(&space.key) {
                     continue;
                 }
                 merge_runs.push(
@@ -1392,7 +1392,7 @@ impl ShardScheduler {
         key: &MeasurementKey,
         region: &ShardRegion,
     ) -> Option<(MoveTier, PlacementStep)> {
-        if self.is_rollup_dest(key).await || self.peers.is_none() {
+        if self.is_rollup_dest(key) || self.peers.is_none() {
             return None;
         }
         let map = self.shard_map.snapshot().await.ok()?;
@@ -2058,7 +2058,7 @@ impl ShardScheduler {
     ) -> Result<bool, HyperbytedbError> {
         // `apply_transfer_push` is not idempotent, so a re-staged
         // SummingMergeTree destination sums twice, permanently and silently.
-        if self.is_rollup_dest(key).await {
+        if self.is_rollup_dest(key) {
             return Ok(false);
         }
         // No peer client means nothing can be staged; skip quietly rather than
@@ -3649,11 +3649,11 @@ mod tests {
         harness.scheduler.seed_rollup_dest(&rollup).await;
 
         assert!(
-            harness.scheduler.is_rollup_dest(&rollup).await,
+            harness.scheduler.is_rollup_dest(&rollup),
             "seeded rollup destination must be refused by every placement path"
         );
         assert!(
-            !harness.scheduler.is_rollup_dest(&raw).await,
+            !harness.scheduler.is_rollup_dest(&raw),
             "raw ReplacingMergeTree measurements stay eligible"
         );
     }
@@ -4560,7 +4560,7 @@ mod tests {
         h.scheduler.plan_tick().await.unwrap();
 
         assert!(
-            h.scheduler.is_rollup_dest(&key).await,
+            h.scheduler.is_rollup_dest(&key),
             "the tick did not load view destinations from metadata"
         );
         assert!(

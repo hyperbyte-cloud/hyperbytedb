@@ -63,26 +63,6 @@ pub fn merge_point_group(points: &[Point], group: &[u32]) -> Point {
     base
 }
 
-/// Apply [`coalesce_plan`] to a `(points, origins)` pair, keeping them parallel.
-///
-/// When partial-line merges happen, each merged row inherits the `origin_node_id`
-/// of its last contributor (consistent with last-write-wins field merge).
-pub fn coalesce_points_and_origins(
-    points: &[Point],
-    origins: &[u64],
-) -> Option<(Vec<Point>, Vec<u64>)> {
-    let groups = coalesce_plan(points)?;
-    let merged_points = groups
-        .iter()
-        .map(|g| merge_point_group(points, g))
-        .collect();
-    let merged_origins = groups
-        .iter()
-        .map(|g| origins[*g.last().unwrap_or(&g[0]) as usize])
-        .collect();
-    Some((merged_points, merged_origins))
-}
-
 /// Group points by measurement, coalescing partial rows within each group.
 ///
 /// Matches the native WAL flush path: cross-measurement points that share the
@@ -196,30 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn global_coalesce_merges_across_measurements_with_same_host_and_time() {
-        let ts = 1_780_922_276_152_000_000i64;
-        let host = &[("host", "telegraf-pod")];
-        let points = vec![
-            make_named_point("mem", ts, host, &[("used", FieldValue::Float(1.0))]),
-            make_named_point("system", ts, host, &[("load1", FieldValue::Float(0.5))]),
-            make_named_point("swap", ts, host, &[("free", FieldValue::Float(2.0))]),
-            make_named_point(
-                "cpu",
-                ts,
-                &[("host", "telegraf-pod"), ("cpu", "cpu0")],
-                &[("usage_idle", FieldValue::Float(95.0))],
-            ),
-        ];
-        let (merged, _) =
-            coalesce_points_and_origins(&points, &[1, 1, 1, 1]).expect("global coalesce runs");
-        assert_eq!(
-            merged.len(),
-            2,
-            "bug: global coalesce collapses mem/system/swap (same host+time) into one row"
-        );
-    }
-
-    #[test]
     fn coalesce_within_measurements_preserves_telegraf_host_only_measurements() {
         let ts = 1_780_922_276_152_000_000i64;
         let host = &[("host", "telegraf-pod")];
@@ -328,10 +284,9 @@ mod tests {
         );
         let points = parse_line_body_to_points(body.as_bytes(), None).unwrap();
         assert_eq!(points.len(), 3);
-        let (merged, _) =
-            coalesce_points_and_origins(&points, &[0, 0, 0]).expect("should coalesce");
-        assert_eq!(merged.len(), 1);
-        let p = &merged[0];
+        let groups = coalesce_plan(&points).expect("should coalesce");
+        assert_eq!(groups.len(), 1);
+        let p = &merge_point_group(&points, &groups[0]);
         assert_eq!(p.fields.get("usage_idle"), Some(&FieldValue::Float(95.0)));
         assert_eq!(p.fields.get("usage_user"), Some(&FieldValue::Float(4.0)));
         assert_eq!(p.fields.get("usage_system"), Some(&FieldValue::Float(1.0)));

@@ -1,4 +1,3 @@
-pub mod backup;
 pub mod cluster;
 pub mod columnar_msgpack;
 pub mod continuous_query_service;

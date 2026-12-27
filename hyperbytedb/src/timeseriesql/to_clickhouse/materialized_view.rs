@@ -12,7 +12,7 @@ use super::select::{
     select_output_field_name, time_bucket_expr_on, translate_field, translate_inner,
 };
 use super::time_bounds::is_time_epoch_comparison;
-use super::{SeriesJoin, validate_select_into};
+use super::validate_select_into;
 
 /// Wrap a translated SELECT as `INSERT INTO <dest> SELECT ...`, renaming `__time` to `time`
 /// for the destination measurement schema.
@@ -348,22 +348,6 @@ pub fn build_create_series_materialized_view(
     format!("CREATE MATERIALIZED VIEW {mv_name} TO {dest_series} AS\n{select_sql}")
 }
 
-/// Like [`translate_select_into`], targeting a native MergeTree table source.
-/// `series` lets a tag-grouped continuous query resolve tags from the source
-/// measurement's dimension table.
-pub fn translate_select_into_native(
-    stmt: &SelectStatement,
-    dest_table: &QuotedTableName,
-    source_table: &QuotedTableName,
-    mapping: Option<&ColumnMapping>,
-    series: Option<SeriesJoin<'_>>,
-) -> Result<String, HyperbytedbError> {
-    validate_select_into(stmt)?;
-    let select_sql = translate_inner(stmt, source_table.as_str(), mapping, series, None)?;
-    let select_sql = rename_time_bucket_alias(&select_sql);
-    Ok(format!("INSERT INTO {dest_table}\n{select_sql}"))
-}
-
 /// Remove user-supplied `time` comparisons from a WHERE clause. InfluxDB CQs
 /// ignore user time ranges and inject their own window each run.
 pub fn strip_time_predicates(condition: Option<Expr>) -> Option<Expr> {
@@ -431,27 +415,4 @@ pub fn prepare_cq_select(
         prepared.fill = None;
     }
     prepared
-}
-
-/// `INSERT INTO <dest> SELECT ...` for a bounded CQ run against native tables.
-pub fn translate_bounded_cq_into(
-    stmt: &SelectStatement,
-    dest_table: &QuotedTableName,
-    source_table: &QuotedTableName,
-    mapping: Option<&ColumnMapping>,
-    series: Option<SeriesJoin<'_>>,
-    start_nanos: i64,
-    end_nanos: i64,
-) -> Result<String, HyperbytedbError> {
-    validate_select_into(stmt)?;
-    let prepared = prepare_cq_select(stmt, start_nanos, end_nanos, false);
-    let select_sql = translate_inner(
-        &prepared,
-        source_table.as_str(),
-        mapping,
-        series,
-        Some((Some(start_nanos), Some(end_nanos))),
-    )?;
-    let select_sql = rename_time_bucket_alias(&select_sql);
-    Ok(format!("INSERT INTO {dest_table}\n{select_sql}"))
 }

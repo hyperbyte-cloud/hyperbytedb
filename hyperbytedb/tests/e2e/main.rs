@@ -8,8 +8,8 @@ mod support;
 
 use std::time::Duration;
 
+use hyperbytedb::adapters::backup::{backup, restore};
 use hyperbytedb::adapters::metadata::rocksdb_meta::RocksDbMetadata;
-use hyperbytedb::application::backup::{backup, restore};
 use hyperbytedb::ports::metadata::MetadataPort;
 use serial_test::serial;
 

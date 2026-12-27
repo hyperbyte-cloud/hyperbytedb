@@ -952,9 +952,11 @@ impl Default for DiskConfig {
 #[serde(deny_unknown_fields)]
 pub struct HintedHandoffConfig {
     pub enabled: bool,
-    /// Maximum queued hints per unreachable peer before oldest are dropped.
+    /// Hints queued per unreachable peer. Once full, a new write is not held
+    /// for that peer (`hyperbytedb_hinted_handoff_rejected_total`); the
+    /// queued hints are kept. 0: no limit.
     pub max_hints_per_peer: u64,
-    /// Hints older than this are discarded on drain. Seconds.
+    /// Ignored: accepted so existing config files load. Hints do not expire.
     pub max_hint_age_secs: u64,
 }
 

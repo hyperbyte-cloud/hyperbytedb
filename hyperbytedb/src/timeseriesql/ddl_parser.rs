@@ -590,7 +590,6 @@ fn parse_delete(cur: &mut TokenCursor<'_>) -> Result<Statement, HyperbytedbError
     if cur.match_keyword("WHERE") {
         let where_text = slice_remaining_clause(cur, &[])?;
         let expr = crate::timeseriesql::parser::parse_expr_str(&where_text)?;
-        validate_delete_predicate(&expr)?;
         if measurement.is_empty() {
             return Ok(Statement::Delete(DeleteStatement {
                 from: String::new(),
@@ -624,12 +623,6 @@ fn validate_cq_mv_select(stmt: &SelectStatement) -> Result<(), HyperbytedbError>
             "GROUP BY must include a time(...) interval".to_string(),
         ));
     }
-    Ok(())
-}
-
-fn validate_delete_predicate(_expr: &Expr) -> Result<(), HyperbytedbError> {
-    // Tag/field predicates are supported by the delete execution path (tombstones +
-    // scatter_delete_to_regions). Time-only restriction removed for sharded fan-out.
     Ok(())
 }
 

@@ -205,8 +205,8 @@ Hinted handoff stores writes destined for unreachable peers and replays them whe
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable hinted handoff (cluster mode only) |
-| `max_hints_per_peer` | integer | `100000` | Max queued hints per unreachable peer before oldest are dropped |
-| `max_hint_age_secs` | integer | `3600` | Hints older than this (seconds) are discarded on drain |
+| `max_hints_per_peer` | integer | `100000` | Hints queued per unreachable peer. Once full, new writes are not held for that peer (`hyperbytedb_hinted_handoff_rejected_total`); queued hints are kept. `0`: no limit |
+| `max_hint_age_secs` | integer | `3600` | **Ignored.** Accepted for config compatibility; hints do not expire |
 
 ---
 

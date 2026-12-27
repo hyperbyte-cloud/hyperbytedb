@@ -88,8 +88,7 @@ const FORWARD_DRAIN_MAX_ENTRIES: usize = 16;
 const FORWARD_DRAIN_MAX_BYTES: u64 = 1024 * 1024;
 /// How long a queued forward is retried before it is dropped. By age, not
 /// attempts: 100 attempts at the 1 s cap was ~95 s, shorter than a restart
-/// under load, so forwards held for a restarting primary were dropped. Same
-/// as hinted handoff's default `max_hint_age_secs`.
+/// under load, so forwards held for a restarting primary were dropped.
 const FORWARD_MAX_AGE_MS: u64 = 3_600_000;
 
 /// Retry delay. Capped well under the lag limit: a retry keeps its original

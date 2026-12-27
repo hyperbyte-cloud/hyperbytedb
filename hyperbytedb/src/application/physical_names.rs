@@ -26,6 +26,7 @@ use crate::application::ingest_metadata::BatchSchema;
 use crate::domain::chdb_naming::{
     field_column_name, tag_column_name, unquoted_series_table_name, unquoted_table_name,
 };
+#[cfg(test)]
 use crate::domain::point::Point;
 use crate::error::HyperbytedbError;
 use crate::ports::metadata::MetadataPort;
@@ -91,6 +92,7 @@ impl PhysicalNameGuard {
     ///
     /// # Errors
     /// As [`Self::check_schema`], plus an in-batch `FieldTypeConflict`.
+    #[cfg(test)]
     pub async fn check_points(
         &self,
         metadata: &Arc<dyn MetadataPort>,
@@ -102,11 +104,11 @@ impl PhysicalNameGuard {
         self.check_schema(metadata, db, rp, &schema).await
     }
 
-    /// [`Self::check_points`] for a columnar batch: one measurement, one
+    /// [`Self::check_schema`] for a columnar batch: one measurement, one
     /// field, and its tags.
     ///
     /// # Errors
-    /// As [`Self::check_points`].
+    /// As [`Self::check_schema`].
     pub async fn check_columnar(
         &self,
         metadata: &Arc<dyn MetadataPort>,

@@ -13,7 +13,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use clap::{Parser, Subcommand};
 
-use hyperbytedb::application::backup::{backup, restore};
+use hyperbytedb::adapters::backup::{backup, restore};
 use hyperbytedb::config::HyperbytedbConfig;
 use hyperbytedb::server::serve;
 
