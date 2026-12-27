@@ -99,7 +99,7 @@ impl FactExtras {
     /// Forget a dropped measurement and drop its tables.
     pub async fn drop_tables(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         db: &str,
         rp: &str,
         measurement: &str,
@@ -120,7 +120,7 @@ impl FactExtras {
 
     /// Before deleting rows by `predicate`: the latest-row table stops being
     /// used until [`Self::after_delete`] rebuilds it.
-    pub async fn before_delete(&self, session: &SharedSession, db: &str, rp: &str, m: &str) {
+    pub async fn before_delete(&self, session: &dyn ExtrasSql, db: &str, rp: &str, m: &str) {
         let t = self.table(db, rp, m);
         let _g = t.gate.write().await;
         t.state.write().latest_ready = false;
@@ -133,7 +133,7 @@ impl FactExtras {
 
     /// After deleting rows: rebuild the latest-row table from what is left.
     /// Rows inserted meanwhile reach it through its view.
-    pub async fn after_delete(&self, session: &SharedSession, db: &str, rp: &str, m: &str) {
+    pub async fn after_delete(&self, session: &dyn ExtrasSql, db: &str, rp: &str, m: &str) {
         let t = self.table(db, rp, m);
         if let Err(e) = t.rebuild_latest(session).await {
             tracing::warn!(table = %t.fact, error = %e, "latest-row table rebuild failed; queries read the fact table");
@@ -143,7 +143,7 @@ impl FactExtras {
     /// After deleting whole series: their latest rows go too.
     pub async fn delete_series_range(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         db: &str,
         rp: &str,
         m: &str,
@@ -236,7 +236,7 @@ impl TableExtras {
     /// about to be inserted unscreened. The latest-row table is marked stale
     /// so the next process does not trust the overwrite log either: it logs
     /// every stored day again, as for a table that predates screening.
-    pub async fn disable(&self, session: &SharedSession) {
+    pub async fn disable(&self, session: &dyn ExtrasSql) {
         {
             let mut s = self.state.write();
             s.broken = true;
@@ -276,7 +276,7 @@ impl TableExtras {
     /// what screening needs. Call with [`Self::gate`] held exclusively. A
     /// failure turns this table's extras off (queries fall back to reading
     /// the fact table) without failing the insert.
-    pub async fn ensure(&self, session: &SharedSession) {
+    pub async fn ensure(&self, session: &dyn ExtrasSql) {
         if self.is_set_up() {
             return;
         }
@@ -291,7 +291,7 @@ impl TableExtras {
         }
     }
 
-    async fn setup(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
+    async fn setup(&self, session: &dyn ExtrasSql) -> Result<(), HyperbytedbError> {
         run(session, build_create_latest_table_sql(&self.latest)).await?;
         let mv = format!("{}v1", self.mv_prefix);
         run(
@@ -326,7 +326,7 @@ impl TableExtras {
     /// Rows stored before screening began may already overlap: log every
     /// day they cover. [`Self::tidy_overwrites`] drops each day once it holds
     /// no duplicate key.
-    async fn log_existing_days(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
+    async fn log_existing_days(&self, session: &dyn ExtrasSql) -> Result<(), HyperbytedbError> {
         const DAY: i64 = 86_400_000_000_000;
         let raw = text(
             session,
@@ -366,7 +366,7 @@ impl TableExtras {
 
     async fn latest_ready_on_disk(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
     ) -> Result<bool, HyperbytedbError> {
         let raw = text(
             session,
@@ -379,14 +379,14 @@ impl TableExtras {
         Ok(raw.trim() == READY)
     }
 
-    async fn backfill_latest(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
+    async fn backfill_latest(&self, session: &dyn ExtrasSql) -> Result<(), HyperbytedbError> {
         let started = Instant::now();
         run(session, build_latest_backfill_sql(&self.latest, &self.fact)).await?;
         tracing::info!(table = %self.fact, elapsed = ?started.elapsed(), "backfilled latest-row table");
         Ok(())
     }
 
-    async fn rebuild_latest(&self, session: &SharedSession) -> Result<(), HyperbytedbError> {
+    async fn rebuild_latest(&self, session: &dyn ExtrasSql) -> Result<(), HyperbytedbError> {
         let _g = self.gate.write().await;
         if self.state.read().broken {
             return Ok(());
@@ -402,7 +402,7 @@ impl TableExtras {
         Ok(())
     }
 
-    async fn latest_views(&self, session: &SharedSession) -> Result<Vec<String>, HyperbytedbError> {
+    async fn latest_views(&self, session: &dyn ExtrasSql) -> Result<Vec<String>, HyperbytedbError> {
         let raw = text(
             session,
             &format!(
@@ -426,7 +426,7 @@ impl TableExtras {
     /// stored (or not). With no rows to look up, insert it as it is.
     pub async fn screen(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         batch: &RecordBatch,
     ) -> Result<(Landing<'_>, Option<Screened>), HyperbytedbError> {
         let idle = Landing {
@@ -474,6 +474,102 @@ impl TableExtras {
         ))
     }
 
+    /// Screen `batch` for overwrites and insert it with `insert`. Inserts
+    /// run side by side; one that may overwrite stored keys waits for those
+    /// screened before it, then looks its keys up. If screening fails the
+    /// table's extras are turned off (reads deduplicate every row) and the
+    /// batch is inserted as it is.
+    pub async fn screened_insert<F, Fut>(
+        &self,
+        session: &dyn ExtrasSql,
+        table: &str,
+        batch: RecordBatch,
+        insert: F,
+    ) -> Result<(), HyperbytedbError>
+    where
+        F: FnOnce(RecordBatch) -> Fut,
+        Fut: std::future::Future<Output = Result<(), HyperbytedbError>>,
+    {
+        if !self.is_set_up() {
+            let _setup = self.gate.write().await;
+            self.ensure(session).await;
+        }
+        let _shared = self.gate.read().await;
+        let batch = match self.repeated_keys(session, &batch).await {
+            Ok(Repeated::None) => batch,
+            Ok(Repeated::Fold(keys)) => match fold_repeated(batch.clone(), &keys) {
+                Ok(folded) => folded,
+                Err(e) => {
+                    self.screening_failed(session, table, &e).await;
+                    return insert(batch).await;
+                }
+            },
+            Ok(Repeated::Logged) => batch,
+            Err(e) => {
+                self.screening_failed(session, table, &e).await;
+                return insert(batch).await;
+            }
+        };
+        let (landing, screened) = match self.screen(session, &batch).await {
+            Ok((landing, Some(s))) => (landing, s),
+            Ok((_landing, None)) => return insert(batch).await,
+            Err(e) => {
+                self.screening_failed(session, table, &e).await;
+                return insert(batch).await;
+            }
+        };
+        self.wait_for_earlier(&landing).await;
+        let batch = match self.resolve(session, batch.clone(), screened).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.screening_failed(session, table, &e).await;
+                batch
+            }
+        };
+        let out = insert(batch).await;
+        drop(landing);
+        out
+    }
+
+    /// Whether `batch` holds a key more than once (one insert of several
+    /// writes of a point), and what was done about it. Screening compares a
+    /// batch with what is stored, not with itself, so such rows are dealt
+    /// with first: folded into one, or, when a user view on the table must
+    /// see each row as inserted, kept and logged as overwrites.
+    async fn repeated_keys(
+        &self,
+        session: &dyn ExtrasSql,
+        batch: &RecordBatch,
+    ) -> Result<Repeated, HyperbytedbError> {
+        if self.state.read().tracking.is_none() {
+            return Ok(Repeated::None);
+        }
+        let keys = batch_keys(batch)?;
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        let mut times: Vec<i64> = keys
+            .iter()
+            .filter(|k| !seen.insert(**k))
+            .map(|&(_, t)| t)
+            .collect();
+        if times.is_empty() {
+            return Ok(Repeated::None);
+        }
+        if !self.has_other_views(session).await? {
+            return Ok(Repeated::Fold(keys));
+        }
+        times.sort_unstable();
+        times.dedup();
+        counter!("hyperbytedb_overwrites_total").increment(times.len() as u64);
+        self.log_windows(session, &windows_of(&times)).await?;
+        Ok(Repeated::Logged)
+    }
+
+    async fn screening_failed(&self, session: &dyn ExtrasSql, table: &str, e: &HyperbytedbError) {
+        counter!("hyperbytedb_fact_extras_setup_failures_total").increment(1);
+        tracing::warn!(table, error = %e, "overwrite screening failed; reads deduplicate every row");
+        self.disable(session).await;
+    }
+
     /// Wait until every insert screened before `landing` is stored.
     pub async fn wait_for_earlier(&self, landing: &Landing<'_>) {
         let Some(mine) = landing.ticket else {
@@ -493,7 +589,7 @@ impl TableExtras {
     /// already stored, and merge their stored fields into `batch`.
     pub async fn resolve(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         batch: RecordBatch,
         screened: Screened,
     ) -> Result<RecordBatch, HyperbytedbError> {
@@ -518,7 +614,7 @@ impl TableExtras {
         merge_stored(batch, &keys, &stored)
     }
 
-    async fn has_other_views(&self, session: &SharedSession) -> Result<bool, HyperbytedbError> {
+    async fn has_other_views(&self, session: &dyn ExtrasSql) -> Result<bool, HyperbytedbError> {
         let raw = text(
             session,
             &format!(
@@ -535,7 +631,7 @@ impl TableExtras {
 
     async fn log_windows(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         windows: &[(i64, i64)],
     ) -> Result<(), HyperbytedbError> {
         let values = windows
@@ -560,7 +656,7 @@ impl TableExtras {
 
     async fn stored_rows(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         batch: &RecordBatch,
         keys: &[(u64, i64)],
         candidates: &[usize],
@@ -587,7 +683,7 @@ impl TableExtras {
 
     async fn stored_chunk(
         &self,
-        session: &SharedSession,
+        session: &dyn ExtrasSql,
         fields: &[String],
         keys: &[(u64, i64)],
         candidates: &[usize],
@@ -636,7 +732,7 @@ impl TableExtras {
 
     /// Drop logged ranges that no longer hold two rows for any key, and
     /// collapse old ones that still do. Run from a background task.
-    pub async fn tidy_overwrites(&self, session: &SharedSession, min_age: Duration) {
+    pub async fn tidy_overwrites(&self, session: &dyn ExtrasSql, min_age: Duration) {
         let logged: Vec<(i64, i64)> = match self.state.read().tracking.as_ref() {
             Some(t) => t.logged.clone(),
             None => return,
@@ -687,6 +783,16 @@ impl TableExtras {
             }
         }
     }
+}
+
+/// See [`TableExtras::repeated_keys`].
+enum Repeated {
+    /// Every key once.
+    None,
+    /// Fold the rows of each repeated key into one; the batch's keys.
+    Fold(Vec<(u64, i64)>),
+    /// Kept as they are; their times are logged.
+    Logged,
 }
 
 #[derive(Default)]
@@ -745,7 +851,7 @@ struct Watermark {
 }
 
 impl Tracking {
-    async fn load(session: &SharedSession, t: &TableExtras) -> Result<Self, HyperbytedbError> {
+    async fn load(session: &dyn ExtrasSql, t: &TableExtras) -> Result<Self, HyperbytedbError> {
         let mut tracking = Tracking {
             watermarks: HashMap::new(),
             complete: false,
@@ -1074,6 +1180,59 @@ fn merge_stored(
         .map_err(|e| HyperbytedbError::Internal(format!("merged batch: {e}").into()))
 }
 
+/// One row per key of `batch` (`keys` are its rows' keys), in the order
+/// keys first appear: the key's newest row (highest `ingest_seq`, then the
+/// later row), each field from the newest row that has it. What a read's
+/// `argMax` and a merge with stored rows would make of the key.
+fn fold_repeated(batch: RecordBatch, keys: &[(u64, i64)]) -> Result<RecordBatch, HyperbytedbError> {
+    let seqs = batch
+        .column(index_of(&batch, "ingest_seq")?)
+        .as_primitive::<UInt64Type>()
+        .clone();
+    let mut group_of: HashMap<(u64, i64), usize> = HashMap::with_capacity(keys.len());
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let g = *group_of.entry(*k).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    for g in &mut groups {
+        g.sort_by_key(|&i| (seqs.value(i), i));
+    }
+    let take = |col: &ArrayRef, rows: Vec<u32>| {
+        arrow::compute::take(col.as_ref(), &arrow::array::UInt32Array::from(rows), None)
+            .map_err(|e| HyperbytedbError::Internal(format!("fold repeated keys: {e}").into()))
+    };
+    let newest: Vec<u32> = groups
+        .iter()
+        .map(|g| g.last().map_or(0, |&i| i as u32))
+        .collect();
+    let schema = batch.schema();
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (ci, f) in schema.fields().iter().enumerate() {
+        let col = batch.column(ci);
+        let rows = if FIXED.contains(&f.name().as_str()) {
+            newest.clone()
+        } else {
+            groups
+                .iter()
+                .zip(&newest)
+                .map(|(g, &n)| {
+                    g.iter()
+                        .rev()
+                        .find(|&&i| !col.is_null(i))
+                        .map_or(n, |&i| i as u32)
+                })
+                .collect()
+        };
+        columns.push(take(col, rows)?);
+    }
+    RecordBatch::try_new(schema, columns)
+        .map_err(|e| HyperbytedbError::Internal(format!("folded batch: {e}").into()))
+}
+
 fn index_of(batch: &RecordBatch, name: &str) -> Result<usize, HyperbytedbError> {
     batch
         .schema()
@@ -1195,7 +1354,7 @@ pub fn build_create_overwrites_table_sql(overwrites: &str) -> String {
 }
 
 async fn load_watermarks(
-    session: &SharedSession,
+    session: &dyn ExtrasSql,
     latest: &str,
     series: &[u64],
 ) -> Result<HashMap<u64, i64>, HyperbytedbError> {
@@ -1237,32 +1396,15 @@ fn is_unknown_table(msg: &str) -> bool {
     msg.contains("UNKNOWN_TABLE") || msg.contains("Code: 60")
 }
 
-async fn run(session: &SharedSession, sql: String) -> Result<(), HyperbytedbError> {
+async fn run(session: &dyn ExtrasSql, sql: String) -> Result<(), HyperbytedbError> {
     text(session, &sql).await.map(|_| ())
 }
 
-async fn text(session: &SharedSession, sql: &str) -> Result<String, HyperbytedbError> {
-    let pool = session.pool()?;
-    let sql = sql.to_string();
-    tokio::task::spawn_blocking(move || {
-        pool.with_connection(|conn| {
-            crate::adapters::chdb::session::execute_connection(
-                conn,
-                &sql,
-                chdb_rust::format::OutputFormat::TabSeparated,
-            )
-            .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
-            .and_then(|r| {
-                r.data_utf8()
-                    .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
-            })
-        })
-    })
-    .await
-    .map_err(|e| HyperbytedbError::Internal(format!("chDB join error: {e}").into()))?
+async fn text(session: &dyn ExtrasSql, sql: &str) -> Result<String, HyperbytedbError> {
+    session.text(sql).await
 }
 
-async fn scalar_u64(session: &SharedSession, sql: &str) -> Result<u64, HyperbytedbError> {
+async fn scalar_u64(session: &dyn ExtrasSql, sql: &str) -> Result<u64, HyperbytedbError> {
     let raw = text(session, sql).await?;
     raw.trim()
         .parse()
@@ -1270,24 +1412,66 @@ async fn scalar_u64(session: &SharedSession, sql: &str) -> Result<u64, Hyperbyte
 }
 
 async fn arrow_query(
-    session: &SharedSession,
+    session: &dyn ExtrasSql,
     sql: String,
 ) -> Result<Vec<RecordBatch>, HyperbytedbError> {
-    let pool = session.pool()?;
-    tokio::task::spawn_blocking(move || {
-        pool.with_connection(|conn| {
-            let reader = conn
-                .query_arrow(&sql)
-                .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))?;
-            reader
-                .map(|b| {
-                    b.map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
+    session.arrow(sql).await
+}
+
+/// Where the statements of this module run: chDB in production, the
+/// simulation's store under test. Every statement goes through these two
+/// calls, so a store that answers them runs this module unchanged.
+#[async_trait::async_trait]
+pub trait ExtrasSql: Send + Sync {
+    /// Run `sql`; its result as TabSeparated text.
+    async fn text(&self, sql: &str) -> Result<String, HyperbytedbError>;
+    /// Run `sql`; its result as Arrow batches.
+    async fn arrow(&self, sql: String) -> Result<Vec<RecordBatch>, HyperbytedbError>;
+}
+
+#[async_trait::async_trait]
+impl ExtrasSql for SharedSession {
+    async fn text(&self, sql: &str) -> Result<String, HyperbytedbError> {
+        let pool = self.pool()?;
+        let sql = sql.to_string();
+        tokio::task::spawn_blocking(move || {
+            pool.with_connection(|conn| {
+                crate::adapters::chdb::session::execute_connection(
+                    conn,
+                    &sql,
+                    chdb_rust::format::OutputFormat::TabSeparated,
+                )
+                .map_err(|e| HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e)))
+                .and_then(|r| {
+                    r.data_utf8().map_err(|e| {
+                        HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e))
+                    })
                 })
-                .collect::<Result<Vec<_>, _>>()
+            })
         })
-    })
-    .await
-    .map_err(|e| HyperbytedbError::Internal(format!("chDB join error: {e}").into()))?
+        .await
+        .map_err(|e| HyperbytedbError::Internal(format!("chDB join error: {e}").into()))?
+    }
+
+    async fn arrow(&self, sql: String) -> Result<Vec<RecordBatch>, HyperbytedbError> {
+        let pool = self.pool()?;
+        tokio::task::spawn_blocking(move || {
+            pool.with_connection(|conn| {
+                let reader = conn.query_arrow(&sql).map_err(|e| {
+                    HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e))
+                })?;
+                reader
+                    .map(|b| {
+                        b.map_err(|e| {
+                            HyperbytedbError::Chdb(crate::error::ChainedError::from_error(e))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+        })
+        .await
+        .map_err(|e| HyperbytedbError::Internal(format!("chDB join error: {e}").into()))?
+    }
 }
 
 #[cfg(test)]
@@ -1519,6 +1703,36 @@ mod tests {
         assert_eq!((a.value(0), bb.value(0), seq.value(0)), (1.5, 7, 20));
         // A key with nothing stored is untouched.
         assert_eq!((a.value(1), bb.is_null(1), seq.value(1)), (9.0, true, 21));
+    }
+
+    /// Two writes of one point flushed in one insert: one row, each field
+    /// from the newer write that has it. Screening compares a batch with
+    /// what is stored, not with itself: kept as two rows, the pair was never
+    /// logged (both read as stored), and the later, partial row took its
+    /// missing fields from the stored row instead of the batch's earlier one.
+    #[test]
+    fn a_key_twice_in_one_batch_is_folded_into_one_row() {
+        let b = batch(&[
+            (1, 100, 20, Some(1.0), Some(5)),
+            (2, 100, 21, Some(9.0), None),
+            (1, 100, 22, None, Some(6)),
+            (1, 100, 19, Some(0.5), None),
+        ]);
+        let keys = batch_keys(&b).unwrap();
+        let out = fold_repeated(b, &keys).unwrap();
+        assert_eq!(out.num_rows(), 2);
+        let sid = out.column(3).as_primitive::<UInt64Type>();
+        let seq = out.column(2).as_primitive::<UInt64Type>();
+        let a = out
+            .column(4)
+            .as_primitive::<arrow::datatypes::Float64Type>();
+        let bb = out.column(5).as_primitive::<Int64Type>();
+        assert_eq!(
+            (sid.value(0), seq.value(0), a.value(0), bb.value(0)),
+            (1, 22, 1.0, 6)
+        );
+        assert_eq!((sid.value(1), seq.value(1), a.value(1)), (2, 21, 9.0));
+        assert!(bb.is_null(1));
     }
 
     #[test]
