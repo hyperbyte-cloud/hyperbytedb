@@ -321,8 +321,6 @@ impl ChdbNativeAdapter {
     }
 
     /// Screen `batch` for overwrites and insert it (see [`fact_extras`]).
-    /// Inserts run side by side; one that may overwrite stored keys waits
-    /// for those screened before it, then looks its keys up.
     async fn screened_insert(
         &self,
         key: &TableKey,
@@ -330,41 +328,11 @@ impl ChdbNativeAdapter {
         batch: RecordBatch,
     ) -> Result<(), HyperbytedbError> {
         let extras = self.extras.table(&key.db, &key.rp, &key.measurement);
-        if !extras.is_set_up() {
-            let _setup = extras.gate.write().await;
-            extras.ensure(&self.session).await;
-        }
-        let _shared = extras.gate.read().await;
-        let (landing, screened) = match extras.screen(&self.session, &batch).await {
-            Ok((landing, Some(s))) => (landing, s),
-            Ok((_landing, None)) => return self.insert_batch(&ensured.table, batch).await,
-            Err(e) => {
-                self.screening_failed(&extras, &ensured.table, &e).await;
-                return self.insert_batch(&ensured.table, batch).await;
-            }
-        };
-        extras.wait_for_earlier(&landing).await;
-        let batch = match extras.resolve(&self.session, batch.clone(), screened).await {
-            Ok(b) => b,
-            Err(e) => {
-                self.screening_failed(&extras, &ensured.table, &e).await;
-                batch
-            }
-        };
-        let out = self.insert_batch(&ensured.table, batch).await;
-        drop(landing);
-        out
-    }
-
-    async fn screening_failed(
-        &self,
-        extras: &crate::adapters::chdb::fact_extras::TableExtras,
-        table: &str,
-        e: &HyperbytedbError,
-    ) {
-        counter!("hyperbytedb_fact_extras_setup_failures_total").increment(1);
-        tracing::warn!(table, error = %e, "overwrite screening failed; reads deduplicate every row");
-        extras.disable(&self.session).await;
+        extras
+            .screened_insert(&self.session, &ensured.table, batch, |b| {
+                self.insert_batch(&ensured.table, b)
+            })
+            .await
     }
 
     async fn insert_batch(&self, table: &str, batch: RecordBatch) -> Result<(), HyperbytedbError> {
