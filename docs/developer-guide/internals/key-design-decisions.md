@@ -66,6 +66,15 @@ Table and column names are derived from line-protocol identifiers via `domain/ch
 
 Background merge and part consolidation are handled by ClickHouse/chDB internally — there is no application-level compaction layer.
 
+### Overwrites and the latest-row table
+
+A second write of a point is a second row until a merge keeps the newer one, so a read has to deduplicate wherever two rows can share a `(series_id, time)`. Each fact table has two companions, managed by `adapters/chdb/fact_extras.rs`:
+
+- `<fact>__hb_overwrites` logs the time ranges where that can happen. Every insert is screened first: a row whose time is past its series' newest is new, and so is a recent row missing from a Bloom filter of recently inserted keys. Only the rest are looked up in the table. A key found there is an overwrite. Its time is logged before the insert, and the stored fields are merged into the new row, so the row a merge keeps has every field. Reads deduplicate only the logged ranges and read everything else as it is. A background task drops a range once it holds no duplicate.
+- `<fact>__hb_latest` holds each series' newest time, and a materialized view keeps it current. `SELECT * ... ORDER BY time DESC LIMIT 1` with no time range takes those times from it, and reads only those rows from the fact table.
+
+A table that predates these is backfilled once, and every day it already holds is logged as a possible overwrite until checked. Until then, and on any setup or screening failure, reads deduplicate every row as before. `HYPERBYTEDB_DISABLE_FACT_EXTRAS=1` turns both off.
+
 ---
 
 ## Clustering

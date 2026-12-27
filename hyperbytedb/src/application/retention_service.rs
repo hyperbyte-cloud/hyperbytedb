@@ -169,7 +169,13 @@ impl RetentionService {
 
                     let fact_table = quoted_table_name(&db.name, &rp.name, meas);
                     let series_table = quoted_series_table_name(&db.name, &rp.name, meas);
-                    for table in [fact_table, series_table] {
+                    // A series whose newest row is past retention has no rows
+                    // left: its latest row goes too.
+                    let latest_table = crate::domain::chdb_naming::unquoted_latest_table_name(
+                        &db.name, &rp.name, meas,
+                    )
+                    .quoted();
+                    for table in [fact_table, series_table, latest_table] {
                         let sql = format!("ALTER TABLE {table} DELETE WHERE time < {cutoff_nanos}");
                         match self.query.execute_sql(&sql).await {
                             Ok(_) => {

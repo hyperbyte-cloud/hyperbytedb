@@ -100,6 +100,8 @@ pub struct SeriesBuilder<'a> {
     layout: Option<Layout>,
     ungrouped: Vec<Vec<Value>>,
     grouped: indexmap::IndexMap<Vec<(String, String)>, Vec<Vec<Value>>>,
+    /// Index in `grouped` of the previous row's series.
+    last_group: Option<usize>,
 }
 
 impl<'a> SeriesBuilder<'a> {
@@ -111,6 +113,7 @@ impl<'a> SeriesBuilder<'a> {
             layout: None,
             ungrouped: Vec::new(),
             grouped: indexmap::IndexMap::new(),
+            last_group: None,
         }
     }
 
@@ -138,6 +141,18 @@ impl<'a> SeriesBuilder<'a> {
                 self.ungrouped.push(values);
                 continue;
             }
+            // Rows come sorted by their tags, so a row nearly always belongs
+            // to the previous row's series: compare in place and build the
+            // key only for a new one.
+            if let Some(last) = self.last_group
+                && let Some((key, rows)) = self.grouped.get_index_mut(last)
+                && key.iter().zip(&layout.tag_sources).all(|((_, v), src)| {
+                    src.and_then(|s| str_at(&columns[s], row)).unwrap_or("") == v.as_str()
+                })
+            {
+                rows.push(values);
+                continue;
+            }
             let key: Vec<(String, String)> = self
                 .group_by_tags
                 .iter()
@@ -149,7 +164,9 @@ impl<'a> SeriesBuilder<'a> {
                     (tag.clone(), v)
                 })
                 .collect();
-            self.grouped.entry(key).or_default().push(values);
+            let entry = self.grouped.entry(key);
+            self.last_group = Some(entry.index());
+            entry.or_default().push(values);
         }
         Ok(())
     }
@@ -189,6 +206,19 @@ fn decode_dictionary(col: &ArrayRef) -> Result<ArrayRef, HyperbytedbError> {
             HyperbytedbError::Internal(format!("arrow dictionary decode: {e}").into())
         }),
         _ => Ok(col.clone()),
+    }
+}
+
+/// [`string_at`] without the copy.
+fn str_at(col: &ArrayRef, row: usize) -> Option<&str> {
+    if col.is_null(row) {
+        return None;
+    }
+    match col.data_type() {
+        DataType::Utf8 => Some(col.as_string::<i32>().value(row)),
+        DataType::LargeUtf8 => Some(col.as_string::<i64>().value(row)),
+        DataType::Utf8View => Some(col.as_string_view().value(row)),
+        _ => None,
     }
 }
 

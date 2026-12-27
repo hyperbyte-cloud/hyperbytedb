@@ -170,24 +170,42 @@ fn translate_inner_ordered(
         select_parts.insert(0, format!("{point_time} AS __time"));
     }
 
-    let field_strs: Vec<String> = stmt
-        .fields
-        .iter()
-        .map(|f| {
-            translate_field(
-                f,
-                use_ifnull_fill,
-                fill_value,
-                stmt.group_by.as_ref(),
-                mapping,
-            )
-        })
-        .collect::<Result<Vec<String>, HyperbytedbError>>()?;
+    let preaggregated = super::preaggregate::preaggregated_source(
+        stmt,
+        from_source,
+        series.as_ref(),
+        mapping,
+        use_ifnull_fill,
+        fill_value,
+    )?;
+    let field_strs: Vec<String> = match &preaggregated {
+        Some(p) => p.fields.clone(),
+        None => stmt
+            .fields
+            .iter()
+            .map(|f| {
+                translate_field(
+                    f,
+                    use_ifnull_fill,
+                    fill_value,
+                    stmt.group_by.as_ref(),
+                    mapping,
+                )
+            })
+            .collect::<Result<Vec<String>, HyperbytedbError>>()?,
+    };
     select_parts.extend(field_strs);
     write!(out, "{}", select_parts.join(", "))?;
 
-    // FROM <source> — wrapped in the tag-rejoin inline view when needed.
-    let source = build_from_source(from_source, series, mapping, stmt);
+    // FROM <source> — wrapped in the tag-rejoin inline view when needed, or
+    // per-series partial aggregates joined to their tags.
+    let source = match preaggregated {
+        Some(p) => FromSource {
+            from: p.from,
+            outer_condition: p.outer_condition,
+        },
+        None => build_from_source(from_source, series, mapping, stmt),
+    };
     write!(out, "\nFROM {}", source.from)?;
 
     // WHERE
@@ -525,10 +543,7 @@ pub(super) fn build_from_source(
             &QuotedTableName::new_quoted(fact_table.to_string()),
             m,
             fact_filter.as_deref(),
-            series
-                .as_ref()
-                .and_then(|s| s.dedup_windows)
-                .filter(|_| wants_dedup_windows(stmt, m)),
+            split_windows(series.as_ref(), stmt, m),
         ),
         None => fact_table.to_string(),
     };
@@ -629,11 +644,11 @@ fn condition_without_terms(cond: Option<&Expr>, drop: &[usize]) -> Option<Expr> 
 }
 
 /// Filters [`pushdown_filter`] moves ahead of the coalesce and the join.
-struct Pushdown {
+pub(super) struct Pushdown {
     /// For the fact rows, before they are grouped.
-    fact: Option<String>,
+    pub(super) fact: Option<String>,
     /// The pushed tag selectors, for the series table.
-    series: Option<String>,
+    pub(super) series: Option<String>,
     /// Indices (in [`and_terms`] order) of the condition terms the series
     /// lookup applies exactly.
     tag_terms: Vec<usize>,
@@ -649,7 +664,7 @@ struct Pushdown {
 /// selectors that cannot match '' are pushed: a fact row whose series row is
 /// missing reads its tags as '' through the LEFT JOIN, which `host = ''` or
 /// `host != 'x'` would match but a series-table lookup would not.
-fn pushdown_filter(
+pub(super) fn pushdown_filter(
     stmt: &SelectStatement,
     m: &ColumnMapping,
     series: Option<&SeriesJoin<'_>>,
@@ -728,6 +743,19 @@ pub fn wants_dedup_windows(stmt: &SelectStatement, m: &ColumnMapping) -> bool {
     })
 }
 
+/// The dedup windows to split on: all of them when there are none (every
+/// row is read as it is), else only when [`wants_dedup_windows`] says the
+/// split pays.
+pub(super) fn split_windows<'a>(
+    series: Option<&SeriesJoin<'a>>,
+    stmt: &SelectStatement,
+    m: &ColumnMapping,
+) -> Option<&'a [(i64, i64)]> {
+    series
+        .and_then(|s| s.dedup_windows)
+        .filter(|w| w.is_empty() || wants_dedup_windows(stmt, m))
+}
+
 /// For `SELECT * ... [ORDER BY time DESC] LIMIT n` (InfluxDB's "last point
 /// per series" query), the fact rows that can be in the answer: each series'
 /// newest (or oldest) `n` distinct times. LIMIT counts points per series and
@@ -783,10 +811,24 @@ fn latest_points_filter(
     let filter = pushed_fact
         .map(|f| format!(" WHERE {f}"))
         .unwrap_or_default();
+    // With no time range, each series' newest time is in the latest-row
+    // table, one row per series, instead of a pass over the fact table's
+    // whole time column: TSBS lastpoint on 4,000 series spent 250 of its
+    // 340 ms of CPU there. Without time terms the pushed filter is the
+    // series lookup alone, which applies to that table as well.
+    let no_time_terms = stmt.condition.as_ref().is_none_or(|c| {
+        let mut terms = Vec::new();
+        and_terms(c, &mut terms);
+        !terms.into_iter().any(is_time_only_comparison)
+    });
+    let newest_from = match sj.latest {
+        Some(l) if desc && n == 1 && no_time_terms => l.table,
+        _ => fact_table,
+    };
     Some(if n == 1 {
         let pick = if desc { "max" } else { "min" };
         format!(
-            "(`series_id`, `time`) IN (SELECT `series_id`, {pick}(`time`) FROM {fact_table}{filter} GROUP BY `series_id`)"
+            "(`series_id`, `time`) IN (SELECT `series_id`, {pick}(`time`) FROM {newest_from}{filter} GROUP BY `series_id`)"
         )
     } else {
         let dir = if desc { "DESC" } else { "ASC" };
@@ -859,27 +901,38 @@ fn first_buckets_filter(
             "`time` < fromUnixTimestamp64Nano(toInt64({end}), 'UTC')"
         ));
     }
+    let mut time_only = true;
     if let Some(cond) = stmt.condition.as_ref() {
         let mut terms = Vec::new();
         and_terms(cond, &mut terms);
-        let pushable = |t: &Expr| {
+        for t in terms {
             let mut tags = Vec::new();
-            is_time_only_comparison(t) || tag_selector(t, m, &mut tags)
-        };
-        if !terms.into_iter().all(pushable) {
-            return None;
+            if is_time_only_comparison(t) {
+                continue;
+            }
+            if !tag_selector(t, m, &mut tags) {
+                return None;
+            }
+            time_only = false;
         }
     }
-    let filter = pushed_fact
-        .map(|f| format!(" WHERE {f}"))
-        .unwrap_or_default();
+    // With no lower bound, time terms are upper bounds: they keep the first
+    // row unless they drop every row, and then the outer WHERE returns
+    // nothing either way. The table's own min(time) is then the range's
+    // start, and ClickHouse reads it from the part min/max index instead of
+    // scanning the column: TSBS groupby-orderby-limit's subquery took 41 ms
+    // of CPU filtered and 2 ms unfiltered.
+    let filter = match pushed_fact {
+        Some(f) if !time_only => format!(" WHERE {f}"),
+        _ => String::new(),
+    };
     Some(format!(
         "`time` < (SELECT min(`time`) FROM {fact_table}{filter}) + toIntervalNanosecond({span})"
     ))
 }
 
 /// Flatten top-level `AND`s into their terms.
-fn and_terms<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+pub(super) fn and_terms<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
         Expr::BinaryExpr(be) if be.op == BinaryOp::And => {
             and_terms(&be.left, out);
@@ -890,7 +943,7 @@ fn and_terms<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 /// A comparison whose only column is `time`, e.g. `time >= now() - 1h`.
-fn is_time_only_comparison(e: &Expr) -> bool {
+pub(super) fn is_time_only_comparison(e: &Expr) -> bool {
     fn constant_or_time(e: &Expr, saw_time: &mut bool) -> bool {
         match e {
             Expr::Identifier(n) | Expr::FieldRef { name: n, .. } => {
