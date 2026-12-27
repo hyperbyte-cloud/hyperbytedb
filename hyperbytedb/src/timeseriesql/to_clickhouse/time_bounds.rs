@@ -85,7 +85,9 @@ fn bounds_for_and_tree(expr: &Expr) -> TimeBounds {
         Expr::BinaryExpr(be) if be.op == BinaryOp::And => {
             bounds_for_and_tree(&be.left).intersect(bounds_for_and_tree(&be.right))
         }
-        Expr::BinaryExpr(be) if is_time_epoch_comparison(be) => bounds_from_comparison(be),
+        Expr::BinaryExpr(be) if is_time_epoch_comparison(be) || is_time_string_comparison(be) => {
+            bounds_from_comparison(be)
+        }
         _ => TimeBounds::default(),
     }
 }
@@ -100,6 +102,10 @@ fn bounds_from_comparison(be: &BinaryExpr) -> TimeBounds {
     let nanos = match epoch_expr {
         Expr::DurationLiteral(d) => d.to_nanos(),
         Expr::IntegerLiteral(n) => *n,
+        Expr::StringLiteral(s) | Expr::TimeLiteral(s) => match time_string_nanos(s) {
+            Some(n) => n,
+            None => return TimeBounds::default(),
+        },
         _ => return TimeBounds::default(),
     };
 
@@ -129,6 +135,45 @@ fn bounds_from_comparison(be: &BinaryExpr) -> TimeBounds {
         _ => {}
     }
     bounds
+}
+
+/// `time <cmp> '<time string>'`, either way round.
+fn is_time_string_comparison(be: &BinaryExpr) -> bool {
+    if !matches!(
+        be.op,
+        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+    ) {
+        return false;
+    }
+    let other = if is_time_identifier(&be.left) {
+        &be.right
+    } else if is_time_identifier(&be.right) {
+        &be.left
+    } else {
+        return false;
+    };
+    matches!(other, Expr::StringLiteral(_) | Expr::TimeLiteral(_))
+}
+
+/// A time string as InfluxQL accepts it: RFC 3339 (`2026-01-01T07:47:52Z`),
+/// `2026-01-01 07:47:52[.fff]` in UTC, or a bare `2026-01-01` (midnight UTC).
+/// Without this a WHERE clause written with time strings, as TSBS and many
+/// scripts write it, had no bounds: aggregates were stamped 1970-01-01 instead
+/// of the range's start, and fill had no range to fill.
+fn time_string_nanos(s: &str) -> Option<i64> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp_nanos_opt();
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return t.and_utc().timestamp_nanos_opt();
+        }
+    }
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)?
+        .and_utc()
+        .timestamp_nanos_opt()
 }
 
 pub(crate) fn is_time_identifier(expr: &Expr) -> bool {
@@ -171,6 +216,29 @@ mod tests {
             _ => panic!("expected SELECT"),
         };
         extract_time_bounds(stmt.condition.as_ref())
+    }
+
+    #[test]
+    fn time_strings_bound_like_epochs() {
+        let start = 1_767_253_672_000_000_000; // 2026-01-01T07:47:52Z
+        assert_eq!(
+            bounds(
+                "SELECT count(v) FROM m WHERE time >= '2026-01-01T07:47:52Z' AND time < '2026-01-01T08:00:00Z'"
+            ),
+            (Some(start), Some(1_767_254_400_000_000_000 - 1))
+        );
+        assert_eq!(
+            bounds("SELECT count(v) FROM m WHERE time >= '2026-01-01 07:47:52'"),
+            (Some(start), None)
+        );
+        assert_eq!(
+            bounds("SELECT count(v) FROM m WHERE time >= '2026-01-01'"),
+            (Some(1_767_225_600_000_000_000), None)
+        );
+        assert_eq!(
+            bounds("SELECT count(v) FROM m WHERE time >= 'yesterday'"),
+            (None, None)
+        );
     }
 
     #[test]

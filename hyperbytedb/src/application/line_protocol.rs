@@ -112,25 +112,16 @@ fn decode_points_frames(body: &[u8], limit: usize) -> Result<Vec<Point>, Hyperby
     }
 }
 
-/// Count lines that contain at least one non-whitespace byte. Blank lines are
-/// ignored so adversarial `\n`-only bodies do not pre-allocate a huge `Vec`.
+/// How many points to reserve room for: one per newline, bounded so that a
+/// body of blank or tiny lines cannot reserve much more than its own size.
+/// A short guess only means the `Vec` grows.
+///
+/// The old count skipped blank lines with a per-byte state flag, which kept
+/// the loop from vectorizing: 7.7% of a node's CPU under TSBS load, for a
+/// capacity hint.
 fn estimate_points_capacity(body: &[u8]) -> usize {
-    let mut count = 0usize;
-    let mut line_has_content = false;
-    for &b in body {
-        if b == b'\n' {
-            if line_has_content {
-                count += 1;
-            }
-            line_has_content = false;
-        } else if !b.is_ascii_whitespace() {
-            line_has_content = true;
-        }
-    }
-    if line_has_content {
-        count += 1;
-    }
-    count.max(1)
+    let lines = body.iter().filter(|&&b| b == b'\n').count() + 1;
+    lines.min(body.len() / 16 + 1)
 }
 
 fn parse_line_body_inner(
@@ -169,7 +160,9 @@ fn parsed_line_to_point(
     parsed: &influxdb_line_protocol::ParsedLine<'_>,
     precision: &Precision,
 ) -> Result<Point, HyperbytedbError> {
-    let measurement = parsed.series.measurement.to_string();
+    // `as_str().to_owned()`, not `to_string()`: Display formatting each key
+    // and value was 5.6% of a node's CPU under TSBS load.
+    let measurement = parsed.series.measurement.as_str().to_owned();
 
     let tags: std::collections::BTreeMap<String, String> = parsed
         .series
@@ -177,7 +170,7 @@ fn parsed_line_to_point(
         .as_ref()
         .map(|ts| {
             ts.iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
                 .collect()
         })
         .unwrap_or_default();
@@ -186,7 +179,7 @@ fn parsed_line_to_point(
         .field_set
         .iter()
         .map(|(k, v)| {
-            let name = k.to_string();
+            let name = k.as_str().to_owned();
             let val = lp_field_value_to_domain(v);
             (name, val)
         })
@@ -219,7 +212,7 @@ fn lp_field_value_to_domain(lp: &LpFieldValue<'_>) -> FieldValue {
         LpFieldValue::I64(i) => FieldValue::Integer(*i),
         LpFieldValue::U64(u) => FieldValue::UInteger(*u),
         LpFieldValue::F64(f) => FieldValue::Float(*f),
-        LpFieldValue::String(s) => FieldValue::String(s.to_string()),
+        LpFieldValue::String(s) => FieldValue::String(s.as_str().to_owned()),
         LpFieldValue::Boolean(b) => FieldValue::Boolean(*b),
     }
 }
@@ -391,7 +384,9 @@ mod encode_tests {
     #[test]
     fn blank_lines_do_not_inflate_capacity_hint() {
         let body = vec![b'\n'; 10_000];
-        assert_eq!(estimate_points_capacity(&body), 1);
+        assert!(estimate_points_capacity(&body) <= body.len() / 16 + 1);
+        let lines = "cpu,host=a usage_user=1.5,usage_system=2i 1700000000000000000\n".repeat(100);
+        assert_eq!(estimate_points_capacity(lines.as_bytes()), 101);
         let points = parse_line_body_to_points(&body, None).unwrap();
         assert!(points.is_empty());
     }

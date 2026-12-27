@@ -508,11 +508,27 @@ pub(super) fn build_from_source(
         from,
         outer_condition: stmt.condition.clone(),
     };
+    let pushed_fact = pushed.as_ref().and_then(|p| p.fact.as_deref());
+    let fact_filter = match (
+        mapping.and_then(|m| {
+            latest_points_filter(stmt, m, series.as_ref(), fact_table, pushed_fact)
+                .or_else(|| first_buckets_filter(stmt, m, series.as_ref(), fact_table, pushed_fact))
+        }),
+        pushed_fact,
+    ) {
+        (Some(latest), Some(f)) => Some(format!("{f} AND {latest}")),
+        (Some(latest), None) => Some(latest),
+        (None, f) => f.map(str::to_string),
+    };
     let fact = match mapping {
         Some(m) => build_coalesced_fact_view_filtered(
             &QuotedTableName::new_quoted(fact_table.to_string()),
             m,
-            pushed.as_ref().and_then(|p| p.fact.as_deref()),
+            fact_filter.as_deref(),
+            series
+                .as_ref()
+                .and_then(|s| s.dedup_windows)
+                .filter(|_| wants_dedup_windows(stmt, m)),
         ),
         None => fact_table.to_string(),
     };
@@ -682,6 +698,184 @@ fn pushdown_filter(
         series: selector,
         tag_terms,
     }
+}
+
+/// Whether splitting the dedup by [`super::dedup_windows`] pays for this
+/// query: it reads every series. A tag selector or a latest-points limit
+/// already narrows the rows to few enough that the full dedup is cheap, and
+/// the split's second scan and the part lookup cost more than they save
+/// (on TSBS, one host over 12 hours went from 15 to 33 ms).
+pub fn wants_dedup_windows(stmt: &SelectStatement, m: &ColumnMapping) -> bool {
+    if !m.field_rollups.is_empty() {
+        return false;
+    }
+    let star = !stmt.fields.is_empty()
+        && stmt
+            .fields
+            .iter()
+            .all(|f| matches!(f.expr, Expr::Star | Expr::Wildcard));
+    if star && stmt.limit.is_some() {
+        return false;
+    }
+    let Some(cond) = stmt.condition.as_ref() else {
+        return true;
+    };
+    let mut terms = Vec::new();
+    and_terms(cond, &mut terms);
+    !terms.into_iter().any(|t| {
+        let mut tags = Vec::new();
+        tag_selector(t, m, &mut tags)
+    })
+}
+
+/// For `SELECT * ... [ORDER BY time DESC] LIMIT n` (InfluxDB's "last point
+/// per series" query), the fact rows that can be in the answer: each series'
+/// newest (or oldest) `n` distinct times. LIMIT counts points per series and
+/// a series never spans two output groups, so the answer is drawn from those
+/// rows; selecting them first spares deduplicating the whole table. TSBS
+/// `lastpoint` on 4,000 series and 35M rows went from 14.6 s and 6.3 GB to
+/// 0.16 s and 370 MB.
+///
+/// Only when nothing else can drop a row the limit counted: no aggregate or
+/// transform, no time buckets, a condition of time ranges and pushed tag
+/// selectors only, no `INTO`, and no tombstones (a forced series join): a
+/// tombstoned newest point must give way to the one before it.
+fn latest_points_filter(
+    stmt: &SelectStatement,
+    m: &ColumnMapping,
+    series: Option<&SeriesJoin<'_>>,
+    fact_table: &str,
+    pushed_fact: Option<&str>,
+) -> Option<String> {
+    let sj = series?;
+    if sj.force || stmt.into.is_some() {
+        return None;
+    }
+    let limit = stmt.limit.filter(|n| *n > 0)?;
+    let n = limit.checked_add(stmt.offset.unwrap_or(0))?;
+    let star = !stmt.fields.is_empty()
+        && stmt
+            .fields
+            .iter()
+            .all(|f| matches!(f.expr, Expr::Star | Expr::Wildcard));
+    if !star {
+        return None;
+    }
+    if stmt
+        .group_by
+        .as_ref()
+        .is_some_and(|gb| gb.time_dimension().is_some())
+    {
+        return None;
+    }
+    if let Some(cond) = stmt.condition.as_ref() {
+        let mut terms = Vec::new();
+        and_terms(cond, &mut terms);
+        let pushable = |t: &Expr| {
+            let mut tags = Vec::new();
+            is_time_only_comparison(t) || tag_selector(t, m, &mut tags)
+        };
+        if !terms.into_iter().all(pushable) {
+            return None;
+        }
+    }
+    let desc = stmt.order_by.as_ref().is_some_and(|o| o.time_desc);
+    let filter = pushed_fact
+        .map(|f| format!(" WHERE {f}"))
+        .unwrap_or_default();
+    Some(if n == 1 {
+        let pick = if desc { "max" } else { "min" };
+        format!(
+            "(`series_id`, `time`) IN (SELECT `series_id`, {pick}(`time`) FROM {fact_table}{filter} GROUP BY `series_id`)"
+        )
+    } else {
+        let dir = if desc { "DESC" } else { "ASC" };
+        format!(
+            "(`series_id`, `time`) IN (SELECT `series_id`, `time` FROM (SELECT DISTINCT `series_id`, `time` FROM {fact_table}{filter}) ORDER BY `series_id`, `time` {dir} LIMIT {n} BY `series_id`)"
+        )
+    })
+}
+
+/// For `SELECT <aggregates> ... GROUP BY time(w) LIMIT n` in ascending order
+/// with no tag grouping (TSBS `groupby-orderby-limit`), the fact rows that can
+/// be in the answer: those before the start of the range plus `n + 1`
+/// buckets. With fill the buckets are contiguous from the range's start (the
+/// WHERE clause's lower bound, else the first row), so later rows never reach
+/// the first `n`; selecting them first spares deduplicating and grouping the
+/// rest of the range.
+///
+/// Not with `fill(none)` (empty buckets would not count toward the limit), a
+/// time offset, tags, transforms, `INTO`, tombstones, or, when the range's
+/// start is the first row, any condition that could drop that row.
+fn first_buckets_filter(
+    stmt: &SelectStatement,
+    m: &ColumnMapping,
+    series: Option<&SeriesJoin<'_>>,
+    fact_table: &str,
+    pushed_fact: Option<&str>,
+) -> Option<String> {
+    let sj = series?;
+    if sj.force || stmt.into.is_some() || matches!(stmt.fill, Some(FillOption::None)) {
+        return None;
+    }
+    if stmt.order_by.as_ref().is_some_and(|o| o.time_desc) {
+        return None;
+    }
+    let limit = stmt.limit.filter(|n| *n > 0)?;
+    let buckets = limit
+        .checked_add(stmt.offset.unwrap_or(0))?
+        .checked_add(1)?;
+    let gb = stmt.group_by.as_ref()?;
+    let mut width = None;
+    for d in &gb.dimensions {
+        match d {
+            Dimension::Time {
+                interval,
+                offset: None,
+            } => width = Some(interval.to_nanos()),
+            _ => return None,
+        }
+    }
+    let width = width.filter(|w| *w > 0)?;
+    const PLAIN: &[&str] = &[
+        "mean", "median", "max", "min", "sum", "count", "first", "last", "spread", "stddev",
+    ];
+    let plain_aggregate = |e: &Expr| match e {
+        Expr::Call(c) => {
+            PLAIN.contains(&c.name.to_ascii_lowercase().as_str())
+                && c.args.len() == 1
+                && matches!(c.args[0], Expr::Identifier(_) | Expr::FieldRef { .. })
+        }
+        _ => false,
+    };
+    if stmt.fields.is_empty() || !stmt.fields.iter().all(|f| plain_aggregate(&f.expr)) {
+        return None;
+    }
+    let span = i64::try_from(buckets).ok()?.checked_mul(width)?;
+    let (lower, _) = super::time_bounds::extract_time_bounds(stmt.condition.as_ref());
+    if let Some(lower) = lower {
+        let end = lower.checked_add(span)?;
+        return Some(format!(
+            "`time` < fromUnixTimestamp64Nano(toInt64({end}), 'UTC')"
+        ));
+    }
+    if let Some(cond) = stmt.condition.as_ref() {
+        let mut terms = Vec::new();
+        and_terms(cond, &mut terms);
+        let pushable = |t: &Expr| {
+            let mut tags = Vec::new();
+            is_time_only_comparison(t) || tag_selector(t, m, &mut tags)
+        };
+        if !terms.into_iter().all(pushable) {
+            return None;
+        }
+    }
+    let filter = pushed_fact
+        .map(|f| format!(" WHERE {f}"))
+        .unwrap_or_default();
+    Some(format!(
+        "`time` < (SELECT min(`time`) FROM {fact_table}{filter}) + toIntervalNanosecond({span})"
+    ))
 }
 
 /// Flatten top-level `AND`s into their terms.

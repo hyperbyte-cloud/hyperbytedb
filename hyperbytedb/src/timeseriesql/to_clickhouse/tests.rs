@@ -40,6 +40,7 @@ fn translate_series(stmt: &SelectStatement, m: &ColumnMapping) -> String {
             table: &series,
             force: false,
             tag_columns: &[],
+            dedup_windows: None,
         }),
         None,
     )
@@ -935,6 +936,7 @@ fn mean_on_rollup_measurement_rewrites_to_sum_over_count() {
             table: &series,
             force: false,
             tag_columns: &[],
+            dedup_windows: None,
         }),
         None,
     )
@@ -961,6 +963,7 @@ fn test_tag_field_collision_uses_column_mapping() {
             table: &series,
             force: false,
             tag_columns: &[],
+            dedup_windows: None,
         }),
         None,
     )
@@ -1024,6 +1027,7 @@ fn telegraf_cpu_multi_field_query_coalesces_partial_rows() {
             table: &series,
             force: false,
             tag_columns: &[],
+            dedup_windows: None,
         }),
         None,
     )
@@ -1236,6 +1240,7 @@ fn series_force_join_without_tag_reference() {
             table: &series,
             force: true,
             tag_columns: &[],
+            dedup_windows: None,
         }),
         None,
     )
@@ -1636,4 +1641,198 @@ fn an_unordered_translation_has_no_order_or_fill() {
         unordered.replace('\n', " "),
         ordered[..ordered.find("\nORDER BY").unwrap()].replace('\n', " ")
     );
+}
+
+fn translate_series_forced(stmt: &SelectStatement, m: &ColumnMapping) -> String {
+    let table = test_table();
+    let series = test_series_table();
+    translate_native_table(
+        stmt,
+        table.as_str(),
+        Some(m),
+        Some(SeriesJoin {
+            table: &series,
+            force: true,
+            tag_columns: &[],
+            dedup_windows: None,
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+/// TSBS `lastpoint`: the newest point of every series is picked before the
+/// table is deduplicated.
+#[test]
+fn last_point_per_series_selects_newest_times_first() {
+    let stmt = parse_select(r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#);
+    let sql = translate_series(&stmt, &cpu_mapping());
+    assert!(
+        sql.contains("(`series_id`, `time`) IN (SELECT `series_id`, max(`time`) FROM `mydb_autogen_cpu` GROUP BY `series_id`)"),
+        "{sql}"
+    );
+    assert!(sql.contains("LIMIT 1 BY"), "{sql}");
+}
+
+#[test]
+fn first_points_and_larger_limits_use_distinct_times() {
+    let stmt = parse_select(r#"SELECT * FROM cpu WHERE time >= 0 AND host = 'a' LIMIT 2 OFFSET 1"#);
+    let sql = translate_series(&stmt, &cpu_mapping());
+    assert!(
+        sql.contains("SELECT DISTINCT `series_id`, `time` FROM `mydb_autogen_cpu` WHERE"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("ORDER BY `series_id`, `time` ASC LIMIT 3 BY `series_id`"),
+        "{sql}"
+    );
+}
+
+/// Anything that can drop a row the limit counted keeps the full scan.
+#[test]
+fn last_point_rewrite_skips_queries_it_would_change() {
+    let m = cpu_mapping();
+    for q in [
+        r#"SELECT * FROM cpu WHERE usage_idle > 5 GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
+        r#"SELECT usage_idle FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
+        r#"SELECT max(usage_idle) FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#,
+        r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC"#,
+    ] {
+        let sql = translate_series(&parse_select(q), &m);
+        assert!(!sql.contains("(`series_id`, `time`) IN"), "{q}\n{sql}");
+    }
+    // Tombstones force the series join: a deleted newest point must give way
+    // to the one before it.
+    let stmt = parse_select(r#"SELECT * FROM cpu GROUP BY "host" ORDER BY time DESC LIMIT 1"#);
+    let sql = translate_series_forced(&stmt, &m);
+    assert!(!sql.contains("(`series_id`, `time`) IN"), "{sql}");
+}
+
+/// TSBS `groupby-orderby-limit`: only the first `n + 1` buckets of data are
+/// read, from the lower bound when there is one, else from the first row.
+#[test]
+fn first_buckets_limit_reads_only_their_window() {
+    let m = cpu_mapping();
+    let sql = translate_series(
+        &parse_select(
+            "SELECT max(usage_idle) FROM cpu WHERE time < 600000000000 GROUP BY time(1m) LIMIT 5",
+        ),
+        &m,
+    );
+    assert!(
+        sql.contains("`time` < (SELECT min(`time`) FROM `mydb_autogen_cpu` WHERE")
+            && sql.contains("+ toIntervalNanosecond(360000000000)"),
+        "{sql}"
+    );
+    let sql = translate_series(
+        &parse_select(
+            "SELECT max(usage_idle) FROM cpu WHERE time >= 60000000000 AND usage_idle > 1 GROUP BY time(1m) LIMIT 2 OFFSET 1",
+        ),
+        &m,
+    );
+    assert!(
+        sql.contains("`time` < fromUnixTimestamp64Nano(toInt64(300000000000), 'UTC')"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn first_buckets_limit_skips_queries_it_would_change() {
+    let m = cpu_mapping();
+    for q in [
+        "SELECT max(usage_idle) FROM cpu GROUP BY time(1m) fill(none) LIMIT 5",
+        r#"SELECT max(usage_idle) FROM cpu GROUP BY time(1m), "host" LIMIT 5"#,
+        "SELECT max(usage_idle) FROM cpu GROUP BY time(1m) ORDER BY time DESC LIMIT 5",
+        "SELECT max(usage_idle) FROM cpu WHERE usage_idle > 1 GROUP BY time(1m) LIMIT 5",
+        "SELECT derivative(max(usage_idle)) FROM cpu GROUP BY time(1m) LIMIT 5",
+        "SELECT max(usage_idle) FROM cpu GROUP BY time(1m) LIMIT 5 INTO",
+        "SELECT max(usage_idle) FROM cpu GROUP BY time(1m)",
+    ] {
+        let Ok(stmts) = parser::parse_query(q) else {
+            continue;
+        };
+        let Some(Statement::Select(stmt)) = stmts.into_iter().next() else {
+            continue;
+        };
+        let sql = translate_series(&stmt, &m);
+        assert!(
+            !sql.contains("toIntervalNanosecond")
+                && !sql.contains("fromUnixTimestamp64Nano(toInt64"),
+            "{q}\n{sql}"
+        );
+    }
+}
+
+const S: i64 = 1_000_000_000;
+
+/// Keys can repeat only where two parts' times overlap or in a part not
+/// merged yet; merged parts that only touch share no time.
+#[test]
+fn dedup_windows_cover_overlaps_and_unmerged_parts() {
+    // Merged parts [0,9] and [10,19] touch; [15,24] overlaps the second.
+    let w = dedup_windows(&[(0, 9, 3), (10, 19, 2), (15, 24, 1)]);
+    assert_eq!(w, vec![(15 * S, 20 * S)]);
+    // An unmerged part is a window on its own, merged with any overlap.
+    let w = dedup_windows(&[(0, 9, 3), (30, 31, 0), (31, 40, 2)]);
+    assert_eq!(w, vec![(30 * S, 32 * S)]);
+    assert!(dedup_windows(&[(0, 100, 4)]).is_empty());
+    assert!(dedup_windows(&[]).is_empty());
+}
+
+fn translate_with_windows(q: &str, windows: &[(i64, i64)]) -> String {
+    let table = test_table();
+    let series = test_series_table();
+    translate_native_table(
+        &parse_select(q),
+        table.as_str(),
+        Some(&cpu_mapping()),
+        Some(SeriesJoin {
+            table: &series,
+            force: false,
+            tag_columns: &[],
+            dedup_windows: Some(windows),
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn rows_outside_dedup_windows_skip_the_group_by() {
+    let q = "SELECT mean(usage_idle) FROM cpu WHERE time >= 0 GROUP BY time(1h)";
+    let sql = translate_with_windows(q, &[]);
+    assert!(!sql.contains("argMax"), "{sql}");
+    let sql = translate_with_windows(q, &[(5 * S, 6 * S)]);
+    assert!(
+        sql.contains("NOT ((`time` >= fromUnixTimestamp64Nano(toInt64(5000000000), 'UTC') AND `time` < fromUnixTimestamp64Nano(toInt64(6000000000), 'UTC')))")
+            && sql.contains("UNION ALL")
+            && sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
+        "{sql}"
+    );
+}
+
+/// Rollup columns sum or pick across every row: they always group.
+#[test]
+fn rollup_tables_always_group() {
+    let mut m = cpu_mapping();
+    m.field_rollups.insert(
+        "usage_idle".into(),
+        crate::domain::rollup::RollupCombine::Sum,
+    );
+    let table = test_table();
+    let series = test_series_table();
+    let sql = translate_native_table(
+        &parse_select("SELECT sum(usage_idle) FROM cpu GROUP BY time(1h)"),
+        table.as_str(),
+        Some(&m),
+        Some(SeriesJoin {
+            table: &series,
+            force: false,
+            tag_columns: &[],
+            dedup_windows: Some(&[]),
+        }),
+        None,
+    )
+    .unwrap();
+    assert!(sql.contains("GROUP BY `series_id`, `time`"), "{sql}");
 }

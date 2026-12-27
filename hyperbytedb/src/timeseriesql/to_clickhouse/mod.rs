@@ -18,7 +18,7 @@ pub use rename::rename_time_bucket_alias;
 pub use selectors::{BUCKET_COL, MultiSelector, SelectorKind, TIME_NS_COL, multi_selector};
 pub use time_bounds::extract_time_bounds;
 
-pub use coalesce::build_coalesced_fact_view;
+pub use coalesce::{build_coalesced_fact_view, dedup_windows};
 pub use conditions::translate_condition;
 pub use materialized_view::{
     build_create_fact_materialized_view, build_create_series_materialized_view,
@@ -30,7 +30,7 @@ pub use materialized_view::{
 pub use select::{
     legacy_field_alias, select_has_true_aggregate, select_output_field_name, subquery_source,
     translate_native_table, translate_native_table_unordered, translate_with_source,
-    with_output_names,
+    wants_dedup_windows, with_output_names,
 };
 
 /// `SELECT ... INTO` requires `GROUP BY time(<interval>)` so results are bucketed
@@ -66,4 +66,7 @@ pub struct SeriesJoin<'a> {
     /// Physical column names that actually exist in the series table.
     /// When empty, all tags from the ColumnMapping are projected (backward-compat).
     pub tag_columns: &'a [String],
+    /// Where the fact table can hold two rows for one key, from
+    /// [`dedup_windows`]; rows elsewhere skip the dedup. `None`: everywhere.
+    pub dedup_windows: Option<&'a [(i64, i64)]>,
 }

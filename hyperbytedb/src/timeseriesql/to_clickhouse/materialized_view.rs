@@ -181,7 +181,7 @@ pub fn translate_materialized_view_select_with_source_filter(
     write!(out, "SELECT {}", select_parts.join(", "))?;
     let source_mapping = mapping_with_mv_aggregate_fields(mapping, &stmt.fields);
     let coalesced_source =
-        build_coalesced_fact_view_impl(source_fact, &source_mapping, true, source_filter);
+        build_coalesced_fact_view_impl(source_fact, &source_mapping, true, source_filter, None);
     // ANY LEFT JOIN for consistency with the query path: fact rows whose series
     // row hasn't landed yet must not be silently dropped from the rollup.
     write!(

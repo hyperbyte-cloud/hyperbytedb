@@ -1501,3 +1501,56 @@ async fn tag_value_with_a_tab_round_trips() {
     assert!(stmt.error.is_none(), "{:?}", stmt.error);
     assert_eq!(stmt.series.as_ref().map_or(0, |s| s[0].values.len()), 1);
 }
+
+/// A point written again in a later flush is counted once, and fields from
+/// separate writes of one point combine, on the path that reads rows outside
+/// overlapping parts without deduplicating (a query over every series and
+/// more than an hour). Each flush makes a part; the two parts overlap at the
+/// point's time, so it is deduplicated there.
+#[tokio::test]
+#[serial(chdb)]
+async fn overwritten_points_count_once_across_parts() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let hour = 3_600_000_000_000i64;
+    let t0 = 1_780_000_000_000_000_000i64;
+    // A long run of untouched points in their own part.
+    let mut body = String::new();
+    for i in 0..10 {
+        body.push_str(&format!("m,host=a v=1,w=10 {}\n", t0 + i * hour));
+    }
+    ctx.write_and_flush("testdb", &body).await.unwrap();
+    // The last point again, with a new v, then a field it lacked.
+    let last = t0 + 9 * hour;
+    ctx.write_and_flush("testdb", &format!("m,host=a v=5 {last}"))
+        .await
+        .unwrap();
+    ctx.write_and_flush(
+        "testdb",
+        &format!("m,host=b x=7 {last}\nm,host=b y=8 {last}"),
+    )
+    .await
+    .unwrap();
+    ctx.write_and_flush("testdb", &format!("m,host=b z=9 {last}"))
+        .await
+        .unwrap();
+
+    let resp = ctx
+        .query(
+            "testdb",
+            "SELECT count(v), sum(v), count(w), count(x), count(y), count(z) FROM m",
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.results[0].error.is_none(),
+        "{:?}",
+        resp.results[0].error
+    );
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    let n = |i: usize| row[i].as_f64().unwrap();
+    assert_eq!(n(1), 10.0, "count(v): {row:?}");
+    assert_eq!(n(2), 9.0 + 5.0, "sum(v): {row:?}");
+    assert_eq!(n(3), 10.0, "count(w): {row:?}");
+    assert_eq!((n(4), n(5), n(6)), (1.0, 1.0, 1.0), "x, y, z: {row:?}");
+}
