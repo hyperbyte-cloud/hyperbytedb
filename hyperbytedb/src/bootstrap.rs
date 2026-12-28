@@ -856,8 +856,8 @@ async fn open_chdb(
             "failed to attach restored chDB tables from on-disk metadata"
         ),
     }
-    // Every fact insert carries the column, so a table without it would
-    // refuse writes: fail the start instead.
+    // Reads and merged inserts name the column, so a table without it would
+    // refuse them: fail the start instead.
     let added = catalog::add_field_seqs_columns(&write_chdb).await?;
     if added > 0 {
         tracing::info!(

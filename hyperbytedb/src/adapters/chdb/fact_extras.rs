@@ -497,9 +497,6 @@ impl TableExtras {
         F: FnOnce(RecordBatch) -> Fut,
         Fut: std::future::Future<Output = Result<(), HyperbytedbError>>,
     {
-        // Every insert carries the field versions column, empty where the
-        // rows are single writes.
-        let insert = move |b: RecordBatch| async move { insert(with_field_seqs(b)?).await };
         if !self.is_set_up() {
             let _setup = self.gate.write().await;
             self.ensure(session).await;
@@ -1200,7 +1197,7 @@ fn merge_stored(
     columns[seq_idx] = Arc::new(UInt64Array::from(new_seqs));
     let merged = RecordBatch::try_new(schema, columns)
         .map_err(|e| HyperbytedbError::Internal(format!("merged batch: {e}").into()))?;
-    set_field_seqs(merged, Some(&field_seqs))
+    set_field_seqs(merged, &field_seqs)
 }
 
 /// One row per key of `batch` (`keys` are its rows' keys), in the order
@@ -1278,7 +1275,7 @@ fn fold_repeated(batch: RecordBatch, keys: &[(u64, i64)]) -> Result<RecordBatch,
     }
     let folded = RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
         .map_err(|e| HyperbytedbError::Internal(format!("folded batch: {e}").into()))?;
-    set_field_seqs(folded, Some(&field_seqs))
+    set_field_seqs(folded, &field_seqs)
 }
 
 fn index_of(batch: &RecordBatch, name: &str) -> Result<usize, HyperbytedbError> {
@@ -1329,27 +1326,29 @@ fn read_field_seqs(batch: &RecordBatch) -> Result<Option<FieldSeqs>, Hyperbytedb
     ))
 }
 
-/// `batch` with its [`FIELD_SEQS`] column replaced by `seqs` (empty maps
-/// when `None`), as the last column.
-fn set_field_seqs(
-    batch: RecordBatch,
-    seqs: Option<&FieldSeqs>,
-) -> Result<RecordBatch, HyperbytedbError> {
+/// `batch` with its [`FIELD_SEQS`] column replaced by `seqs`, as the last
+/// column, or without one when every row's is empty: inserts name their
+/// columns, so the table fills in empty maps, and the column costs ordinary
+/// inserts nothing (carrying it on every insert cut TSBS ingest by a fifth).
+fn set_field_seqs(batch: RecordBatch, seqs: &FieldSeqs) -> Result<RecordBatch, HyperbytedbError> {
     use arrow::array::{MapBuilder, StringBuilder, UInt64Builder};
     use arrow::datatypes::{DataType, Field};
 
+    let empty = seqs.iter().all(|r| r.is_empty());
     let mut builder = MapBuilder::new(None, StringBuilder::new(), UInt64Builder::new())
         .with_values_field(Field::new("values", DataType::UInt64, false));
-    for r in 0..batch.num_rows() {
-        if let Some(row) = seqs.and_then(|s| s.get(r)) {
-            for (k, v) in row {
-                builder.keys().append_value(k);
-                builder.values().append_value(*v);
+    if !empty {
+        for r in 0..batch.num_rows() {
+            if let Some(row) = seqs.get(r) {
+                for (k, v) in row {
+                    builder.keys().append_value(k);
+                    builder.values().append_value(*v);
+                }
             }
+            builder
+                .append(true)
+                .map_err(|e| HyperbytedbError::Internal(format!("{FIELD_SEQS}: {e}").into()))?;
         }
-        builder
-            .append(true)
-            .map_err(|e| HyperbytedbError::Internal(format!("{FIELD_SEQS}: {e}").into()))?;
     }
     let map: ArrayRef = Arc::new(builder.finish());
     let schema = batch.schema();
@@ -1361,18 +1360,12 @@ fn set_field_seqs(
             columns.push(c.clone());
         }
     }
-    fields.push(Field::new(FIELD_SEQS, map.data_type().clone(), false));
-    columns.push(map);
+    if !empty {
+        fields.push(Field::new(FIELD_SEQS, map.data_type().clone(), false));
+        columns.push(map);
+    }
     RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
         .map_err(|e| HyperbytedbError::Internal(format!("{FIELD_SEQS}: {e}").into()))
-}
-
-/// `batch` as inserted: with a [`FIELD_SEQS`] column, empty if it had none.
-pub fn with_field_seqs(batch: RecordBatch) -> Result<RecordBatch, HyperbytedbError> {
-    if batch.schema().index_of(FIELD_SEQS).is_ok() {
-        return Ok(batch);
-    }
-    set_field_seqs(batch, None)
 }
 
 /// The `ingest_seq` of the write that set field `name` in row `r`.
@@ -1922,9 +1915,11 @@ mod tests {
         let keys = batch_keys(&b).unwrap();
         let out = match looked_up(kept) {
             Some(row) => merge_stored(b, &keys, &stored(&[row])).unwrap(),
-            None => with_field_seqs(b).unwrap(),
+            None => b,
         };
-        let seqs = read_field_seqs(&out).unwrap().unwrap();
+        let seqs = read_field_seqs(&out)
+            .unwrap()
+            .unwrap_or_else(|| vec![Default::default(); out.num_rows()]);
         let a = out
             .column(4)
             .as_primitive::<arrow::datatypes::Float64Type>();
