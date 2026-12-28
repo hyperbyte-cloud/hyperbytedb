@@ -40,6 +40,9 @@ pub(super) fn translate_aggregate_call(
         }
     };
 
+    if let Some(sql) = translate_window_call(func, &name_upper, group_by, mapping)? {
+        return Ok(sql);
+    }
     let result = match name_upper.as_str() {
         "MEAN" => {
             let arg = get_single_arg(func, "MEAN")?;
@@ -56,14 +59,6 @@ pub(super) fn translate_aggregate_call(
             let f = translate_aggregate_arg(arg, mapping)?;
             wrap_fill(format!("avg({})", f))
         }
-        "MEDIAN" => {
-            let arg = get_single_arg(func, "MEDIAN")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            // InfluxQL median averages the two middle values on even counts;
-            // quantileExactInclusive(0.5) matches that exactly (ClickHouse
-            // `median` is sampling-based and approximate).
-            wrap_fill(format!("quantileExactInclusive(0.5)({})", f))
-        }
         "COUNT" => {
             let arg = get_single_arg(func, "COUNT")?;
             // count(distinct("v")) → exact distinct count.
@@ -78,30 +73,10 @@ pub(super) fn translate_aggregate_call(
                 wrap_fill(format!("count({})", f))
             }
         }
-        "SUM" => {
-            let arg = get_single_arg(func, "SUM")?;
+        "MEDIAN" | "SUM" | "MIN" | "MAX" | "FIRST" | "LAST" | "SPREAD" | "STDDEV" | "MODE" => {
+            let arg = get_single_arg(func, &name_upper)?;
             let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("sum({})", f))
-        }
-        "MIN" => {
-            let arg = get_single_arg(func, "MIN")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("min({})", f))
-        }
-        "MAX" => {
-            let arg = get_single_arg(func, "MAX")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("max({})", f))
-        }
-        "FIRST" => {
-            let arg = get_single_arg(func, "FIRST")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("argMin({}, time)", f))
-        }
-        "LAST" => {
-            let arg = get_single_arg(func, "LAST")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("argMax({}, time)", f))
+            wrap_fill(single_arg_aggregate(&name_upper, &f))
         }
         // Internal, from sharded region queries: the time a FIRST/LAST value
         // comes from. No fill: the coordinator fills after merging.
@@ -132,25 +107,6 @@ pub(super) fn translate_aggregate_call(
             // (for [10,20,30,40] p50 = 20); quantileExactLow matches that.
             wrap_fill(format!("quantileExactLow({})({})", format_float(pct), f))
         }
-        "SPREAD" => {
-            let arg = get_single_arg(func, "SPREAD")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            wrap_fill(format!("(max({}) - min({}))", f, f))
-        }
-        "STDDEV" => {
-            let arg = get_single_arg(func, "STDDEV")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            // InfluxQL stddev is the *sample* standard deviation.
-            wrap_fill(format!("stddevSamp({})", f))
-        }
-        "MODE" => {
-            let arg = get_single_arg(func, "MODE")?;
-            let f = translate_aggregate_arg(arg, mapping)?;
-            // topKWeighted returns an Array; unwrap to a scalar. Still
-            // approximate and tie-breaking is unspecified, unlike InfluxQL's
-            // lowest-value tie-break.
-            wrap_fill(format!("arrayElement(topKWeighted(1)({}, 1), 1)", f))
-        }
         "DISTINCT" => {
             let arg = get_single_arg(func, "DISTINCT")?;
             let f = translate_aggregate_arg(arg, mapping)?;
@@ -158,19 +114,54 @@ pub(super) fn translate_aggregate_call(
             // and — unlike `SELECT DISTINCT` — stays valid inside GROUP BY time().
             format!("arrayJoin(groupUniqArray({}))", f)
         }
+        _ => {
+            return Err(HyperbytedbError::QueryParse(format!(
+                "unsupported aggregate function: {}",
+                func.name
+            )));
+        }
+    };
+
+    Ok(result)
+}
+
+/// The ClickHouse aggregate for an InfluxQL one-argument aggregate over the
+/// column expression `f`.
+fn single_arg_aggregate(name_upper: &str, f: &str) -> String {
+    match name_upper {
+        // InfluxQL median averages the two middle values on even counts;
+        // quantileExactInclusive(0.5) matches that exactly (ClickHouse
+        // `median` is sampling-based and approximate).
+        "MEDIAN" => format!("quantileExactInclusive(0.5)({f})"),
+        "SUM" => format!("sum({f})"),
+        "MIN" => format!("min({f})"),
+        "MAX" => format!("max({f})"),
+        "FIRST" => format!("argMin({f}, time)"),
+        "LAST" => format!("argMax({f}, time)"),
+        "SPREAD" => format!("(max({f}) - min({f}))"),
+        // InfluxQL stddev is the *sample* standard deviation.
+        "STDDEV" => format!("stddevSamp({f})"),
+        // topKWeighted returns an Array; unwrap to a scalar. Still
+        // approximate and tie-breaking is unspecified, unlike InfluxQL's
+        // lowest-value tie-break.
+        _ => format!("arrayElement(topKWeighted(1)({f}, 1), 1)"),
+    }
+}
+
+/// The window (per-point transform) functions: derivative, difference,
+/// moving_average, cumulative_sum and elapsed. `None` for any other name.
+fn translate_window_call(
+    func: &FunctionCall,
+    name_upper: &str,
+    group_by: Option<&GroupBy>,
+    mapping: Option<&ColumnMapping>,
+) -> Result<Option<String>, HyperbytedbError> {
+    let sql = match name_upper {
         "DERIVATIVE" | "NON_NEGATIVE_DERIVATIVE" => {
-            let field_arg = get_single_arg(func, &name_upper)?;
+            let field_arg = get_single_arg(func, name_upper)?;
             let f = translate_field_or_nested(field_arg, group_by, mapping)?;
             let window = build_window_clause(group_by, mapping)?;
-            let unit_nanos: i64 = if func.args.len() >= 2 {
-                match &func.args[1] {
-                    Expr::DurationLiteral(d) => d.to_nanos(),
-                    _ => 1_000_000_000,
-                }
-            } else {
-                1_000_000_000
-            };
-            let unit_seconds = format_float(unit_nanos as f64 / 1_000_000_000.0);
+            let unit_seconds = unit_seconds(func);
             let delta_value = format!("({f} - lagInFrame({f}, 1) {window})");
             // Use toFloat64() to get Unix timestamps as seconds (Float64)
             // for correct arithmetic regardless of DateTime/DateTime64 type.
@@ -185,7 +176,7 @@ pub(super) fn translate_aggregate_call(
             }
         }
         "DIFFERENCE" | "NON_NEGATIVE_DIFFERENCE" => {
-            let arg = get_single_arg(func, &name_upper)?;
+            let arg = get_single_arg(func, name_upper)?;
             let f = translate_field_or_nested(arg, group_by, mapping)?;
             let window = build_window_clause(group_by, mapping)?;
             let diff = format!("({f} - lagInFrame({f}, 1) {window})");
@@ -207,23 +198,7 @@ pub(super) fn translate_aggregate_call(
                     ));
                 }
             };
-            let partition_tags: Vec<&str> =
-                group_by.map(|gb| gb.tag_dimensions()).unwrap_or_default();
-            let partition_clause = if partition_tags.is_empty() {
-                String::new()
-            } else {
-                let p = partition_tags
-                    .iter()
-                    .map(|t| {
-                        let phys = mapping
-                            .map(|m| m.physical_tag_column_name(t))
-                            .unwrap_or_else(|| t.to_string());
-                        Ok(quote_phys_identifier(&phys))
-                    })
-                    .collect::<Result<Vec<String>, HyperbytedbError>>()?
-                    .join(", ");
-                format!("PARTITION BY {p} ")
-            };
+            let partition_clause = partition_clause(group_by, mapping);
             // InfluxQL emits moving_average values only once the window holds N
             // points; gate on the frame's non-null count so shorter leading
             // frames yield NULL (filtered for per-point transforms).
@@ -237,23 +212,7 @@ pub(super) fn translate_aggregate_call(
             let arg = get_single_arg(func, "CUMULATIVE_SUM")?;
             let f = translate_field_or_nested(arg, group_by, mapping)?;
             let time_ref = window_time_ref(group_by);
-            let partition_tags: Vec<&str> =
-                group_by.map(|gb| gb.tag_dimensions()).unwrap_or_default();
-            let partition_clause = if partition_tags.is_empty() {
-                String::new()
-            } else {
-                let p = partition_tags
-                    .iter()
-                    .map(|t| {
-                        let phys = mapping
-                            .map(|m| m.physical_tag_column_name(t))
-                            .unwrap_or_else(|| t.to_string());
-                        Ok(quote_phys_identifier(&phys))
-                    })
-                    .collect::<Result<Vec<String>, HyperbytedbError>>()?
-                    .join(", ");
-                format!("PARTITION BY {p} ")
-            };
+            let partition_clause = partition_clause(group_by, mapping);
             format!(
                 "sum({f}) OVER ({partition_clause}ORDER BY {time_ref} ROWS UNBOUNDED PRECEDING)"
             )
@@ -262,15 +221,7 @@ pub(super) fn translate_aggregate_call(
             let _field_arg = get_single_arg(func, "ELAPSED")?;
             let time_ref = window_time_ref(group_by);
             let window = build_window_clause(group_by, mapping)?;
-            let unit_nanos: i64 = if func.args.len() >= 2 {
-                match &func.args[1] {
-                    Expr::DurationLiteral(d) => d.to_nanos(),
-                    _ => 1_000_000_000,
-                }
-            } else {
-                1_000_000_000
-            };
-            let unit_seconds = format_float(unit_nanos as f64 / 1_000_000_000.0);
+            let unit_seconds = unit_seconds(func);
             // toNullable: lagInFrame on the non-Nullable time column would
             // default to epoch 0 out-of-frame, making the first row a huge
             // elapsed value instead of NULL (InfluxQL omits the first point).
@@ -278,15 +229,38 @@ pub(super) fn translate_aggregate_call(
                 "((toFloat64({time_ref}) - toFloat64(lagInFrame(toNullable({time_ref}), 1) {window})) / {unit_seconds})"
             )
         }
-        _ => {
-            return Err(HyperbytedbError::QueryParse(format!(
-                "unsupported aggregate function: {}",
-                func.name
-            )));
-        }
+        _ => return Ok(None),
     };
+    Ok(Some(sql))
+}
 
-    Ok(result)
+/// The unit a derivative or elapsed is in, in seconds: the call's duration
+/// argument, else one second.
+fn unit_seconds(func: &FunctionCall) -> String {
+    let unit_nanos = match func.args.get(1) {
+        Some(Expr::DurationLiteral(d)) => d.to_nanos(),
+        _ => 1_000_000_000,
+    };
+    format_float(unit_nanos as f64 / 1_000_000_000.0)
+}
+
+/// `PARTITION BY <tags> ` for the query's GROUP BY tags, or nothing.
+fn partition_clause(group_by: Option<&GroupBy>, mapping: Option<&ColumnMapping>) -> String {
+    let tags: Vec<&str> = group_by.map(|gb| gb.tag_dimensions()).unwrap_or_default();
+    if tags.is_empty() {
+        return String::new();
+    }
+    let cols = tags
+        .iter()
+        .map(|t| {
+            let phys = mapping
+                .map(|m| m.physical_tag_column_name(t))
+                .unwrap_or_else(|| t.to_string());
+            quote_phys_identifier(&phys)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("PARTITION BY {cols} ")
 }
 
 pub(super) fn translate_aggregate_arg(
