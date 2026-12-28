@@ -1448,9 +1448,7 @@ impl ChdbNativeAdapter {
             .iter()
             .map(|p| series_id_for_point(p.borrow()))
             .collect();
-        let new_series_batch = self
-            .build_new_series_batch(key, &ensured, points, &sids)
-            .await?;
+        let new_series_batch = self.build_new_series_batch(key, &ensured, points, &sids)?;
         stage.lap("new_series");
 
         let seqs: Vec<u64> = (0..points.len() as u64)
@@ -1463,7 +1461,7 @@ impl ChdbNativeAdapter {
         Ok(PreparedMeasurementBatch {
             measurement: key.measurement.clone(),
             table_name: ensured.table.clone(),
-            series_table_name: ensured.series_table.clone(),
+            series_table_name: ensured.series_table,
             batch: Arc::new(batch),
             row_count: points.len(),
             min_time,
@@ -1472,7 +1470,7 @@ impl ChdbNativeAdapter {
         })
     }
 
-    async fn build_new_series_batch<P: Borrow<Point> + Sync>(
+    fn build_new_series_batch<P: Borrow<Point> + Sync>(
         &self,
         key: &TableKey,
         ensured: &EnsuredTable,

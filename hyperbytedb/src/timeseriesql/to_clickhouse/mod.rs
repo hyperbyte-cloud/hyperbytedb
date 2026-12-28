@@ -23,10 +23,10 @@ pub use coalesce::{build_coalesced_fact_view, dedup_windows};
 pub use conditions::translate_condition;
 pub use materialized_view::{
     build_create_fact_materialized_view, build_create_series_materialized_view,
-    cq_time_window_condition, prepare_cq_select, strip_time_predicates, translate_bounded_cq_into,
+    cq_time_window_condition, prepare_cq_select, strip_time_predicates,
     translate_materialized_view_backfill, translate_materialized_view_select,
     translate_materialized_view_select_with_source_filter,
-    translate_materialized_view_series_select, translate_select_into, translate_select_into_native,
+    translate_materialized_view_series_select, translate_select_into,
 };
 pub use select::{
     legacy_field_alias, select_has_true_aggregate, select_output_field_name, subquery_source,

@@ -348,22 +348,6 @@ pub trait MetadataPort: Send + Sync {
         Ok(Some(ids[ids.len() / 2]))
     }
 
-    /// Resolve a single `series_id` to its tag set.
-    async fn get_series(
-        &self,
-        db: &str,
-        rp: &str,
-        measurement: &str,
-        series_id: u64,
-    ) -> Result<Option<BTreeMap<String, String>>, HyperbytedbError> {
-        Ok(self
-            .list_series(db, rp, measurement)
-            .await?
-            .into_iter()
-            .find(|(id, _)| *id == series_id)
-            .map(|(_, tags)| tags))
-    }
-
     /// Populate the in-memory series dedup set from durable metadata (startup).
     async fn warm_series(&self) -> Result<usize, HyperbytedbError> {
         let _ = self;

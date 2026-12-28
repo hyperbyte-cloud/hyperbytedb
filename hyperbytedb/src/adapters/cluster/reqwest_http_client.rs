@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::adapters::cluster::dns_cache::CachingResolver;
+use crate::error::error_chain;
 use crate::ports::http_client::{HttpClientError, HttpClientPort, PeerRequest, PeerResponse};
 use crate::ports::peer_http::{PeerClientOptions, PeerConnections};
 
@@ -112,19 +113,6 @@ impl reqwest::dns::Resolve for CachingResolver {
             Ok(addrs)
         })
     }
-}
-
-/// `e` and its causes, joined: reqwest's own message ("error sending request
-/// for url ...") hides whether the peer refused, reset or timed out.
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut out = e.to_string();
-    let mut cause = e.source();
-    while let Some(c) = cause {
-        out.push_str(": ");
-        out.push_str(&c.to_string());
-        cause = c.source();
-    }
-    out
 }
 
 #[cfg(all(test, not(madsim)))]

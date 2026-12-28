@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod backup;
 pub mod chdb;
 pub mod cluster;
 pub mod http;
