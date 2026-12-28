@@ -30,6 +30,7 @@ use crate::domain::continuous_query::ContinuousQueryDef;
 use crate::domain::cq_schedule::{coverage_window, should_run};
 use crate::domain::database::Precision;
 use crate::domain::measurement::MeasurementMeta;
+use crate::domain::point::Point;
 use crate::domain::query_result::{QueryResponse, SeriesResult, StatementResult};
 use crate::domain::sharding::query_merge::{
     merge_materialized_rollup_results, merge_sharded_query_results, prepare_sharded_region_query,
@@ -2577,6 +2578,8 @@ async fn series_table_columns(
         .collect())
 }
 
+/// Write `series` (a `SELECT ... INTO` result) to `measurement` and return
+/// how many points that was.
 async fn write_series_as_points(
     svc: &QueryServiceImpl,
     db: &str,
@@ -2584,26 +2587,42 @@ async fn write_series_as_points(
     measurement: &str,
     series: &[SeriesResult],
 ) -> Result<u64, HyperbytedbError> {
-    use crate::domain::point::{FieldValue, Point};
-    use crate::ports::metadata::MeasurementMeta;
-    use crate::ports::wal::WalEntry;
+    let (points, tag_keys) = series_to_points(measurement, series);
+    if points.is_empty() {
+        return Ok(0);
+    }
+    let count = points.len() as u64;
+    crate::application::ingest_metadata::validate_point_count(
+        points.len(),
+        svc.max_points_per_request,
+    )?;
+    register_into_measurement(svc, db, rp, measurement, &points, tag_keys).await?;
+    match svc.shard_routing.as_ref() {
+        Some(ctx) => write_into_sharded(svc, ctx, db, rp, points).await?,
+        None => write_into_unsharded(svc, db, rp, points).await?,
+    }
+    Ok(count)
+}
+
+/// The rows of `series` as points of `measurement`, and every tag key they
+/// carry. A row's `time` column is its timestamp (now if it has none); its
+/// other non-tag columns are its fields, and a row without any is skipped.
+fn series_to_points(
+    measurement: &str,
+    series: &[SeriesResult],
+) -> (Vec<Point>, std::collections::BTreeSet<String>) {
+    use crate::domain::point::FieldValue;
     use std::collections::BTreeMap;
 
-    let mut total_count = 0u64;
-    let mut all_points = Vec::new();
-    let mut tag_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-
+    let mut points = Vec::new();
+    let mut tag_keys = std::collections::BTreeSet::new();
     for sr in series {
         let tags: BTreeMap<String, String> =
             sr.tags.clone().map(BTreeMap::from_iter).unwrap_or_default();
-        for key in tags.keys() {
-            tag_keys.insert(key.clone());
-        }
-
+        tag_keys.extend(tags.keys().cloned());
         for row in &sr.values {
             let mut fields = BTreeMap::new();
             let mut timestamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-
             for (i, col) in sr.columns.iter().enumerate() {
                 if col == "time" {
                     if let Some(serde_json::Value::Number(n)) = row.get(i) {
@@ -2620,182 +2639,191 @@ async fn write_series_as_points(
                 if tags.contains_key(col) {
                     continue;
                 }
-                if let Some(val) = row.get(i) {
-                    match val {
-                        serde_json::Value::Number(n) => {
-                            if let Some(f) = n.as_f64() {
-                                fields.insert(col.clone(), FieldValue::Float(f));
-                            } else if let Some(i) = n.as_i64() {
-                                fields.insert(col.clone(), FieldValue::Integer(i));
-                            }
-                        }
-                        serde_json::Value::String(s) => {
-                            fields.insert(col.clone(), FieldValue::String(s.clone()));
-                        }
-                        serde_json::Value::Bool(b) => {
-                            fields.insert(col.clone(), FieldValue::Boolean(*b));
-                        }
-                        _ => {}
-                    }
+                let value = match row.get(i) {
+                    Some(serde_json::Value::Number(n)) => n
+                        .as_f64()
+                        .map(FieldValue::Float)
+                        .or_else(|| n.as_i64().map(FieldValue::Integer)),
+                    Some(serde_json::Value::String(s)) => Some(FieldValue::String(s.clone())),
+                    Some(serde_json::Value::Bool(b)) => Some(FieldValue::Boolean(*b)),
+                    _ => None,
+                };
+                if let Some(v) = value {
+                    fields.insert(col.clone(), v);
                 }
             }
-
             if !fields.is_empty() {
-                all_points.push(Point {
+                points.push(Point {
                     measurement: measurement.to_string(),
                     tags: tags.clone(),
                     fields,
                     timestamp,
                     series_id_cache: Default::default(),
                 });
-                total_count += 1;
             }
         }
     }
+    (points, tag_keys)
+}
 
-    if !all_points.is_empty() {
-        crate::application::ingest_metadata::validate_point_count(
-            all_points.len(),
-            svc.max_points_per_request,
-        )?;
-        // Register metadata
-        let mut field_types = std::collections::HashMap::new();
-        for p in &all_points {
-            for (k, v) in &p.fields {
-                field_types.insert(k.clone(), v.type_discriminant());
-            }
+/// Register the destination's fields (each point's type, the last one
+/// seen winning) and tag keys.
+async fn register_into_measurement(
+    svc: &QueryServiceImpl,
+    db: &str,
+    rp: &str,
+    measurement: &str,
+    points: &[Point],
+    tag_keys: std::collections::BTreeSet<String>,
+) -> Result<(), HyperbytedbError> {
+    let mut field_types = std::collections::HashMap::new();
+    for p in points {
+        for (k, v) in &p.fields {
+            field_types.insert(k.clone(), v.type_discriminant());
         }
-        let meta = MeasurementMeta {
-            name: measurement.to_string(),
-            field_types,
-            tag_keys: tag_keys.into_iter().collect(),
-            ..Default::default()
+    }
+    let meta = MeasurementMeta {
+        name: measurement.to_string(),
+        field_types,
+        tag_keys: tag_keys.into_iter().collect(),
+        ..Default::default()
+    };
+    svc.metadata.register_measurement(db, rp, &meta).await
+}
+
+/// Sharded: points of regions this node does not hold go to their owners;
+/// the rest go to the local WAL and are replicated to each region's peers.
+async fn write_into_sharded(
+    svc: &QueryServiceImpl,
+    ctx: &crate::application::shard_routing::ShardRoutingContext,
+    db: &str,
+    rp: &str,
+    points: Vec<Point>,
+) -> Result<(), HyperbytedbError> {
+    use crate::application::ingest_metadata::prepare_batch_metadata;
+    use crate::application::shard_routing::{
+        forward_shard_write_to_region, partition_points, region_by_id, region_replication_targets,
+    };
+    use crate::application::wal_append::append_points_with_prepared;
+    use futures::stream::{StreamExt, TryStreamExt as _};
+
+    let buckets = partition_points(ctx, db, rp, points).await?;
+
+    // Concurrent forward fan-out (bounded), matching the ingestion path.
+    const FORWARD_CONCURRENCY: usize = 32;
+    let forwards = buckets.forward.into_values().map(|fwd_points| async move {
+        forward_shard_write_to_region(ctx, db, rp, Some("ns"), &fwd_points).await
+    });
+    futures::stream::iter(forwards)
+        .buffer_unordered(FORWARD_CONCURRENCY)
+        .try_collect::<Vec<()>>()
+        .await?;
+
+    if buckets.local.is_empty() {
+        return Ok(());
+    }
+    let all_local: Vec<Point> = buckets.local.values().flatten().cloned().collect();
+    prepare_batch_metadata(
+        &svc.metadata,
+        db,
+        rp,
+        &all_local,
+        &crate::application::ingest_metadata::IngestCardinalityLimits::unlimited(),
+        None,
+    )
+    .await?;
+    let version = svc.wal.reserve_version(all_local.len() as u64);
+    let wal_seq = append_points_with_prepared(
+        svc.wal.as_ref(),
+        Some(&svc.points_sink),
+        db,
+        rp,
+        all_local,
+        svc.node_id,
+        svc.max_points_per_request,
+        version,
+    )
+    .await?;
+    let Some(replication_port) = svc.replication_port.as_ref() else {
+        return Ok(());
+    };
+    let map = ctx.shard_map.snapshot().await?;
+    for (region_id, region_points) in buckets.local {
+        let Some(region) = region_by_id(&map, region_id) else {
+            continue;
         };
-        svc.metadata.register_measurement(db, rp, &meta).await?;
+        let body = encode_points_to_line_protocol(&region_points, Precision::Nanosecond)?;
+        let targets = region_replication_targets(ctx, &region).await;
+        dispatch_outbound_replication(
+            Arc::clone(replication_port),
+            svc.node_id,
+            &svc.replication_config,
+            OutboundReplicationBatch {
+                database: db.to_string(),
+                retention_policy: rp.to_string(),
+                precision: Some("ns".to_string()),
+                body,
+                wal_seq,
+                target_node_ids: Some(targets),
+                region_id: Some(region.region_id),
+                version,
+                applied_index: 0,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
 
-        if let Some(ctx) = svc.shard_routing.as_ref() {
-            use crate::application::ingest_metadata::prepare_batch_metadata;
-            use crate::application::replication_dispatch::dispatch_outbound_replication;
-            use crate::application::shard_routing::{
-                forward_shard_write_to_region, partition_points, region_by_id,
-                region_replication_targets,
-            };
-            use crate::application::wal_append::append_points_with_prepared;
+/// Unsharded: the local WAL, then every peer.
+async fn write_into_unsharded(
+    svc: &QueryServiceImpl,
+    db: &str,
+    rp: &str,
+    points: Vec<Point>,
+) -> Result<(), HyperbytedbError> {
+    use crate::ports::wal::WalEntry;
 
-            let buckets = partition_points(ctx, db, rp, all_points).await?;
-
-            // Concurrent forward fan-out (bounded), matching the ingestion path.
-            const FORWARD_CONCURRENCY: usize = 32;
-            let forwards = buckets.forward.into_values().map(|fwd_points| async move {
-                forward_shard_write_to_region(ctx, db, rp, Some("ns"), &fwd_points).await
-            });
-            use futures::stream::{StreamExt, TryStreamExt as _};
-            futures::stream::iter(forwards)
-                .buffer_unordered(FORWARD_CONCURRENCY)
-                .try_collect::<Vec<()>>()
-                .await?;
-
-            if !buckets.local.is_empty() {
-                let mut all_local = Vec::new();
-                for pts in buckets.local.values() {
-                    all_local.extend(pts.iter().cloned());
-                }
-                prepare_batch_metadata(
-                    &svc.metadata,
-                    db,
-                    rp,
-                    &all_local,
-                    &crate::application::ingest_metadata::IngestCardinalityLimits::unlimited(),
-                    None,
-                )
-                .await?;
-                let version = svc.wal.reserve_version(all_local.len() as u64);
-                let wal_seq = append_points_with_prepared(
-                    svc.wal.as_ref(),
-                    Some(&svc.points_sink),
-                    db,
-                    rp,
-                    all_local,
-                    svc.node_id,
-                    svc.max_points_per_request,
-                    version,
-                )
-                .await?;
-                let map = ctx.shard_map.snapshot().await?;
-                for (region_id, region_points) in buckets.local {
-                    let Some(region) = region_by_id(&map, region_id) else {
-                        continue;
-                    };
-                    let local_body =
-                        encode_points_to_line_protocol(&region_points, Precision::Nanosecond)?;
-                    let targets = region_replication_targets(ctx, &region).await;
-                    if let Some(ref replication_port) = svc.replication_port {
-                        dispatch_outbound_replication(
-                            Arc::clone(replication_port),
-                            svc.node_id,
-                            &svc.replication_config,
-                            OutboundReplicationBatch {
-                                database: db.to_string(),
-                                retention_policy: rp.to_string(),
-                                precision: Some("ns".to_string()),
-                                body: local_body,
-                                wal_seq,
-                                target_node_ids: Some(targets),
-                                region_id: Some(region.region_id),
-                                version,
-                                applied_index: 0,
-                            },
-                        )
-                        .await?;
-                    }
-                }
-            }
-            return Ok(total_count);
-        }
-
-        let replication_body = if svc.replication_port.is_some() {
-            Some(encode_points_to_line_protocol(
-                &all_points,
-                Precision::Nanosecond,
-            )?)
-        } else {
-            None
-        };
-        let version = svc.wal.reserve_version(all_points.len() as u64);
-        let entry = WalEntry {
+    let replication_body = match svc.replication_port {
+        Some(_) => Some(encode_points_to_line_protocol(
+            &points,
+            Precision::Nanosecond,
+        )?),
+        None => None,
+    };
+    let version = svc.wal.reserve_version(points.len() as u64);
+    let wal_seq = svc
+        .wal
+        .append(WalEntry {
             database: db.to_string(),
             retention_policy: rp.to_string(),
-            points: all_points,
+            points,
             origin_node_id: svc.node_id,
             version,
-        };
-        let wal_seq = svc.wal.append(entry).await?;
-
-        if let Some(ref replication_port) = svc.replication_port
-            && let Some(body) = replication_body
-        {
-            dispatch_outbound_replication(
-                Arc::clone(replication_port),
-                svc.node_id,
-                &svc.replication_config,
-                OutboundReplicationBatch {
-                    database: db.to_string(),
-                    retention_policy: rp.to_string(),
-                    precision: Some("ns".to_string()),
-                    body,
-                    wal_seq,
-                    target_node_ids: None,
-                    // Unsharded SELECT..INTO: no region scoping.
-                    region_id: None,
-                    version,
-                    applied_index: 0,
-                },
-            )
-            .await?;
-        }
+        })
+        .await?;
+    if let (Some(replication_port), Some(body)) = (svc.replication_port.as_ref(), replication_body)
+    {
+        dispatch_outbound_replication(
+            Arc::clone(replication_port),
+            svc.node_id,
+            &svc.replication_config,
+            OutboundReplicationBatch {
+                database: db.to_string(),
+                retention_policy: rp.to_string(),
+                precision: Some("ns".to_string()),
+                body,
+                wal_seq,
+                target_node_ids: None,
+                // Unsharded SELECT..INTO: no region scoping.
+                region_id: None,
+                version,
+                applied_index: 0,
+            },
+        )
+        .await?;
     }
-
-    Ok(total_count)
+    Ok(())
 }
 
 /// Run `SELECT ... INTO ...` and return the number of points written.
