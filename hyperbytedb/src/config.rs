@@ -447,8 +447,9 @@ pub struct StorageConfig {
     #[serde(default = "default_wal_format")]
     pub wal_format: String,
     /// Compress `bincode` WAL entries (zstd). Releases before 1.0 cannot read
-    /// compressed entries: to downgrade, turn this off and let the WAL drain
-    /// (flush) first.
+    /// compressed entries: to downgrade, turn this off and wait until every
+    /// entry written before is truncated, not only flushed (peers' acks and a
+    /// sharded node's byte margin keep flushed entries).
     #[serde(default = "default_true")]
     pub wal_compression: bool,
 }
