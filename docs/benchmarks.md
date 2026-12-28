@@ -96,21 +96,12 @@ Synthetic lines: `bench,host=bench v={i} {ts}` with millisecond timestamps.
 cargo bench --bench ingestion_columnar
 ```
 
-### Point-expansion path
-
-| Group | Function | What it measures |
-|-------|----------|------------------|
-| `columnar_decode` | `parse_1000` | msgpack → `Vec<Point>` |
-| `columnar_metadata` | `prepare_batch_metadata_1000` | Points + metadata |
-| `columnar_wal` | `metadata_plus_wal_append_1000` | Full WAL path |
-
 ### Fast path
 
 | Group | Function | What it measures |
 |-------|----------|------------------|
 | `columnar_decode_fast` | `decode_only_1000` | `decode_columnar_batch` |
 | `columnar_decode_fast` | `decode_to_points_1000` | Decode + `columnar_batch_to_points` |
-| `columnar_decode_fast` | `decode_to_record_batch_1000` | Decode + Arrow `RecordBatch` |
 | `columnar_metadata_fast` | `prepare_columnar_metadata_1000` | Structured batch + metadata |
 | `columnar_wal_fast` | `fast_metadata_plus_wal_append_1000` | Fast path + WAL |
 

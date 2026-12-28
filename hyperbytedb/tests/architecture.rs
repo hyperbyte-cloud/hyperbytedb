@@ -5,7 +5,9 @@
 //! - `application/` does not import `adapters`;
 //! - `adapters/` imports `application` only from the driving adapters
 //!   (`adapters/http/`) and the Raft state machine
-//!   (`adapters/cluster/raft/{log_store,state_machine}.rs`).
+//!   (`adapters/cluster/raft/{log_store,state_machine}.rs`);
+//! - `domain/` and `application/` name none of the infrastructure crates in
+//!   [`INFRA_CRATES`]: they reach those through `ports/`.
 //!
 //! Test modules (`#[cfg(test)] mod … { … }`, or `#[cfg(all(test, …))]`)
 //! and comments are not checked.
@@ -17,6 +19,25 @@ use std::path::{Path, PathBuf};
 const ALLOWLIST: &[&str] = &[];
 
 const LAYERS: [&str; 3] = ["adapters", "application", "ports"];
+
+/// Crates only `adapters/`, `ports/` and the composition code may name.
+const INFRA_CRATES: [&str; 5] = ["axum", "chdb_rust", "openraft", "reqwest", "rocksdb"];
+
+/// The infrastructure crates named on `line` as a path (`openraft::X`).
+fn infra_crates(line: &str) -> Vec<&'static str> {
+    INFRA_CRATES
+        .into_iter()
+        .filter(|krate| {
+            let needle = format!("{krate}::");
+            line.match_indices(&needle).any(|(i, _)| {
+                line[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':'))
+            })
+        })
+        .collect()
+}
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -163,6 +184,11 @@ fn forbidden_imports(src_root: &Path) -> Vec<String> {
             if line.starts_with("//") {
                 continue;
             }
+            if matches!(layer, "domain" | "application") {
+                for krate in infra_crates(line) {
+                    findings.push(format!("{rel}:{}: {layer} uses {krate}", n + 1));
+                }
+            }
             let mut paths: Vec<(usize, &'static str, String)> = Vec::new();
             let mut rest = line;
             if group.is_none()
@@ -242,6 +268,15 @@ fn scanner_flags_a_domain_adapter_import() {
          use crate::{\n    domain::Z,\n    application::svc::{A, B},\n};\n",
     )
     .unwrap();
+    // Infrastructure crates, but not a path that merely ends in one.
+    std::fs::write(
+        domain.join("z.rs"),
+        "use openraft::RaftMetrics;\n\
+         use crate::domain::rocksdb::X;\n\
+         #[cfg(test)]\n\
+         mod tests {\n    use axum::Router;\n}\n",
+    )
+    .unwrap();
     let findings = forbidden_imports(dir.path());
     assert_eq!(
         findings,
@@ -249,6 +284,7 @@ fn scanner_flags_a_domain_adapter_import() {
             "domain/x.rs:1: domain imports crate::adapters::wal",
             "domain/y.rs:1: domain imports crate::adapters::chdb::X",
             "domain/y.rs:2: domain imports crate::application::svc",
+            "domain/z.rs:1: domain uses openraft",
         ]
     );
 }

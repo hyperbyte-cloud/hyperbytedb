@@ -1,7 +1,7 @@
 //! Columnar msgpack ingestion benchmarks (`cargo bench --bench ingestion_columnar`).
 //!
-//! Measures decode-only, decode + metadata registration, and full WAL append on a temp RocksDB.
-//! Includes both the original Point-expansion path and the new fast-path.
+//! Measures the path `/write` runs for columnar bodies: decode, metadata
+//! registration, and WAL append on a temp RocksDB.
 
 // Real chDB: not built under `cfg(madsim)`.
 #![cfg_attr(madsim, no_main)]
@@ -15,11 +15,10 @@ use hyperbytedb::adapters::metadata::rocksdb_meta::RocksDbMetadata;
 use hyperbytedb::adapters::wal::batching_wal::BatchingWal;
 use hyperbytedb::adapters::wal::rocksdb_wal::RocksDbWal;
 use hyperbytedb::application::columnar_msgpack::{
-    ColumnarMsgpackBatch, columnar_batch_to_points, columnar_batch_to_record_batch,
-    decode_columnar_batch, parse_columnar_msgpack_to_points,
+    ColumnarMsgpackBatch, columnar_batch_to_points, decode_columnar_batch,
 };
 use hyperbytedb::application::ingest_metadata::{
-    IngestCardinalityLimits, IngestSchemaCache, prepare_batch_metadata, prepare_columnar_metadata,
+    IngestCardinalityLimits, IngestSchemaCache, prepare_columnar_metadata,
 };
 use hyperbytedb::domain::wal::WalEntry;
 use hyperbytedb::ports::metadata::MetadataPort;
@@ -85,98 +84,6 @@ fn build_batch(n: usize) -> ColumnarMsgpackBatch {
     }
 }
 
-// ---------- Original path benchmarks ----------
-
-fn bench_decode(c: &mut Criterion) {
-    let body = build_batch_bytes(BATCH as usize);
-    let mut group = c.benchmark_group("columnar_decode");
-    group.throughput(Throughput::Elements(BATCH));
-    group.bench_function(format!("parse_{BATCH}"), |b| {
-        b.iter(|| {
-            parse_columnar_msgpack_to_points(black_box(&body), Some("ms")).unwrap();
-        });
-    });
-    group.finish();
-}
-
-fn bench_metadata(c: &mut Criterion) {
-    let body = build_batch_bytes(BATCH as usize);
-    let rt = Runtime::new().expect("runtime");
-    let tmpdir = tempfile::tempdir().expect("tmpdir");
-    let meta_dir = tmpdir.path().join("meta");
-    std::fs::create_dir_all(&meta_dir).unwrap();
-    let metadata: Arc<RocksDbMetadata> = Arc::new(RocksDbMetadata::open(&meta_dir).unwrap());
-    rt.block_on(metadata.create_database("benchdb")).unwrap();
-    let meta_port: Arc<dyn MetadataPort> = metadata;
-
-    let limits = IngestCardinalityLimits::default();
-    let cache = IngestSchemaCache::new();
-
-    let mut group = c.benchmark_group("columnar_metadata");
-    group.throughput(Throughput::Elements(BATCH));
-    group.bench_function(format!("prepare_batch_metadata_{BATCH}"), |b| {
-        b.iter(|| {
-            let points =
-                parse_columnar_msgpack_to_points(black_box(&body), Some("ms")).expect("parse");
-            rt.block_on(prepare_batch_metadata(
-                &meta_port,
-                "benchdb",
-                "autogen",
-                &points,
-                &limits,
-                Some(&cache),
-            ))
-            .expect("metadata");
-        });
-    });
-    group.finish();
-}
-
-fn bench_wal(c: &mut Criterion) {
-    let body = build_batch_bytes(BATCH as usize);
-    let rt = Runtime::new().expect("runtime");
-    let tmpdir = tempfile::tempdir().expect("tmpdir");
-    let meta_dir = tmpdir.path().join("meta");
-    let wal_dir = tmpdir.path().join("wal");
-    std::fs::create_dir_all(&meta_dir).unwrap();
-    std::fs::create_dir_all(&wal_dir).unwrap();
-    let metadata: Arc<RocksDbMetadata> = Arc::new(RocksDbMetadata::open(&meta_dir).unwrap());
-    let wal: Arc<RocksDbWal> = Arc::new(RocksDbWal::open(&wal_dir).unwrap());
-    rt.block_on(metadata.create_database("benchdb")).unwrap();
-    let meta_port: Arc<dyn MetadataPort> = metadata;
-
-    let limits = IngestCardinalityLimits::default();
-    let cache = IngestSchemaCache::new();
-
-    let mut group = c.benchmark_group("columnar_wal");
-    group.throughput(Throughput::Elements(BATCH));
-    group.sample_size(20);
-    group.bench_function(format!("metadata_plus_wal_append_{BATCH}"), |b| {
-        b.iter(|| {
-            let points =
-                parse_columnar_msgpack_to_points(black_box(&body), Some("ms")).expect("parse");
-            rt.block_on(prepare_batch_metadata(
-                &meta_port,
-                "benchdb",
-                "autogen",
-                &points,
-                &limits,
-                Some(&cache),
-            ))
-            .expect("metadata");
-            let entry = WalEntry {
-                database: "benchdb".into(),
-                retention_policy: "autogen".into(),
-                points,
-                origin_node_id: 0,
-                version: 0,
-            };
-            rt.block_on(wal.append(entry)).expect("wal");
-        });
-    });
-    group.finish();
-}
-
 // ---------- Fast-path benchmarks ----------
 
 fn bench_decode_fast(c: &mut Criterion) {
@@ -194,13 +101,6 @@ fn bench_decode_fast(c: &mut Criterion) {
         b.iter(|| {
             let wire = decode_columnar_batch(black_box(&body)).unwrap();
             columnar_batch_to_points(&wire, Some("ms")).unwrap();
-        });
-    });
-
-    group.bench_function(format!("decode_to_record_batch_{BATCH}"), |b| {
-        b.iter(|| {
-            let wire = decode_columnar_batch(black_box(&body)).unwrap();
-            columnar_batch_to_record_batch(black_box(&wire), Some("ms")).unwrap();
         });
     });
 
@@ -521,9 +421,6 @@ fn bench_wal_batched_concurrent(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_decode,
-    bench_metadata,
-    bench_wal,
     bench_decode_fast,
     bench_metadata_fast,
     bench_wal_fast,

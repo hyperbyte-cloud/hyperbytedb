@@ -7,7 +7,6 @@ mod coalesce;
 mod conditions;
 mod materialized_view;
 mod preaggregate;
-mod rename;
 mod select;
 mod selectors;
 mod time_bounds;
@@ -15,18 +14,17 @@ mod time_bounds;
 #[cfg(test)]
 mod tests;
 
-pub use rename::rename_time_bucket_alias;
 pub use selectors::{BUCKET_COL, MultiSelector, SelectorKind, TIME_NS_COL, multi_selector};
 pub use time_bounds::extract_time_bounds;
 
-pub use coalesce::{build_coalesced_fact_view, dedup_windows};
+pub use coalesce::dedup_windows;
 pub use conditions::translate_condition;
 pub use materialized_view::{
     build_create_fact_materialized_view, build_create_series_materialized_view,
     cq_time_window_condition, prepare_cq_select, strip_time_predicates,
     translate_materialized_view_backfill, translate_materialized_view_select,
     translate_materialized_view_select_with_source_filter,
-    translate_materialized_view_series_select, translate_select_into,
+    translate_materialized_view_series_select,
 };
 pub use select::{
     legacy_field_alias, select_has_true_aggregate, select_output_field_name, subquery_source,

@@ -20,15 +20,6 @@ pub fn tag_column_name(tag_key: &str, field_names: &HashSet<&str>) -> String {
         tag_key.to_string()
     }
 }
-/// Column name for a tag key when the only field in the batch is `field_name`.
-#[must_use]
-pub fn tag_col_name_for_columnar(tag_key: &str, field_name: &str) -> String {
-    if tag_key == field_name {
-        format!("{TAG_COL_PREFIX}{tag_key}")
-    } else {
-        tag_key.to_string()
-    }
-}
 
 /// Metadata needed to map TimeseriesQL identifiers to physical ClickHouse column names.
 #[derive(Debug, Clone, Default)]

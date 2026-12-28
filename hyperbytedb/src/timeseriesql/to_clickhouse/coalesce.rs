@@ -4,12 +4,8 @@ use crate::domain::rollup::RollupCombine;
 
 use super::conditions::quote_phys_identifier;
 
-pub fn build_coalesced_fact_view(fact_table: &QuotedTableName, mapping: &ColumnMapping) -> String {
-    build_coalesced_fact_view_impl(fact_table, mapping, false, None, None)
-}
-
-/// Like [`build_coalesced_fact_view`], with `filter` applied to the fact rows
-/// before they are grouped. Only predicates on `series_id` and `time` (the
+/// The fact table as one row per `(series_id, time)`, with `filter` applied
+/// to the fact rows before they are grouped. Only predicates on `series_id` and `time` (the
 /// grouping keys) belong here: a group is kept or dropped as a whole either
 /// way, so filtering early returns the same rows and lets the
 /// `(series_id, time)` sort key skip the rest of the table.

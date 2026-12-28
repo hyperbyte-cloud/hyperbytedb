@@ -6,9 +6,7 @@ use std::fmt::Write as _;
 
 use crate::application::ingest_metadata::validate_point_count;
 use crate::application::msgpack_limits::peek_columnar_values_len;
-use crate::domain::column_mapping::tag_col_name_for_columnar;
 use crate::domain::database::Precision;
-use crate::domain::point::Point;
 use crate::error::HyperbytedbError;
 
 /// `Content-Type` for columnar msgpack v1 writes.
@@ -100,81 +98,16 @@ pub fn columnar_wire_to_line_protocol(
     Ok(out.into_bytes())
 }
 
-/// Parses columnar msgpack map into `Vec<Point>` (`precision` matches `/write` query param).
+/// Decode a columnar body and expand it to points (`precision` matches the
+/// `/write` query param).
 ///
-/// Test support.
+/// Test support: the simulation rig checks its encoder against it.
 #[doc(hidden)]
 pub fn parse_columnar_msgpack_to_points(
     body: &[u8],
     precision: Option<&str>,
-) -> Result<Vec<Point>, HyperbytedbError> {
-    let wire = decode_columnar_batch(body)?;
-    columnar_batch_to_points(&wire, precision)
-}
-
-/// Convert a columnar batch directly to Arrow `RecordBatch` without
-/// intermediate `Vec<Point>` expansion.  Avoids O(n) clones of measurement,
-/// tags, and field name that dominate the old path.
-pub fn columnar_batch_to_record_batch(
-    wire: &ColumnarMsgpackBatch,
-    precision: Option<&str>,
-) -> Result<(arrow::record_batch::RecordBatch, Vec<i64>), HyperbytedbError> {
-    use arrow::array::{Float64Array, StringBuilder, TimestampNanosecondArray};
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-    use arrow::record_batch::RecordBatch;
-    use std::sync::Arc as StdArc;
-
-    let n = wire.values.len();
-    if n == 0 {
-        return Err(HyperbytedbError::ColumnarMsgpackParse {
-            reason: "empty values array".into(),
-        });
-    }
-
-    let ts_ns = columnar_timestamps_ns(wire, precision)?;
-
-    let mut fields = vec![Field::new(
-        "time",
-        DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-        false,
-    )];
-
-    let tag_keys: Vec<&String> = wire.tags.keys().collect();
-    for key in &tag_keys {
-        fields.push(Field::new(
-            tag_col_name_for_columnar(key, &wire.field),
-            DataType::Utf8,
-            true,
-        ));
-    }
-
-    fields.push(Field::new(&wire.field, DataType::Float64, true));
-
-    let schema = StdArc::new(Schema::new(fields));
-
-    let timestamps =
-        StdArc::new(TimestampNanosecondArray::from(ts_ns.clone()).with_timezone("UTC"));
-
-    let mut columns: Vec<StdArc<dyn arrow::array::Array>> = vec![timestamps];
-
-    for key in &tag_keys {
-        let val = wire.tags.get(*key).map(|s| s.as_str()).unwrap_or("");
-        let mut builder = StringBuilder::with_capacity(n, val.len() * n);
-        for _ in 0..n {
-            builder.append_value(val);
-        }
-        columns.push(StdArc::new(builder.finish()));
-    }
-
-    columns.push(StdArc::new(Float64Array::from(wire.values.clone())));
-
-    let batch = RecordBatch::try_new(schema, columns).map_err(|e| {
-        HyperbytedbError::ColumnarMsgpackParse {
-            reason: format!("failed to build RecordBatch: {e}"),
-        }
-    })?;
-
-    Ok((batch, ts_ns))
+) -> Result<Vec<crate::domain::point::Point>, HyperbytedbError> {
+    columnar_batch_to_points(&decode_columnar_batch(body)?, precision)
 }
 
 #[cfg(test)]
@@ -185,30 +118,6 @@ mod tests {
     use crate::application::line_protocol::{
         encode_points_to_line_protocol, parse_line_body_to_points,
     };
-
-    #[test]
-    fn direct_record_batch_matches_point_expansion() {
-        let batch = ColumnarMsgpackBatch {
-            measurement: "cpu".into(),
-            tags: {
-                let mut m = BTreeMap::new();
-                m.insert("host".into(), "h1".into());
-                m
-            },
-            field: "idle".into(),
-            values: vec![0.1, 0.2, 0.3],
-            timestamps: Some(vec![
-                1_700_000_000_000_i64,
-                1_700_000_000_001,
-                1_700_000_000_002,
-            ]),
-        };
-
-        let (rb, ts) = columnar_batch_to_record_batch(&batch, Some("ms")).unwrap();
-        assert_eq!(rb.num_rows(), 3);
-        assert_eq!(ts.len(), 3);
-        assert_eq!(rb.num_columns(), 3); // time, host, idle
-    }
 
     #[test]
     fn columnar_round_trip_via_line_protocol_ms() {
