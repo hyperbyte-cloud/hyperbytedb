@@ -2,27 +2,37 @@
 //! the HTTP listeners, and shut them down in order. Top-level wiring, like
 //! [`crate::bootstrap`], so the application layer does not build routers.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapters::cluster::hinted_handoff_watcher;
 use tokio::sync::watch;
+use tokio::task::{JoinError, JoinHandle};
 
-use crate::adapters::http::router::{build_control_router, build_router};
+use crate::adapters::cluster::hinted_handoff_watcher;
+use crate::adapters::cluster::http_peer_rpc::HttpPeerRpc;
+use crate::adapters::cluster::raft::HyperbytedbRaft;
+use crate::adapters::http::router::{AppState, build_control_router, build_router};
+use crate::adapters::sharding::rocksdb_shard_map::RocksDbShardMap;
 use crate::application::cluster::heartbeat;
 use crate::application::continuous_query_service::ContinuousQueryService;
 use crate::application::disk_monitor;
+use crate::application::flush_service::FlushServiceImpl;
 use crate::application::retention_service::RetentionService;
-use crate::bootstrap::{AdapterOverrides, build_services_with};
+use crate::application::runtime::shard_heartbeat;
+use crate::bootstrap::{AdapterOverrides, BootstrappedApp, build_services_with};
+use crate::composition::bootstrap::ClusterBootstrap;
 use crate::composition::leader_monitor;
 use crate::composition::raft_formation;
 use crate::config::{HyperbytedbConfig, RetentionConfig};
+use crate::ports::consensus::ConsensusPort;
+use crate::ports::leadership::LeadershipPort;
 use crate::ports::metadata::MetadataPort;
+use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
+use crate::ports::peer_rpc::SharedPeerRpc;
 use crate::ports::points_sink::PointsSinkPort;
 use crate::ports::serve_transport::{ListenerKind, ServeTransport};
 use crate::ports::wal::WalPort;
-
-use crate::application::runtime::shard_heartbeat;
 
 /// Run the server on TCP listeners until SIGINT/SIGTERM. `log_level` lets
 /// `SET log_level` replace the process's log filter.
@@ -67,6 +77,24 @@ pub async fn serve(
     )
 }
 
+/// Background tasks [`run_node`] waits for once the services are told to
+/// stop, in the order they were spawned.
+#[derive(Default)]
+struct Background(Vec<JoinHandle<()>>);
+
+impl Background {
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.0.push(tokio::spawn(task));
+    }
+
+    async fn join(self) -> Result<(), JoinError> {
+        for h in self.0 {
+            h.await?;
+        }
+        Ok(())
+    }
+}
+
 /// Run one node: build its services (with `overrides` in place of the
 /// adapters they replace), start the background tasks, serve its routers
 /// through `transport` until `shutdown` flips, then shut down in order.
@@ -81,151 +109,42 @@ pub async fn run_node(
     transport: Arc<dyn ServeTransport>,
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let bootstrapped = build_services_with(&config, overrides).await?;
+    let BootstrappedApp {
+        mut app_state,
+        flush_service,
+        cluster,
+        peer_query_service,
+        disk_paths,
+        disk_config,
+        disk_read_only,
+        raft_leader_callbacks,
+        rocks_shard_map,
+        // Held for the life of the node, as before.
+        prometheus_handle: _prometheus_handle,
+    } = build_services_with(&config, overrides).await?;
     if let Some(log_level) = log_level {
-        log_level.register(&bootstrapped.app_state.runtime_settings);
+        log_level.register(&app_state.runtime_settings);
     }
     crate::telemetry::spawn_scheduling_probe();
-    let disk_paths = bootstrapped.disk_paths.clone();
-    let disk_config = bootstrapped.disk_config.clone();
-    let disk_read_only = bootstrapped.disk_read_only.clone();
-    let raft_leader_callbacks = bootstrapped.raft_leader_callbacks.clone();
-    let rocks_shard_map = bootstrapped.rocks_shard_map.clone();
-    let mut app_state = bootstrapped.app_state;
-    let flush_service = bootstrapped.flush_service;
-    let cluster = bootstrapped.cluster;
-    let peer_query_service_ref = bootstrapped.peer_query_service;
-
-    let peer_client = app_state.peer_client.clone();
-    let membership = app_state.membership.clone();
-    let _replication_log_arc = app_state.replication_log.clone();
 
     // Two-phase shutdown: `shutdown` stops the API, then this stops the
     // background services.
-    let (service_shutdown_tx, service_shutdown_rx) = watch::channel(false);
+    let (service_shutdown_tx, rx) = watch::channel(false);
+    let mut tasks = Background::default();
 
-    // Spawn background flush service
-    let flush_interval = Duration::from_secs(config.flush.interval_secs);
     let flush_handle = {
         let flush = flush_service.clone();
-        let rx = service_shutdown_rx.clone();
-        tokio::spawn(async move {
-            flush.run(flush_interval, rx).await;
-        })
+        let interval = Duration::from_secs(config.flush.interval_secs);
+        let rx = rx.clone();
+        tokio::spawn(async move { flush.run(interval, rx).await })
     };
+    tasks.spawn(uptime_gauge(rx.clone()));
+    spawn_peer_heartbeats(&config, &app_state, &rx, &mut tasks);
 
-    // Spawn uptime gauge updater
-    let uptime_handle = {
-        let rx = service_shutdown_rx.clone();
-        let start_time = std::time::Instant::now();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        metrics::gauge!("hyperbytedb_uptime_seconds").set(start_time.elapsed().as_secs_f64());
-                    }
-                    _ = async {
-                        while !*rx.borrow() {
-                            rx.clone().changed().await.ok();
-                        }
-                    } => { break; }
-                }
-            }
-        })
-    };
-
-    // Spawn cluster heartbeat logger (every 60s)
-    let cluster_heartbeat_handle = if let (Some(pc), Some(m_ref)) = (&peer_client, &membership) {
-        let node_addr = pc.node_addr().to_string();
-        let membership_ref = m_ref.clone();
-        let self_id = config.cluster.node_id;
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            heartbeat::run_heartbeat_logger(node_addr, self_id, membership_ref, rx).await;
-        }))
-    } else {
-        None
-    };
-
-    // Spawn periodic peer heartbeat updater (probes peers and updates last_heartbeat)
-    let peer_heartbeat_handle = if let Some(m_ref) = &membership {
-        let m = m_ref.clone();
-        let self_id = config.cluster.node_id;
-        let hb_interval = Duration::from_secs(config.cluster.heartbeat_interval_secs.max(1));
-        let probe_timeout = Duration::from_secs(5);
-        // Reuses the existing cluster.heartbeat_miss_threshold knob, already
-        // surfaced in the CRD and until now consumed only by flush_service.
-        let miss_threshold =
-            u32::try_from(config.cluster.heartbeat_miss_threshold).unwrap_or(u32::MAX);
-        let rx = service_shutdown_rx.clone();
-        // Under sharding `needs_sync` is not a readiness signal; see
-        // `decide_transition_with`.
-        let sync_gates_readmit = !config.sharding.enabled;
-        // Its own client, so probes never queue behind the write pool.
-        let probe_rpc: crate::ports::peer_rpc::SharedPeerRpc = {
-            use crate::ports::peer_http::PeerHttp;
-            let auth = &app_state.cluster_auth;
-            Arc::new(
-                crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                    auth.client(crate::ports::peer_http::PeerClientOptions::default()),
-                ),
-            )
-        };
-        Some(tokio::spawn(async move {
-            heartbeat::run_heartbeat_updater(
-                self_id,
-                m,
-                miss_threshold,
-                hb_interval,
-                probe_timeout,
-                sync_gates_readmit,
-                probe_rpc,
-                rx,
-            )
-            .await;
-        }))
-    } else {
-        None
-    };
-
-    // Run startup sync and initialize Raft if cluster mode is enabled.
-    let raft_instance = match &cluster {
-        Some(c) => {
-            let meta_port: Arc<dyn MetadataPort> = app_state.metadata.clone();
-            let wal_port: Arc<dyn WalPort> = app_state.wal.clone();
-            let sink_port: Arc<dyn PointsSinkPort> = app_state.points_sink.clone();
-            c.run_startup_sync(
-                &config.cluster,
-                &meta_port,
-                &wal_port,
-                Some(sink_port),
-                config.server.max_points_per_request,
-                rocks_shard_map
-                    .as_ref()
-                    .map(|m| m.clone() as Arc<dyn crate::ports::sharding::ShardMapPort>),
-            )
-            .await?;
-            Some(
-                Box::pin(
-                    c.start_raft(
-                        &config.cluster,
-                        app_state.metadata.clone(),
-                        app_state.mv_service.clone(),
-                        app_state.points_sink.clone(),
-                        app_state.wal.clone(),
-                        rocks_shard_map
-                            .as_ref()
-                            .zip(Some(app_state.shard_location_cache.clone()))
-                            .map(|(m, cache)| (m.clone(), cache)),
-                    ),
-                )
-                .await?,
-            )
-        }
+    let raft = match &cluster {
+        Some(c) => Some(start_cluster(&config, &app_state, c, rocks_shard_map.as_ref()).await?),
         None => None,
     };
-
     if let Some(c) = &cluster {
         app_state.dropped_databases = c.dropped_databases.clone();
         app_state.lost_raft_state = c.lost_raft_state.clone();
@@ -238,35 +157,15 @@ pub async fn run_node(
     }
 
     // Replicated writes carry the applied index their receiver must reach.
-    if let (Some(raft), Some(pc)) = (&raft_instance, &peer_client) {
+    if let (Some(raft), Some(pc)) = (&raft, &app_state.peer_client) {
         pc.set_raft(raft.clone());
         if let Some(c) = &cluster {
             pc.set_dropped(c.dropped_databases.clone());
         }
     }
 
-    // One proposer for schema mutations, the scheduler and drain. Forwards
-    // to the leader go over a dedicated client with the cluster credential.
-    let consensus: Option<Arc<dyn crate::ports::consensus::ConsensusPort>> =
-        raft_instance.as_ref().map(|raft| {
-            use crate::ports::peer_http::PeerHttp;
-            let auth = &app_state.cluster_auth;
-            let rpc: crate::ports::peer_rpc::SharedPeerRpc = Arc::new(
-                crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::with_client(
-                    auth.client(crate::ports::peer_http::PeerClientOptions::default()),
-                ),
-            );
-            Arc::new(
-                crate::adapters::cluster::raft::consensus::RaftConsensus::new(
-                    raft.clone(),
-                    rpc,
-                    membership.clone(),
-                ),
-            ) as Arc<dyn crate::ports::consensus::ConsensusPort>
-        });
-
-    // Wire consensus to PeerQueryService for schema replication
-    if let (Some(consensus), Some(pqs)) = (&consensus, &peer_query_service_ref) {
+    let consensus = raft.as_ref().map(|raft| consensus(&app_state, raft));
+    if let (Some(consensus), Some(pqs)) = (&consensus, &peer_query_service) {
         pqs.set_consensus(consensus.clone());
         if let Some(ctx) = &app_state.shard_routing {
             pqs.set_shard_routing(ctx.clone());
@@ -274,33 +173,7 @@ pub async fn run_node(
         tracing::info!("schema mutations will be routed through raft consensus");
     }
 
-    // Spawn hinted handoff drain watcher (drains queued writes when peers reconnect)
-    let hinted_handoff_handle = if let (Some(pc), Some(m)) = (&peer_client, &membership) {
-        let pc = pc.clone();
-        let m = m.clone();
-        let self_id = config.cluster.node_id;
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            hinted_handoff_watcher::run_hinted_handoff_watcher(self_id, pc, m, rx).await;
-        }))
-    } else {
-        None
-    };
-
-    // Batches acked but not yet sent when this node last stopped become
-    // hints, which the watcher above delivers. Retried until peers are known.
-    if let Some(pc) = &peer_client {
-        let pc = pc.clone();
-        let mut rx = service_shutdown_rx.clone();
-        tokio::spawn(async move {
-            while !pc.recover_outbox().await {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = rx.changed() => break,
-                }
-            }
-        });
-    }
+    spawn_hint_delivery(&config, &app_state, &rx, &mut tasks);
 
     if config.cluster.anti_entropy_enabled {
         tracing::warn!(
@@ -309,193 +182,43 @@ pub async fn run_node(
         );
     }
 
-    // Keep handles for the shutdown sequence
+    // Kept for the shutdown sequence.
     let shutdown_wal = app_state.wal.clone();
     let shutdown_drain_service = app_state.drain_service.clone();
 
-    // Set Raft instance on AppState before building the router
-    app_state.raft = raft_instance.clone();
-
+    app_state.raft = raft;
     if let (Some(consensus), Some(callbacks)) = (&consensus, &raft_leader_callbacks) {
         callbacks.set_leadership(consensus.clone());
     }
+    if config.sharding.enabled
+        && let (Some(consensus), Some(map)) = (&consensus, &rocks_shard_map)
+    {
+        start_sharding(
+            &config,
+            &mut app_state,
+            &flush_service,
+            consensus,
+            map,
+            &rx,
+            &mut tasks,
+        );
+    }
 
-    // Shard scheduler (leader-only PD-lite) and periodic region heartbeats.
-    let shard_scheduler_handle = if config.sharding.enabled {
-        if let (Some(consensus), Some(map), Some(membership)) =
-            (&consensus, &rocks_shard_map, &membership)
-        {
-            let scheduler = Arc::new(crate::application::shard_scheduler::ShardScheduler::new(
-                map.clone(),
-                membership.clone(),
-                consensus.clone(),
-                peer_client
-                    .clone()
-                    .map(crate::adapters::cluster::http_peer_rpc::peers_for),
-                app_state.metadata.clone(),
-                app_state.wal.clone(),
-                Some(app_state.query_port.clone()),
-                config.cluster.node_id,
-                config.sharding.clone(),
-                config.server.max_points_per_request,
-                app_state.runtime_settings.clone(),
-            ));
-            app_state.shard_scheduler = Some(scheduler.clone());
-            {
-                let scheduler = Arc::downgrade(&scheduler);
-                app_state.runtime_settings.register_applier(
-                    crate::application::runtime_settings::SCHEDULE_LIMIT,
-                    crate::application::runtime_settings::usize_applier(move |n| {
-                        if let Some(s) = scheduler.upgrade() {
-                            s.resize_movers(n);
-                        }
-                    }),
-                );
-            }
-
-            if let (Some(sr), Some(_), Some(rl)) = (
-                app_state.shard_routing.as_ref(),
-                peer_client.as_ref(),
-                &app_state.replication_log,
-            ) {
-                use crate::application::cluster::drain::DrainService;
-                use crate::ports::flush::FlushPort;
-                let flush_for_drain: Arc<dyn FlushPort> = flush_service.clone();
-                app_state.drain_service = Some(Arc::new(
-                    DrainService::new(
-                        config.cluster.node_id,
-                        membership.clone(),
-                        flush_for_drain,
-                        rl.clone(),
-                        app_state.wal.clone(),
-                    )
-                    .with_sharding(
-                        sr.clone(),
-                        app_state.metadata.clone(),
-                        app_state.points_sink.clone(),
-                        app_state.query_port.clone(),
-                        consensus.clone(),
-                        config.server.max_points_per_request,
-                    ),
-                ));
-            }
-
-            let interval = Duration::from_secs(config.sharding.heartbeat_interval_secs.max(1));
-            let rx = service_shutdown_rx.clone();
-            let sched = scheduler;
-            let hb_handle = {
-                let pc = peer_client.clone();
-                let node_id = config.cluster.node_id;
-                let map = map.clone();
-                let meta = app_state.metadata.clone();
-                let query_port = app_state.query_port.clone();
-                let region_write_stats = app_state
-                    .shard_routing
-                    .as_ref()
-                    .map(|sr| sr.region_write_stats.clone())
-                    .unwrap_or_else(|| {
-                        Arc::new(crate::application::runtime::RegionWriteStats::new())
-                    });
-                let leadership: Arc<dyn crate::ports::leadership::LeadershipPort> =
-                    consensus.clone();
-                let m = membership.clone();
-                let hb_interval =
-                    Duration::from_secs(config.sharding.heartbeat_interval_secs.max(1));
-                let hb_rx = service_shutdown_rx.clone();
-                let split_hint_min_series = config.sharding.region_split_series;
-                Some(tokio::spawn(async move {
-                    if let Some(pc) = pc {
-                        shard_heartbeat::run_region_heartbeat_reporter(
-                            node_id,
-                            Arc::new(crate::adapters::cluster::http_peer_rpc::HttpPeerRpc::new(
-                                pc,
-                            )),
-                            m,
-                            map,
-                            leadership,
-                            meta,
-                            query_port,
-                            region_write_stats,
-                            hb_interval,
-                            split_hint_min_series,
-                            hb_rx,
-                        )
-                        .await;
-                    }
-                }))
-            };
-
-            let sched_handle = tokio::spawn(async move {
-                sched.run(interval, rx).await;
-            });
-            Some((sched_handle, hb_handle))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Continuous queries run on a single node: the Raft leader when cluster
-    // mode is enabled, otherwise the sole local instance.
-    let cq_handle = {
-        let cq_service = Arc::new(ContinuousQueryService::new(
-            app_state.metadata.clone(),
-            app_state.query.clone(),
-            app_state
-                .raft
-                .clone()
-                .map(|r| Arc::new(r) as Arc<dyn crate::ports::leadership::LeadershipPort>),
-            config.cluster.node_id,
-        ));
-        let rx = service_shutdown_rx.clone();
-        tokio::spawn(async move {
-            cq_service.run(Duration::from_secs(10), rx).await;
-        })
-    };
-
-    // Retention enforcement runs on the Raft leader when cluster mode is
-    // enabled, otherwise the sole local instance (mirrors CQ service).
-    let retention_handle = if config.retention.enabled {
-        let retention_interval = config.retention.interval_duration();
-        if retention_interval == RetentionConfig::FALLBACK_INTERVAL
-            && config.retention.interval.trim() != "60s"
-        {
-            tracing::warn!(
-                configured = %config.retention.interval,
-                fallback_secs = retention_interval.as_secs(),
-                "retention.interval is invalid or zero, falling back to default"
-            );
-        }
-        let retention_service = Arc::new(RetentionService::new(
-            app_state.metadata.clone(),
-            app_state.query_port.clone(),
-            config.cluster.node_id,
-        ));
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            retention_service.run(retention_interval, rx).await;
-        }))
-    } else {
-        tracing::info!("retention service disabled by config");
-        None
-    };
-
-    let disk_monitor_handle = if disk_config.enabled {
-        let paths = disk_paths;
-        let cfg = disk_config;
+    tasks.spawn(continuous_queries(&config, &app_state, rx.clone()));
+    if let Some(task) = retention(&config, &app_state, rx.clone()) {
+        tasks.spawn(task);
+    }
+    if disk_config.enabled {
         // Guaranteed by bootstrap: disk_read_only is Some when disk_config.enabled.
         #[allow(clippy::expect_used)]
-        let ro = disk_read_only
-            .clone()
-            .expect("disk_read_only set when disk monitor enabled");
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            disk_monitor::run_disk_monitor(paths, cfg, ro, rx).await;
-        }))
-    } else {
-        None
-    };
+        let ro = disk_read_only.expect("disk_read_only set when disk monitor enabled");
+        tasks.spawn(disk_monitor::run_disk_monitor(
+            disk_paths,
+            disk_config,
+            ro,
+            rx.clone(),
+        ));
+    }
 
     // `SET`s made before this restart, now that every applier is registered.
     if let Err(e) = app_state
@@ -526,81 +249,9 @@ pub async fn run_node(
             .await?;
     }
 
-    // ── Raft cluster formation ───────────────────────────────────────────
-    // Spawned before the server starts; the task retries with back-off
-    // until the local HTTP server (and peers) are reachable.
-    let raft_formation_handle =
-        if config.cluster.enabled && config.cluster.node_id == 1 && app_state.raft.is_some() {
-            let state_ref = app_state.clone();
-            let formation_node_id = config.cluster.node_id;
-            let formation_peers = cluster
-                .as_ref()
-                .map(|c| c.peer_addrs.clone())
-                .unwrap_or_default();
-            let rx = service_shutdown_rx.clone();
-            Some(tokio::spawn(async move {
-                raft_formation::run_raft_cluster_formation(
-                    state_ref,
-                    formation_node_id,
-                    formation_peers,
-                    rx,
-                )
-                .await;
-            }))
-        } else {
-            None
-        };
+    let raft_formation_handle = spawn_raft_tasks(&config, &app_state, cluster.as_ref(), &rx);
 
-    // ── Members that came back with an empty Raft store ─────────────────
-    // The leader re-adds them as learners before they vote again.
-    let _lost_raft_state_handle = if config.cluster.enabled && app_state.raft.is_some() {
-        let state_ref = app_state.clone();
-        let reset_node_id = config.cluster.node_id;
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            crate::composition::lost_raft_state::run_lost_raft_state_reset(
-                state_ref,
-                reset_node_id,
-                rx,
-            )
-            .await;
-        }))
-    } else {
-        None
-    };
-
-    // ── Stranded learner promotion (operator-driven clusters) ───────────
-    // With static peers the formation task above promotes learners itself.
-    let _learner_promotion_handle = if config.cluster.enabled
-        && app_state.raft.is_some()
-        && cluster.as_ref().is_some_and(|c| c.peer_addrs.is_empty())
-    {
-        let state_ref = app_state.clone();
-        let promotion_node_id = config.cluster.node_id;
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            raft_formation::run_stranded_learner_promotion(state_ref, promotion_node_id, rx).await;
-        }))
-    } else {
-        None
-    };
-
-    // ── Leader-driven replication lag monitor ─────────────────────────────
-    // Only the Raft leader actively monitors followers for data divergence
-    // and triggers re-sync on lagging nodes.
-    let _leader_monitor_handle = if config.cluster.enabled && app_state.raft.is_some() {
-        let state_ref = app_state.clone();
-        let monitor_node_id = config.cluster.node_id;
-        let rx = service_shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            leader_monitor::run_leader_replication_monitor(state_ref, monitor_node_id, rx).await;
-        }))
-    } else {
-        None
-    };
-
-    // ── Phase 1: Start HTTP server ──────────────────────────────────────
-    // The server will accept requests until the shutdown signal fires.
+    // ── Phase 1: serve the API until the shutdown signal fires ──────────
     let addr = format!("{}:{}", config.server.bind_address, config.server.port);
     transport
         .serve(ListenerKind::Main, addr, app, shutdown.clone())
@@ -614,18 +265,43 @@ pub async fn run_node(
         tracing::warn!(error = %e, "flush service task join error");
     }
 
+    settle_before_exit(
+        shutdown_wal.as_ref(),
+        shutdown_drain_service.as_deref(),
+        app_state.peer_client.as_deref(),
+    )
+    .await;
+
+    // ── Phase 3: stop the remaining background services ─────────────────
+    tracing::info!("stopping remaining background services");
+    if let Some(h) = raft_formation_handle {
+        h.abort();
+        let _ = h.await;
+    }
+    tasks.join().await?;
+    tracing::info!("Hyperbytedb shut down cleanly");
+
+    Ok(())
+}
+
+/// With the API and the background services stopped: flush the WAL, drain
+/// this node unless it already drained, and give replication sends of
+/// acknowledged writes time to land.
+async fn settle_before_exit(
+    wal: &dyn WalPort,
+    drain: Option<&crate::application::cluster::drain::DrainService>,
+    peer_client: Option<&crate::adapters::cluster::peer_client::PeerClient>,
+) {
     tracing::info!("flushing WAL to disk");
-    if let Err(e) = shutdown_wal.flush_wal().await {
+    if let Err(e) = wal.flush_wal().await {
         tracing::error!(error = %e, "WAL flush before drain failed");
     }
 
-    if let Some(ref ds) = shutdown_drain_service {
+    if let Some(ds) = drain {
         // Skip drain if it already ran, e.g. triggered by the Kubernetes
-        // preStop hook. A successful drain now ends in `Draining`, not
-        // `Leaving` (draining keeps the node's seat and its data, so it must
-        // never reach the terminal `Leaving` state), so "already drained" can
-        // no longer be read off membership state -- `has_drained()` tracks it
-        // directly instead.
+        // preStop hook. A drain ends in `Draining`, not `Leaving` (the node
+        // keeps its seat and its data), so membership state cannot tell
+        // whether it ran: `has_drained()` tracks it.
         if ds.has_drained() {
             tracing::info!("drain already completed (preStop hook), skipping");
         } else {
@@ -641,7 +317,7 @@ pub async fn run_node(
     // let them land, or become hints, before the process exits. Retries
     // stop backing off now, so this covers one request (10 s timeout) and
     // the hint.
-    if let Some(ref pc) = peer_client {
+    if let Some(pc) = peer_client {
         let pending = pc.wait_for_inflight(Duration::from_secs(15)).await;
         if pending > 0 {
             tracing::warn!(pending, "replication sends still pending at shutdown");
@@ -649,38 +325,342 @@ pub async fn run_node(
             tracing::info!("replication sends settled");
         }
     }
+}
 
-    // ── Phase 3: Stop remaining background services ─────────────────────
-    tracing::info!("stopping remaining background services");
-
-    cq_handle.await?;
-    if let Some(h) = disk_monitor_handle {
-        h.await?;
-    }
-    if let Some(h) = retention_handle {
-        h.await?;
-    }
-    uptime_handle.await?;
-    if let Some(h) = cluster_heartbeat_handle {
-        h.await?;
-    }
-    if let Some(h) = peer_heartbeat_handle {
-        h.await?;
-    }
-    if let Some(h) = raft_formation_handle {
-        h.abort();
-        let _ = h.await;
-    }
-    if let Some(h) = hinted_handoff_handle {
-        h.await?;
-    }
-    if let Some((sched, hb)) = shard_scheduler_handle {
-        sched.await?;
-        if let Some(h) = hb {
-            h.await?;
+/// Resolves once `rx` reads true.
+async fn stopped(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
         }
     }
-    tracing::info!("Hyperbytedb shut down cleanly");
+}
 
-    Ok(())
+/// Sets `hyperbytedb_uptime_seconds` every 15 s until `rx` flips.
+async fn uptime_gauge(rx: watch::Receiver<bool>) {
+    let start = std::time::Instant::now();
+    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    let stop = stopped(rx);
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                metrics::gauge!("hyperbytedb_uptime_seconds").set(start.elapsed().as_secs_f64());
+            }
+            () = &mut stop => break,
+        }
+    }
+}
+
+/// A peer RPC client of its own, so its requests never queue behind the
+/// write pool.
+fn own_peer_rpc(app_state: &AppState) -> SharedPeerRpc {
+    let auth: &dyn PeerHttp = &app_state.cluster_auth;
+    Arc::new(HttpPeerRpc::with_client(
+        auth.client(PeerClientOptions::default()),
+    ))
+}
+
+/// The cluster heartbeat logger (every 60 s) and the peer prober that
+/// keeps each member's `last_heartbeat` and state current.
+fn spawn_peer_heartbeats(
+    config: &HyperbytedbConfig,
+    app_state: &AppState,
+    rx: &watch::Receiver<bool>,
+    tasks: &mut Background,
+) {
+    let self_id = config.cluster.node_id;
+    let Some(membership) = &app_state.membership else {
+        return;
+    };
+    if let Some(pc) = &app_state.peer_client {
+        tasks.spawn(heartbeat::run_heartbeat_logger(
+            pc.node_addr().to_string(),
+            self_id,
+            membership.clone(),
+            rx.clone(),
+        ));
+    }
+    let miss_threshold = u32::try_from(config.cluster.heartbeat_miss_threshold).unwrap_or(u32::MAX);
+    tasks.spawn(heartbeat::run_heartbeat_updater(
+        self_id,
+        membership.clone(),
+        miss_threshold,
+        Duration::from_secs(config.cluster.heartbeat_interval_secs.max(1)),
+        Duration::from_secs(5),
+        // Under sharding `needs_sync` is not a readiness signal; see
+        // `decide_transition_with`.
+        !config.sharding.enabled,
+        own_peer_rpc(app_state),
+        rx.clone(),
+    ));
+}
+
+/// Catch up from the peers, then start Raft.
+async fn start_cluster(
+    config: &HyperbytedbConfig,
+    app_state: &AppState,
+    cluster: &ClusterBootstrap,
+    shard_map: Option<&Arc<RocksDbShardMap>>,
+) -> anyhow::Result<HyperbytedbRaft> {
+    let meta_port: Arc<dyn MetadataPort> = app_state.metadata.clone();
+    let wal_port: Arc<dyn WalPort> = app_state.wal.clone();
+    let sink_port: Arc<dyn PointsSinkPort> = app_state.points_sink.clone();
+    cluster
+        .run_startup_sync(
+            &config.cluster,
+            &meta_port,
+            &wal_port,
+            Some(sink_port),
+            config.server.max_points_per_request,
+            shard_map.map(|m| m.clone() as Arc<dyn crate::ports::sharding::ShardMapPort>),
+        )
+        .await?;
+    Box::pin(cluster.start_raft(
+        &config.cluster,
+        app_state.metadata.clone(),
+        app_state.mv_service.clone(),
+        app_state.points_sink.clone(),
+        app_state.wal.clone(),
+        shard_map.map(|m| (m.clone(), app_state.shard_location_cache.clone())),
+    ))
+    .await
+}
+
+/// The one proposer for schema mutations, the scheduler and drain.
+/// Forwards to the leader go over a client of their own, with the cluster
+/// credential.
+fn consensus(app_state: &AppState, raft: &HyperbytedbRaft) -> Arc<dyn ConsensusPort> {
+    Arc::new(
+        crate::adapters::cluster::raft::consensus::RaftConsensus::new(
+            raft.clone(),
+            own_peer_rpc(app_state),
+            app_state.membership.clone(),
+        ),
+    )
+}
+
+/// The hinted-handoff watcher, which delivers queued writes when peers come
+/// back, and the recovery of batches acked but not yet sent when this node
+/// last stopped (they become hints; retried until peers are known).
+fn spawn_hint_delivery(
+    config: &HyperbytedbConfig,
+    app_state: &AppState,
+    rx: &watch::Receiver<bool>,
+    tasks: &mut Background,
+) {
+    let Some(pc) = &app_state.peer_client else {
+        return;
+    };
+    if let Some(m) = &app_state.membership {
+        tasks.spawn(hinted_handoff_watcher::run_hinted_handoff_watcher(
+            config.cluster.node_id,
+            pc.clone(),
+            m.clone(),
+            rx.clone(),
+        ));
+    }
+    let pc = pc.clone();
+    let mut rx = rx.clone();
+    tokio::spawn(async move {
+        while !pc.recover_outbox().await {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = rx.changed() => break,
+            }
+        }
+    });
+}
+
+/// The shard scheduler (leader-only placement), the drain service that
+/// moves this node's regions away, and the periodic region heartbeats.
+fn start_sharding(
+    config: &HyperbytedbConfig,
+    app_state: &mut AppState,
+    flush_service: &Arc<FlushServiceImpl>,
+    consensus: &Arc<dyn ConsensusPort>,
+    map: &Arc<RocksDbShardMap>,
+    rx: &watch::Receiver<bool>,
+    tasks: &mut Background,
+) {
+    use crate::application::runtime_settings::{SCHEDULE_LIMIT, usize_applier};
+
+    let Some(membership) = app_state.membership.clone() else {
+        return;
+    };
+    let node_id = config.cluster.node_id;
+    let peer_client = app_state.peer_client.clone();
+    let scheduler = Arc::new(crate::application::shard_scheduler::ShardScheduler::new(
+        map.clone(),
+        membership.clone(),
+        consensus.clone(),
+        peer_client
+            .clone()
+            .map(crate::adapters::cluster::http_peer_rpc::peers_for),
+        app_state.metadata.clone(),
+        app_state.wal.clone(),
+        Some(app_state.query_port.clone()),
+        node_id,
+        config.sharding.clone(),
+        config.server.max_points_per_request,
+        app_state.runtime_settings.clone(),
+    ));
+    app_state.shard_scheduler = Some(scheduler.clone());
+    {
+        let scheduler = Arc::downgrade(&scheduler);
+        app_state.runtime_settings.register_applier(
+            SCHEDULE_LIMIT,
+            usize_applier(move |n| {
+                if let Some(s) = scheduler.upgrade() {
+                    s.resize_movers(n);
+                }
+            }),
+        );
+    }
+
+    if let (Some(sr), Some(_), Some(rl)) = (
+        app_state.shard_routing.as_ref(),
+        peer_client.as_ref(),
+        &app_state.replication_log,
+    ) {
+        use crate::application::cluster::drain::DrainService;
+        use crate::ports::flush::FlushPort;
+        let flush_for_drain: Arc<dyn FlushPort> = flush_service.clone();
+        app_state.drain_service = Some(Arc::new(
+            DrainService::new(
+                node_id,
+                membership.clone(),
+                flush_for_drain,
+                rl.clone(),
+                app_state.wal.clone(),
+            )
+            .with_sharding(
+                sr.clone(),
+                app_state.metadata.clone(),
+                app_state.points_sink.clone(),
+                app_state.query_port.clone(),
+                consensus.clone(),
+                config.server.max_points_per_request,
+            ),
+        ));
+    }
+
+    let interval = Duration::from_secs(config.sharding.heartbeat_interval_secs.max(1));
+    if let Some(pc) = peer_client {
+        let region_write_stats = app_state
+            .shard_routing
+            .as_ref()
+            .map(|sr| sr.region_write_stats.clone())
+            .unwrap_or_else(|| Arc::new(crate::application::runtime::RegionWriteStats::new()));
+        let leadership: Arc<dyn LeadershipPort> = consensus.clone();
+        tasks.spawn(shard_heartbeat::run_region_heartbeat_reporter(
+            node_id,
+            Arc::new(HttpPeerRpc::new(pc)),
+            membership,
+            map.clone(),
+            leadership,
+            app_state.metadata.clone(),
+            app_state.query_port.clone(),
+            region_write_stats,
+            interval,
+            config.sharding.region_split_series,
+            rx.clone(),
+        ));
+    }
+    let rx = rx.clone();
+    tasks.spawn(async move { scheduler.run(interval, rx).await });
+}
+
+/// Continuous queries run on one node: the Raft leader in a cluster,
+/// otherwise the only one.
+fn continuous_queries(
+    config: &HyperbytedbConfig,
+    app_state: &AppState,
+    rx: watch::Receiver<bool>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let cq_service = Arc::new(ContinuousQueryService::new(
+        app_state.metadata.clone(),
+        app_state.query.clone(),
+        app_state
+            .raft
+            .clone()
+            .map(|r| Arc::new(r) as Arc<dyn LeadershipPort>),
+        config.cluster.node_id,
+    ));
+    async move { cq_service.run(Duration::from_secs(10), rx).await }
+}
+
+/// Retention enforcement, when enabled: every node trims its own rows.
+fn retention(
+    config: &HyperbytedbConfig,
+    app_state: &AppState,
+    rx: watch::Receiver<bool>,
+) -> Option<impl Future<Output = ()> + Send + 'static> {
+    if !config.retention.enabled {
+        tracing::info!("retention service disabled by config");
+        return None;
+    }
+    let interval = config.retention.interval_duration();
+    if interval == RetentionConfig::FALLBACK_INTERVAL && config.retention.interval.trim() != "60s" {
+        tracing::warn!(
+            configured = %config.retention.interval,
+            fallback_secs = interval.as_secs(),
+            "retention.interval is invalid or zero, falling back to default"
+        );
+    }
+    let service = Arc::new(RetentionService::new(
+        app_state.metadata.clone(),
+        app_state.query_port.clone(),
+        config.cluster.node_id,
+    ));
+    Some(async move { service.run(interval, rx).await })
+}
+
+/// The Raft background tasks, in a cluster:
+///
+/// - formation, on node 1: retries with back-off until the local server and
+///   the peers answer (its handle is returned, to abort at shutdown);
+/// - the leader's re-admission of members that came back with an empty Raft
+///   store;
+/// - promotion of stranded learners, on operator-driven clusters (with
+///   static peers, formation promotes them);
+/// - the leader's replication lag monitor, which re-syncs lagging followers.
+fn spawn_raft_tasks(
+    config: &HyperbytedbConfig,
+    app_state: &Arc<AppState>,
+    cluster: Option<&ClusterBootstrap>,
+    rx: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    if !config.cluster.enabled || app_state.raft.is_none() {
+        return None;
+    }
+    let node_id = config.cluster.node_id;
+    let formation = (node_id == 1).then(|| {
+        tokio::spawn(raft_formation::run_raft_cluster_formation(
+            app_state.clone(),
+            node_id,
+            cluster.map(|c| c.peer_addrs.clone()).unwrap_or_default(),
+            rx.clone(),
+        ))
+    });
+    tokio::spawn(
+        crate::composition::lost_raft_state::run_lost_raft_state_reset(
+            app_state.clone(),
+            node_id,
+            rx.clone(),
+        ),
+    );
+    if cluster.is_some_and(|c| c.peer_addrs.is_empty()) {
+        tokio::spawn(raft_formation::run_stranded_learner_promotion(
+            app_state.clone(),
+            node_id,
+            rx.clone(),
+        ));
+    }
+    tokio::spawn(leader_monitor::run_leader_replication_monitor(
+        app_state.clone(),
+        node_id,
+        rx.clone(),
+    ));
+    formation
 }

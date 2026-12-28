@@ -3,6 +3,8 @@ use crate::adapters::chdb::catalog;
 use crate::adapters::chdb::native_adapter::ChdbNativeAdapter;
 use crate::adapters::chdb::query_adapter::ChdbQueryAdapter;
 use crate::adapters::chdb::session::SharedSession;
+use crate::adapters::cluster::peer_client::PeerClient;
+use crate::adapters::cluster::replication_log::ReplicationLog;
 use crate::adapters::http::rate_limit;
 use crate::adapters::http::router::AppState;
 use crate::adapters::metadata::rocksdb_meta::RocksDbMetadata;
@@ -14,6 +16,7 @@ use crate::application::disk_monitor::{self, DiskMonitorPaths};
 use crate::application::flush_service::FlushServiceImpl;
 use crate::application::ingest_metadata::IngestCardinalityLimits;
 use crate::application::ingestion_service::IngestionServiceImpl;
+use crate::application::materialized_view_service::MaterializedViewService;
 use crate::application::query_service::QueryServiceImpl;
 use crate::application::raft_leader_callbacks::{RaftLeaderCallbacks, SharedRaftLeaderCallbacks};
 use crate::application::replication_apply::ReplicationApplyQueue;
@@ -23,12 +26,13 @@ use crate::application::shard_routing::ShardRoutingContext;
 use crate::application::statement_summary::StatementSummary;
 use crate::composition::bootstrap::ClusterBootstrap;
 use crate::config::HyperbytedbConfig;
+use crate::domain::cluster::membership::SharedMembership;
 use crate::domain::sharding::ShardLocationCache;
 use crate::ports::metadata::MetadataPort;
 use crate::ports::points_sink::PointsSinkPort;
 use crate::ports::query::{QueryPort, QueryService};
 use crate::ports::sharding::{DisabledShardMap, ShardMapPort};
-use crate::ports::wal::WalFormat;
+use crate::ports::wal::{WalFormat, WalPort};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -103,25 +107,7 @@ pub async fn build_services_with(
         );
     }
 
-    let prometheus_handle = {
-        let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
-        let recorder = builder.build_recorder();
-        let handle = recorder.handle();
-        // Ignore AlreadySet: in-process restarts (e.g. e2e backup/restore) reuse the process.
-        let _ = metrics::set_global_recorder(recorder);
-        handle
-    };
-
-    tracing::info!("Hyperbytedb v{} starting up", env!("CARGO_PKG_VERSION"));
-
-    let version_label = env!("CARGO_PKG_VERSION").to_string();
-    let node_id_label = if config.cluster.enabled {
-        config.cluster.node_id.to_string()
-    } else {
-        "standalone".to_string()
-    };
-    metrics::gauge!("hyperbytedb_info", "version" => version_label, "node_id" => node_id_label)
-        .set(1.0);
+    let prometheus_handle = install_metrics(config);
 
     for dir in [
         &config.storage.wal_dir,
@@ -135,53 +121,12 @@ pub async fn build_services_with(
     }
 
     if config.cluster.enabled {
-        tracing::info!(
-            "cluster enabled: replicated durability is via shared WAL/metadata sync; embedded \
-             chDB state is rebuilt from the WAL on each peer"
-        );
-        let replicate_limit = config
-            .cluster
-            .effective_replicate_body_limit_bytes(config.server.max_body_size_bytes);
-        if config.cluster.replication_max_coalesce_body_bytes > replicate_limit {
-            tracing::warn!(
-                coalesce_bytes = config.cluster.replication_max_coalesce_body_bytes,
-                replicate_body_limit_bytes = replicate_limit,
-                "replication_max_coalesce_body_bytes exceeds replicate_body_limit_bytes; \
-                 outbound coalesced batches may be rejected by peers (HTTP 413)"
-            );
-        }
+        log_cluster_settings(config);
     }
 
     // -- Infrastructure adapters --
 
-    let raw_wal = Arc::new(RocksDbWal::open_with_options(
-        &config.storage.wal_dir,
-        RocksDbWalOptions {
-            wal_format: WalFormat::from_config(&config.storage.wal_format),
-            arrow_wal_enabled: config.flush.arrow_wal_enabled,
-        },
-    )?);
-    let wal: Arc<dyn crate::ports::wal::WalPort>;
-    let wal_batcher_alive: Option<Arc<std::sync::atomic::AtomicBool>>;
-    if config.flush.wal_batch_size > 0 {
-        tracing::info!(
-            batch_size = config.flush.wal_batch_size,
-            batch_delay_us = config.flush.wal_batch_delay_us,
-            "WAL group-commit enabled"
-        );
-        let batching = BatchingWal::new(
-            raw_wal,
-            config.flush.wal_batch_size * 4,
-            config.flush.wal_batch_size,
-            std::time::Duration::from_micros(config.flush.wal_batch_delay_us),
-            config.flush.wal_enqueue_timeout_ms,
-        );
-        wal_batcher_alive = Some(batching.writer_alive());
-        wal = batching;
-    } else {
-        wal_batcher_alive = None;
-        wal = raw_wal;
-    };
+    let (wal, wal_batcher_alive) = open_wal(config)?;
 
     let disk_paths = DiskMonitorPaths {
         wal: config.storage.wal_dir.clone(),
@@ -218,45 +163,11 @@ pub async fn build_services_with(
         Arc::new(DisabledShardMap)
     };
 
-    match metadata.warm_tag_value_counts().await {
-        Ok(tag_counters) => {
-            tracing::info!(tag_counters, "warmed tag value count cache from metadata")
-        }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "failed to warm tag value count cache; counts rebuild on demand"
-        ),
-    }
-    if let Err(e) = ensure_admin(metadata.as_ref(), &config.auth).await {
-        tracing::warn!(error = %e, "failed to create the configured admin user");
-    }
-    match metadata.warm_series().await {
-        Ok(series) => tracing::info!(series, "warmed series dedup cache from metadata"),
-        Err(e) => tracing::warn!(
-            error = %e,
-            "failed to warm series cache; series re-register on demand"
-        ),
-    }
+    warm_metadata(&metadata, config).await;
 
     let query_pool_size = config.chdb.resolved_query_pool_size();
     let write_pool_size = config.chdb.resolved_write_pool_size();
-    // This node's runtime settings: SET overrides, fallbacks and appliers.
-    let runtime_settings = Arc::new(rs::RuntimeSettings::default());
-    runtime_settings.set_config_fallbacks(config);
-    {
-        let source = if config.chdb.query_pool_size.is_some() || config.chdb.pool_size > 0 {
-            rs::Source::Config
-        } else {
-            rs::Source::Auto
-        };
-        let int = |n: usize| rs::SettingValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
-        runtime_settings.set_fallback(rs::QUERY_POOL_SIZE, int(query_pool_size), source);
-        runtime_settings.set_fallback(
-            rs::WRITE_POOL_SIZE,
-            int(write_pool_size),
-            rs::Source::Config,
-        );
-    }
+    let runtime_settings = runtime_settings(config, query_pool_size, write_pool_size);
     let (chdb, points_sink): (Arc<dyn QueryPort>, Arc<dyn PointsSinkPort>) =
         match (overrides.query_port, overrides.points_sink) {
             (Some(query_port), Some(points_sink)) => {
@@ -314,20 +225,7 @@ pub async fn build_services_with(
         config.cardinality.max_tag_values_per_measurement,
         config.cardinality.max_measurements_per_database,
     );
-    // SET reaches these limits, and only these: transfers, replicas and
-    // sync use their own unlimited ones.
-    {
-        let limits = ingest_cardinality.clone();
-        runtime_settings.register_applier(
-            rs::MAX_TAG_VALUES_PER_MEASUREMENT,
-            rs::usize_applier(move |n| limits.set_max_tag_values_per_measurement(n)),
-        );
-        let limits = ingest_cardinality.clone();
-        runtime_settings.register_applier(
-            rs::MAX_MEASUREMENTS_PER_DATABASE,
-            rs::usize_applier(move |n| limits.set_max_measurements_per_database(n)),
-        );
-    }
+    register_cardinality_appliers(&runtime_settings, &ingest_cardinality);
 
     let shard_routing = if config.sharding.enabled {
         match (peer_client.as_ref(), rocks_shard_map.clone()) {
@@ -362,119 +260,20 @@ pub async fn build_services_with(
             None
         };
 
-    let mv_service = {
-        let mut svc = crate::application::materialized_view_service::MaterializedViewService::new(
-            metadata.clone(),
-            chdb.clone(),
-            points_sink.clone(),
-        );
-        if let (Some(sr), Some(callbacks)) =
-            (shard_routing.as_ref(), raft_leader_callbacks.as_ref())
-        {
-            let cb_leader = callbacks.clone();
-            let cb_addr = callbacks.clone();
-            svc = svc.with_sharding(
-                sr.clone(),
-                Arc::new(move || cb_leader.is_leader()),
-                Arc::new(move || cb_addr.leader_addr()),
-            );
-        }
-        Arc::new(svc)
+    let core = Core {
+        config,
+        metadata: &metadata,
+        wal: &wal,
+        points_sink: &points_sink,
+        query_port: &chdb,
+        runtime_settings: &runtime_settings,
+        peer_client: peer_client.as_ref(),
+        shard_routing: shard_routing.as_ref(),
+        leader: raft_leader_callbacks.as_ref(),
     };
-    match mv_service.reconcile_all().await {
-        Ok(n) if n > 0 => tracing::info!(
-            reconciled = n,
-            "reconciled materialized view DDL from metadata"
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            error = %e,
-            "failed to reconcile materialized views from metadata"
-        ),
-    }
-
-    let base_query_service: Arc<dyn QueryService> = {
-        let mut qs = QueryServiceImpl::new(
-            chdb.clone(),
-            metadata.clone(),
-            wal.clone(),
-            config.server.query_timeout_secs,
-            points_sink.clone(),
-        )
-        .with_runtime_settings(runtime_settings.clone())
-        .with_max_points_per_request(max_points_per_request);
-        if let Some(ref pc) = peer_client {
-            qs = qs.with_cluster_replication(
-                pc.clone(),
-                config.cluster.node_id,
-                config.cluster.replication.clone(),
-            );
-        }
-        if let (Some(sr), Some(callbacks)) =
-            (shard_routing.as_ref(), raft_leader_callbacks.as_ref())
-        {
-            let cb_leader = callbacks.clone();
-            let cb_addr = callbacks.clone();
-            qs = qs.with_materialized_view_sharding(
-                sr.clone(),
-                Arc::new(move || cb_leader.is_leader()),
-                Arc::new(move || cb_addr.leader_addr()),
-            );
-        } else if let Some(sr) = shard_routing.as_ref() {
-            qs = qs.with_sharding(sr.clone());
-        }
-        Arc::new(qs)
-    };
-
-    let ingestion_service: Arc<dyn crate::ports::ingestion::IngestionPort> = if let Some(ref pc) =
-        peer_client
-    {
-        let mut svc =
-            crate::application::peer_ingestion_service::PeerIngestionService::with_replication_and_sink(
-                wal.clone(),
-                Some(points_sink.clone()),
-                metadata.clone(),
-                pc.clone(),
-                config.cluster.node_id,
-                ingest_cardinality.clone(),
-                max_points_per_request,
-                config.cluster.replication.clone(),
-            );
-        if let (Some(sr), Some(callbacks)) = (shard_routing.as_ref(), raft_leader_callbacks.clone())
-        {
-            let cb_leader = callbacks.clone();
-            let cb_addr = callbacks;
-            svc = svc.with_sharding(
-                sr.clone(),
-                Arc::new(move || cb_leader.is_leader()),
-                Arc::new(move || cb_addr.leader_addr()),
-            );
-            // The queue shares the replication log's RocksDB, next to
-            // hinted handoff.
-            use crate::ports::forward_queue::ForwardQueuePort;
-            let queue = crate::adapters::cluster::forward_queue::ForwardQueue::new(
-                pc.replication_log().db().clone(),
-            )?;
-            if !queue.is_empty() {
-                tracing::info!(
-                    entries = queue.len(),
-                    "forward queue has writes from a previous run; delivering them"
-                );
-            }
-            svc = svc.with_forward_queue(Arc::new(queue));
-        }
-        let svc = Arc::new(svc);
-        svc.spawn_forward_drainer();
-        svc
-    } else {
-        Arc::new(IngestionServiceImpl::with_sink(
-            wal.clone(),
-            Some(points_sink.clone()),
-            metadata.clone(),
-            ingest_cardinality.clone(),
-            max_points_per_request,
-        ))
-    };
+    let mv_service = core.mv_service().await;
+    let base_query_service = core.query_service();
+    let ingestion_service = core.ingestion_service(&ingest_cardinality)?;
 
     let replication_apply = if cluster.is_some() {
         Some(ReplicationApplyQueue::with_sink_and_sharding(
@@ -508,30 +307,11 @@ pub async fn build_services_with(
         base_query_service
     };
 
-    let flush_service = {
-        let mut fs = FlushServiceImpl::new(
-            wal.clone(),
-            config.flush.max_points_per_batch,
-            points_sink.clone(),
-        )
-        .with_runtime_settings(runtime_settings.clone());
-        if let Some(ref rl) = replication_log_arc {
-            fs = fs.with_replication_log(rl.clone());
-        }
-        if let Some(ref m) = membership {
-            fs = fs
-                .with_membership(config.cluster.node_id, m.clone())
-                .with_truncate_heartbeat_policy(
-                    config.cluster.heartbeat_interval_secs,
-                    config.cluster.heartbeat_miss_threshold,
-                    config.cluster.replication_truncate_stale_peer_multiplier,
-                );
-        }
-        if config.sharding.enabled {
-            fs = fs.with_sharding(true, Some(shard_map.clone()), config.cluster.node_id);
-        }
-        Arc::new(fs)
-    };
+    let flush_service = core.flush_service(
+        replication_log_arc.as_ref(),
+        membership.as_ref(),
+        &shard_map,
+    );
 
     let drain_service = if let (Some(m), Some(rl)) = (&membership, &replication_log_arc) {
         let flush_for_drain: Arc<dyn crate::ports::flush::FlushPort> = flush_service.clone();
@@ -554,61 +334,11 @@ pub async fn build_services_with(
         None
     };
 
-    let inflight_writes = crate::config::resolve_max_inflight_writes(
-        config.server.max_inflight_writes,
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-    );
-
-    let rate_limiter = Arc::new(rate_limit::EndpointRateLimiters::new(
-        if config.rate_limit.enabled {
-            config.rate_limit.max_requests_per_second
-        } else {
-            0
-        },
-    ));
-    let write_admission = Arc::new(crate::adapters::http::router::Admission::new(
-        inflight_writes,
-    ));
-    // KiB of forwarded body in flight: the same number of client-sized
-    // batches, measured in what they actually carry.
-    let shard_write_admission = Arc::new(crate::adapters::http::router::Admission::new(
-        inflight_writes * crate::config::SHARD_WRITE_KIB_PER_SLOT,
-    ));
-    runtime_settings.set_fallback(
-        rs::MAX_INFLIGHT_WRITES,
-        rs::SettingValue::Int(i64::try_from(inflight_writes).unwrap_or(i64::MAX)),
-        if config.server.max_inflight_writes > 0 {
-            rs::Source::Config
-        } else {
-            rs::Source::Auto
-        },
-    );
-    {
-        let (client, shard) = (
-            Arc::downgrade(&write_admission),
-            Arc::downgrade(&shard_write_admission),
-        );
-        runtime_settings.register_applier(
-            rs::MAX_INFLIGHT_WRITES,
-            rs::usize_applier(move |n| {
-                if let Some(a) = client.upgrade() {
-                    a.resize(n);
-                }
-                if let Some(a) = shard.upgrade() {
-                    a.resize(n * crate::config::SHARD_WRITE_KIB_PER_SLOT);
-                }
-            }),
-        );
-        let limiter = Arc::downgrade(&rate_limiter);
-        runtime_settings.register_applier(
-            rs::RATE_LIMIT_PER_SECOND,
-            rs::usize_applier(move |n| {
-                if let Some(l) = limiter.upgrade() {
-                    l.set_rate(n as u64);
-                }
-            }),
-        );
-    }
+    let Admission {
+        rate_limiter,
+        write_admission,
+        shard_write_admission,
+    } = admission(config, &runtime_settings);
 
     // Sharded nodes store a schema only from rows that land on them, so new
     // keys are shared with every peer (see `schema_gossip`).
@@ -632,7 +362,7 @@ pub async fn build_services_with(
         metadata: metadata.clone(),
         wal: wal.clone(),
         points_sink: points_sink.clone(),
-        mv_service: mv_service.clone(),
+        mv_service,
         auth,
         peer_client,
         membership: membership.clone(),
@@ -691,6 +421,386 @@ pub async fn build_services_with(
         raft_leader_callbacks,
         rocks_shard_map,
     })
+}
+
+/// What the services below are built from.
+struct Core<'a> {
+    config: &'a HyperbytedbConfig,
+    metadata: &'a Arc<RocksDbMetadata>,
+    wal: &'a Arc<dyn WalPort>,
+    points_sink: &'a Arc<dyn PointsSinkPort>,
+    query_port: &'a Arc<dyn QueryPort>,
+    runtime_settings: &'a Arc<rs::RuntimeSettings>,
+    peer_client: Option<&'a Arc<PeerClient>>,
+    shard_routing: Option<&'a Arc<ShardRoutingContext>>,
+    leader: Option<&'a SharedRaftLeaderCallbacks>,
+}
+
+impl Core<'_> {
+    /// The routing context and leader callbacks, when both are present.
+    fn sharded(&self) -> Option<(&Arc<ShardRoutingContext>, &SharedRaftLeaderCallbacks)> {
+        self.shard_routing.zip(self.leader)
+    }
+
+    /// The materialized view service, its DDL reconciled with metadata.
+    async fn mv_service(&self) -> Arc<MaterializedViewService> {
+        let mut svc = MaterializedViewService::new(
+            self.metadata.clone(),
+            self.query_port.clone(),
+            self.points_sink.clone(),
+        );
+        if let Some((sr, callbacks)) = self.sharded() {
+            let (is_leader, leader_addr) = leader_fns(callbacks);
+            svc = svc.with_sharding(sr.clone(), is_leader, leader_addr);
+        }
+        let svc = Arc::new(svc);
+        match svc.reconcile_all().await {
+            Ok(n) if n > 0 => tracing::info!(
+                reconciled = n,
+                "reconciled materialized view DDL from metadata"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "failed to reconcile materialized views from metadata"
+            ),
+        }
+        svc
+    }
+
+    /// This node's query service, before the cluster's peer layer.
+    fn query_service(&self) -> Arc<dyn QueryService> {
+        let config = self.config;
+        let mut qs = QueryServiceImpl::new(
+            self.query_port.clone(),
+            self.metadata.clone(),
+            self.wal.clone(),
+            config.server.query_timeout_secs,
+            self.points_sink.clone(),
+        )
+        .with_runtime_settings(self.runtime_settings.clone())
+        .with_max_points_per_request(config.server.max_points_per_request);
+        if let Some(pc) = self.peer_client {
+            qs = qs.with_cluster_replication(
+                pc.clone(),
+                config.cluster.node_id,
+                config.cluster.replication.clone(),
+            );
+        }
+        if let Some((sr, callbacks)) = self.sharded() {
+            let (is_leader, leader_addr) = leader_fns(callbacks);
+            qs = qs.with_materialized_view_sharding(sr.clone(), is_leader, leader_addr);
+        } else if let Some(sr) = self.shard_routing {
+            qs = qs.with_sharding(sr.clone());
+        }
+        Arc::new(qs)
+    }
+
+    /// The write path: replicating to peers in a cluster (and forwarding to
+    /// region owners when sharded), local otherwise.
+    fn ingestion_service(
+        &self,
+        limits: &IngestCardinalityLimits,
+    ) -> anyhow::Result<Arc<dyn crate::ports::ingestion::IngestionPort>> {
+        use crate::application::peer_ingestion_service::PeerIngestionService;
+
+        let config = self.config;
+        let max_points = config.server.max_points_per_request;
+        let Some(pc) = self.peer_client else {
+            return Ok(Arc::new(IngestionServiceImpl::with_sink(
+                self.wal.clone(),
+                Some(self.points_sink.clone()),
+                self.metadata.clone(),
+                limits.clone(),
+                max_points,
+            )));
+        };
+        let mut svc = PeerIngestionService::with_replication_and_sink(
+            self.wal.clone(),
+            Some(self.points_sink.clone()),
+            self.metadata.clone(),
+            pc.clone(),
+            config.cluster.node_id,
+            limits.clone(),
+            max_points,
+            config.cluster.replication.clone(),
+        );
+        if let Some((sr, callbacks)) = self.sharded() {
+            let (is_leader, leader_addr) = leader_fns(callbacks);
+            svc = svc.with_sharding(sr.clone(), is_leader, leader_addr);
+            // The queue shares the replication log's RocksDB, next to
+            // hinted handoff.
+            use crate::ports::forward_queue::ForwardQueuePort;
+            let queue = crate::adapters::cluster::forward_queue::ForwardQueue::new(
+                pc.replication_log().db().clone(),
+            )?;
+            if !queue.is_empty() {
+                tracing::info!(
+                    entries = queue.len(),
+                    "forward queue has writes from a previous run; delivering them"
+                );
+            }
+            svc = svc.with_forward_queue(Arc::new(queue));
+        }
+        let svc = Arc::new(svc);
+        svc.spawn_forward_drainer();
+        Ok(svc)
+    }
+
+    /// The flush service, which moves WAL entries into the points sink and
+    /// truncates the WAL once peers and regions allow.
+    fn flush_service(
+        &self,
+        replication_log: Option<&Arc<ReplicationLog>>,
+        membership: Option<&SharedMembership>,
+        shard_map: &Arc<dyn ShardMapPort>,
+    ) -> Arc<FlushServiceImpl> {
+        let config = self.config;
+        let mut fs = FlushServiceImpl::new(
+            self.wal.clone(),
+            config.flush.max_points_per_batch,
+            self.points_sink.clone(),
+        )
+        .with_runtime_settings(self.runtime_settings.clone());
+        if let Some(rl) = replication_log {
+            fs = fs.with_replication_log(rl.clone());
+        }
+        if let Some(m) = membership {
+            fs = fs
+                .with_membership(config.cluster.node_id, m.clone())
+                .with_truncate_heartbeat_policy(
+                    config.cluster.heartbeat_interval_secs,
+                    config.cluster.heartbeat_miss_threshold,
+                    config.cluster.replication_truncate_stale_peer_multiplier,
+                );
+        }
+        if config.sharding.enabled {
+            fs = fs.with_sharding(true, Some(shard_map.clone()), config.cluster.node_id);
+        }
+        Arc::new(fs)
+    }
+}
+
+/// Install the Prometheus recorder and set `hyperbytedb_info`.
+fn install_metrics(config: &HyperbytedbConfig) -> metrics_exporter_prometheus::PrometheusHandle {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    // Ignore AlreadySet: in-process restarts (e.g. e2e backup/restore) reuse the process.
+    let _ = metrics::set_global_recorder(recorder);
+
+    tracing::info!("Hyperbytedb v{} starting up", env!("CARGO_PKG_VERSION"));
+
+    let node_id_label = if config.cluster.enabled {
+        config.cluster.node_id.to_string()
+    } else {
+        "standalone".to_string()
+    };
+    metrics::gauge!(
+        "hyperbytedb_info",
+        "version" => env!("CARGO_PKG_VERSION"),
+        "node_id" => node_id_label
+    )
+    .set(1.0);
+    handle
+}
+
+/// Log how this node replicates, and warn about replication limits that
+/// contradict each other.
+fn log_cluster_settings(config: &HyperbytedbConfig) {
+    tracing::info!(
+        "cluster enabled: replicated durability is via shared WAL/metadata sync; embedded \
+         chDB state is rebuilt from the WAL on each peer"
+    );
+    let replicate_limit = config
+        .cluster
+        .effective_replicate_body_limit_bytes(config.server.max_body_size_bytes);
+    if config.cluster.replication_max_coalesce_body_bytes > replicate_limit {
+        tracing::warn!(
+            coalesce_bytes = config.cluster.replication_max_coalesce_body_bytes,
+            replicate_body_limit_bytes = replicate_limit,
+            "replication_max_coalesce_body_bytes exceeds replicate_body_limit_bytes; \
+             outbound coalesced batches may be rejected by peers (HTTP 413)"
+        );
+    }
+}
+
+/// Whether the WAL's group-commit writer is still running.
+type WriterAlive = Option<Arc<AtomicBool>>;
+
+/// The WAL, behind the group-commit batcher when `flush.wal_batch_size` is
+/// set, and the batcher's liveness flag.
+fn open_wal(config: &HyperbytedbConfig) -> anyhow::Result<(Arc<dyn WalPort>, WriterAlive)> {
+    let raw_wal = Arc::new(RocksDbWal::open_with_options(
+        &config.storage.wal_dir,
+        RocksDbWalOptions {
+            wal_format: WalFormat::from_config(&config.storage.wal_format),
+            arrow_wal_enabled: config.flush.arrow_wal_enabled,
+        },
+    )?);
+    if config.flush.wal_batch_size == 0 {
+        return Ok((raw_wal, None));
+    }
+    tracing::info!(
+        batch_size = config.flush.wal_batch_size,
+        batch_delay_us = config.flush.wal_batch_delay_us,
+        "WAL group-commit enabled"
+    );
+    let batching = BatchingWal::new(
+        raw_wal,
+        config.flush.wal_batch_size * 4,
+        config.flush.wal_batch_size,
+        std::time::Duration::from_micros(config.flush.wal_batch_delay_us),
+        config.flush.wal_enqueue_timeout_ms,
+    );
+    let alive = batching.writer_alive();
+    Ok((batching, Some(alive)))
+}
+
+/// Warm the metadata caches and create the configured admin user. Each
+/// step that fails is logged; the caches fill on demand instead.
+async fn warm_metadata(metadata: &RocksDbMetadata, config: &HyperbytedbConfig) {
+    match metadata.warm_tag_value_counts().await {
+        Ok(tag_counters) => {
+            tracing::info!(tag_counters, "warmed tag value count cache from metadata")
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "failed to warm tag value count cache; counts rebuild on demand"
+        ),
+    }
+    if let Err(e) = ensure_admin(metadata, &config.auth).await {
+        tracing::warn!(error = %e, "failed to create the configured admin user");
+    }
+    match metadata.warm_series().await {
+        Ok(series) => tracing::info!(series, "warmed series dedup cache from metadata"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "failed to warm series cache; series re-register on demand"
+        ),
+    }
+}
+
+/// This node's runtime settings (`SET` overrides, fallbacks and appliers),
+/// with the config and the resolved chDB pool sizes as fallbacks.
+fn runtime_settings(
+    config: &HyperbytedbConfig,
+    query_pool_size: usize,
+    write_pool_size: usize,
+) -> Arc<rs::RuntimeSettings> {
+    let settings = Arc::new(rs::RuntimeSettings::default());
+    settings.set_config_fallbacks(config);
+    let source = if config.chdb.query_pool_size.is_some() || config.chdb.pool_size > 0 {
+        rs::Source::Config
+    } else {
+        rs::Source::Auto
+    };
+    settings.set_fallback(rs::QUERY_POOL_SIZE, setting_int(query_pool_size), source);
+    settings.set_fallback(
+        rs::WRITE_POOL_SIZE,
+        setting_int(write_pool_size),
+        rs::Source::Config,
+    );
+    settings
+}
+
+fn setting_int(n: usize) -> rs::SettingValue {
+    rs::SettingValue::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// `SET` reaches these limits, and only these: transfers, replicas and sync
+/// use their own unlimited ones.
+fn register_cardinality_appliers(settings: &rs::RuntimeSettings, limits: &IngestCardinalityLimits) {
+    let l = limits.clone();
+    settings.register_applier(
+        rs::MAX_TAG_VALUES_PER_MEASUREMENT,
+        rs::usize_applier(move |n| l.set_max_tag_values_per_measurement(n)),
+    );
+    let l = limits.clone();
+    settings.register_applier(
+        rs::MAX_MEASUREMENTS_PER_DATABASE,
+        rs::usize_applier(move |n| l.set_max_measurements_per_database(n)),
+    );
+}
+
+type IsLeader = Arc<dyn Fn() -> bool + Send + Sync>;
+type LeaderAddr = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The leader test and leader address that sharded services ask
+/// `callbacks` for.
+fn leader_fns(callbacks: &SharedRaftLeaderCallbacks) -> (IsLeader, LeaderAddr) {
+    let (leader, addr) = (callbacks.clone(), callbacks.clone());
+    (
+        Arc::new(move || leader.is_leader()),
+        Arc::new(move || addr.leader_addr()),
+    )
+}
+
+/// The request admission limits `SET` can resize.
+struct Admission {
+    rate_limiter: Arc<rate_limit::EndpointRateLimiters>,
+    write_admission: Arc<crate::adapters::http::router::Admission>,
+    shard_write_admission: Arc<crate::adapters::http::router::Admission>,
+}
+
+/// The rate limiter (present even when off, so `SET rate_limit_per_second`
+/// can turn it on) and the in-flight write limits, with their appliers.
+fn admission(config: &HyperbytedbConfig, settings: &rs::RuntimeSettings) -> Admission {
+    use crate::adapters::http::router::Admission as Slots;
+    use crate::config::SHARD_WRITE_KIB_PER_SLOT;
+
+    let inflight_writes = crate::config::resolve_max_inflight_writes(
+        config.server.max_inflight_writes,
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+    );
+    let rate_limiter = Arc::new(rate_limit::EndpointRateLimiters::new(
+        if config.rate_limit.enabled {
+            config.rate_limit.max_requests_per_second
+        } else {
+            0
+        },
+    ));
+    let write_admission = Arc::new(Slots::new(inflight_writes));
+    // KiB of forwarded body in flight: the same number of client-sized
+    // batches, measured in what they actually carry.
+    let shard_write_admission = Arc::new(Slots::new(inflight_writes * SHARD_WRITE_KIB_PER_SLOT));
+    settings.set_fallback(
+        rs::MAX_INFLIGHT_WRITES,
+        setting_int(inflight_writes),
+        if config.server.max_inflight_writes > 0 {
+            rs::Source::Config
+        } else {
+            rs::Source::Auto
+        },
+    );
+    let (client, shard) = (
+        Arc::downgrade(&write_admission),
+        Arc::downgrade(&shard_write_admission),
+    );
+    settings.register_applier(
+        rs::MAX_INFLIGHT_WRITES,
+        rs::usize_applier(move |n| {
+            if let Some(a) = client.upgrade() {
+                a.resize(n);
+            }
+            if let Some(a) = shard.upgrade() {
+                a.resize(n * SHARD_WRITE_KIB_PER_SLOT);
+            }
+        }),
+    );
+    let limiter = Arc::downgrade(&rate_limiter);
+    settings.register_applier(
+        rs::RATE_LIMIT_PER_SECOND,
+        rs::usize_applier(move |n| {
+            if let Some(l) = limiter.upgrade() {
+                l.set_rate(n as u64);
+            }
+        }),
+    );
+    Admission {
+        rate_limiter,
+        write_admission,
+        shard_write_admission,
+    }
 }
 
 /// Open the chDB query and write sessions and build the chDB query port and
