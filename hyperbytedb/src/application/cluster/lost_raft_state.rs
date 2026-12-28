@@ -27,8 +27,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use openraft::{BasicNode, RaftMetrics};
-
 use crate::ports::http_client::PeerHttpClient;
 
 /// Whether this node's Raft state is suspect (see the module docs). Shared
@@ -53,6 +51,18 @@ pub fn starts_suspect(store_empty: bool, forms_cluster: bool) -> bool {
     store_empty && !forms_cluster
 }
 
+/// The parts of the leader's Raft metrics the decisions below read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RaftView {
+    /// A membership change is under way (a joint configuration).
+    pub(crate) changing: bool,
+    pub(crate) voters: BTreeSet<u64>,
+    /// Every member, voter or learner, and its address.
+    pub(crate) members: BTreeMap<u64, String>,
+    /// The highest log index each follower is known to hold.
+    pub(crate) matched: BTreeMap<u64, u64>,
+}
+
 /// How long one probe or notice waits on one member.
 pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -74,22 +84,20 @@ pub(crate) struct Pass {
 /// clear it when leadership is lost. Nothing is done while a membership
 /// change is under way, or to the only voter.
 pub(crate) fn plan(
-    metrics: &RaftMetrics<u64, BasicNode>,
+    raft: &RaftView,
     suspects: &BTreeSet<u64>,
     seen: &mut BTreeSet<u64>,
     self_id: u64,
 ) -> Pass {
-    let membership = metrics.membership_config.membership();
-    if membership.get_joint_config().len() != 1 {
+    if raft.changing {
         seen.clear();
         return Pass::default();
     }
-    let voters: BTreeSet<u64> = membership.voter_ids().collect();
-    let members: BTreeSet<u64> = membership.nodes().map(|(id, _)| *id).collect();
+    let voters = &raft.voters;
     seen.retain(|id| suspects.contains(id) && voters.contains(id));
     let mut pass = Pass::default();
     for &id in suspects {
-        if id == self_id || !members.contains(&id) {
+        if id == self_id || !raft.members.contains_key(&id) {
             continue;
         }
         if !voters.contains(&id) {
@@ -110,26 +118,18 @@ pub(crate) fn plan(
 /// is a voter or no longer a member. (Static-peer formation has finished by
 /// then, so nothing else would promote them.)
 pub(crate) fn ready_to_promote(
-    metrics: &RaftMetrics<u64, BasicNode>,
+    raft: &RaftView,
     readding: &mut BTreeMap<u64, u64>,
     suspects: &BTreeSet<u64>,
 ) -> BTreeSet<u64> {
-    let membership = metrics.membership_config.membership();
-    if membership.get_joint_config().len() != 1 {
+    if raft.changing {
         return BTreeSet::new();
     }
-    let voters: BTreeSet<u64> = membership.voter_ids().collect();
-    let members: BTreeSet<u64> = membership.nodes().map(|(id, _)| *id).collect();
-    readding.retain(|id, _| members.contains(id) && !voters.contains(id));
+    readding.retain(|id, _| raft.members.contains_key(id) && !raft.voters.contains(id));
     readding
         .iter()
         .filter(|(id, target)| {
-            let matched = metrics
-                .replication
-                .as_ref()
-                .and_then(|r| r.get(id).copied().flatten())
-                .map(|l| l.index);
-            !suspects.contains(id) && matched.is_some_and(|m| m >= **target)
+            !suspects.contains(id) && raft.matched.get(id).is_some_and(|m| m >= *target)
         })
         .map(|(id, _)| *id)
         .collect()
@@ -142,20 +142,12 @@ pub(crate) fn ready_to_promote(
 /// candidate the other could elect. Its vote is then safe, and without it
 /// neither can be elected: a leader that was replaced left the survivor
 /// unable to win. Not during a membership change.
-pub(crate) fn lone_partner(
-    metrics: &RaftMetrics<u64, BasicNode>,
-    self_id: u64,
-) -> Option<(u64, String)> {
-    let membership = metrics.membership_config.membership();
-    if membership.get_joint_config().len() != 1 {
+pub(crate) fn lone_partner(raft: &RaftView, self_id: u64) -> Option<(u64, String)> {
+    if raft.changing || raft.voters.len() != 2 || !raft.voters.contains(&self_id) {
         return None;
     }
-    let voters: Vec<u64> = membership.voter_ids().collect();
-    if voters.len() != 2 || !voters.contains(&self_id) {
-        return None;
-    }
-    let other = voters.into_iter().find(|id| *id != self_id)?;
-    let addr = membership.get_node(&other)?.addr.clone();
+    let other = *raft.voters.iter().find(|id| **id != self_id)?;
+    let addr = raft.members.get(&other)?.clone();
     Some((other, addr))
 }
 
@@ -196,23 +188,22 @@ pub(crate) async fn reports_lost_state(client: &PeerHttpClient, addr: &str) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openraft::{CommittedLeaderId, LogId, Membership, StoredMembership};
 
     fn ids(v: &[u64]) -> BTreeSet<u64> {
         v.iter().copied().collect()
     }
 
-    fn metrics(voters: &[u64], learners: &[u64]) -> RaftMetrics<u64, BasicNode> {
-        let mut nodes = BTreeMap::new();
-        for id in voters.iter().chain(learners) {
-            nodes.insert(*id, BasicNode::new(format!("n{id}")));
+    fn metrics(voters: &[u64], learners: &[u64]) -> RaftView {
+        RaftView {
+            changing: false,
+            voters: ids(voters),
+            members: voters
+                .iter()
+                .chain(learners)
+                .map(|id| (*id, format!("n{id}")))
+                .collect(),
+            matched: BTreeMap::new(),
         }
-        let mut m = RaftMetrics::new_initial(1);
-        m.membership_config = Arc::new(StoredMembership::new(
-            None,
-            Membership::new(vec![ids(voters)], nodes),
-        ));
-        m
     }
 
     #[test]
@@ -271,15 +262,10 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(plan(&only, &ids(&[1]), &mut seen, 2), Pass::default());
         }
-        let mut nodes = BTreeMap::new();
-        for id in [1, 2, 3] {
-            nodes.insert(id, BasicNode::new(format!("n{id}")));
-        }
-        let mut joint = RaftMetrics::new_initial(1);
-        joint.membership_config = Arc::new(StoredMembership::new(
-            None,
-            Membership::new(vec![ids(&[1, 2, 3]), ids(&[1, 2])], nodes),
-        ));
+        let joint = RaftView {
+            changing: true,
+            ..metrics(&[1, 2, 3], &[])
+        };
         for _ in 0..2 {
             assert_eq!(plan(&joint, &ids(&[3]), &mut seen, 1), Pass::default());
         }
@@ -300,14 +286,13 @@ mod tests {
     #[test]
     fn a_reset_learner_is_promoted_once_admitted_and_caught_up() {
         let mut m = metrics(&[1, 2], &[3]);
-        let log_id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
-        m.replication = Some(BTreeMap::from([(2, Some(log_id(9))), (3, Some(log_id(4)))]));
+        m.matched = BTreeMap::from([(2, 9), (3, 4)]);
         let mut readding = BTreeMap::from([(3, 7)]);
         assert!(
             ready_to_promote(&m, &mut readding, &ids(&[])).is_empty(),
             "behind"
         );
-        m.replication = Some(BTreeMap::from([(2, Some(log_id(9))), (3, Some(log_id(7)))]));
+        m.matched = BTreeMap::from([(2, 9), (3, 7)]);
         assert!(
             ready_to_promote(&m, &mut readding, &ids(&[3])).is_empty(),
             "still suspect"

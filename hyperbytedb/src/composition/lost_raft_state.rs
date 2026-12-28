@@ -6,16 +6,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::{BasicNode, ChangeMembers};
+use openraft::{BasicNode, ChangeMembers, RaftMetrics};
 
 use crate::adapters::http::router::AppState;
 use crate::application::cluster::lost_raft_state::{
-    PEER_TIMEOUT, lone_partner, notify_admitted, plan, ready_to_promote, reports_lost_state,
+    PEER_TIMEOUT, RaftView, lone_partner, notify_admitted, plan, ready_to_promote,
+    reports_lost_state,
 };
 use crate::ports::peer_http::{PeerClientOptions, PeerHttp};
 
 /// How often the leader looks for members that lost their Raft state.
 const INTERVAL: Duration = Duration::from_secs(3);
+
+/// The membership and replication progress in `metrics`, as the decisions
+/// read them.
+fn raft_view(metrics: &RaftMetrics<u64, BasicNode>) -> RaftView {
+    let membership = metrics.membership_config.membership();
+    RaftView {
+        changing: membership.get_joint_config().len() != 1,
+        voters: membership.voter_ids().collect(),
+        members: membership
+            .nodes()
+            .map(|(id, n)| (*id, n.addr.clone()))
+            .collect(),
+        matched: metrics
+            .replication
+            .iter()
+            .flatten()
+            .filter_map(|(id, log)| log.map(|l| (*id, l.index)))
+            .collect(),
+    }
+}
 
 /// Background task, on every node of a Raft cluster, that while this node
 /// leads re-admits members that came back with an empty Raft store (see the
@@ -44,13 +65,17 @@ pub async fn run_lost_raft_state_reset(
             } => return,
         }
 
-        let metrics = raft.metrics().borrow().clone();
-        if metrics.current_leader != Some(node_id) {
+        let (leader, view) = {
+            let rx = raft.metrics();
+            let m = rx.borrow();
+            (m.current_leader, raft_view(&m))
+        };
+        if leader != Some(node_id) {
             seen.clear();
             readding.clear();
-            if metrics.current_leader.is_none()
+            if leader.is_none()
                 && !state.lost_raft_state.is_suspect()
-                && let Some((partner, addr)) = lone_partner(&metrics, node_id)
+                && let Some((partner, addr)) = lone_partner(&view, node_id)
                 && reports_lost_state(&client, &addr).await
                 && notify_admitted(&client, &addr).await
             {
@@ -61,24 +86,21 @@ pub async fn run_lost_raft_state_reset(
             }
             continue;
         }
-        let members: Vec<(u64, String)> = metrics
-            .membership_config
-            .membership()
-            .nodes()
+        let probes = view
+            .members
+            .iter()
             .filter(|(id, _)| **id != node_id)
-            .map(|(id, n)| (*id, n.addr.clone()))
-            .collect();
-        let probes = members.iter().map(|(id, addr)| {
-            let client = &client;
-            async move { reports_lost_state(client, addr).await.then_some(*id) }
-        });
+            .map(|(id, addr)| {
+                let client = &client;
+                async move { reports_lost_state(client, addr).await.then_some(*id) }
+            });
         let suspects: BTreeSet<u64> = futures::future::join_all(probes)
             .await
             .into_iter()
             .flatten()
             .collect();
 
-        let promote = ready_to_promote(&metrics, &mut readding, &suspects);
+        let promote = ready_to_promote(&view, &mut readding, &suspects);
         if !promote.is_empty() {
             let change = ChangeMembers::AddVoterIds(promote.clone());
             match raft.change_membership(change, false).await {
@@ -91,13 +113,8 @@ pub async fn run_lost_raft_state_reset(
             }
         }
 
-        let pass = plan(&metrics, &suspects, &mut seen, node_id);
-        let addr_of = |id: u64| {
-            members
-                .iter()
-                .find(|(m, _)| *m == id)
-                .map(|(_, a)| a.clone())
-        };
+        let pass = plan(&view, &suspects, &mut seen, node_id);
+        let addr_of = |id: u64| view.members.get(&id).cloned();
 
         for id in pass.admit {
             let Some(addr) = addr_of(id) else { continue };

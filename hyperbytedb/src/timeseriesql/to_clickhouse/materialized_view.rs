@@ -7,26 +7,9 @@ use std::fmt::Write;
 
 use super::coalesce::build_coalesced_fact_view_impl;
 use super::conditions::{quote_phys_identifier, translate_expr};
-use super::rename::rename_time_bucket_alias;
-use super::select::{
-    select_output_field_name, time_bucket_expr_on, translate_field, translate_inner,
-};
+use super::select::{select_output_field_name, time_bucket_expr_on, translate_field};
 use super::time_bounds::is_time_epoch_comparison;
 use super::validate_select_into;
-
-/// Wrap a translated SELECT as `INSERT INTO <dest> SELECT ...`, renaming `__time` to `time`
-/// for the destination measurement schema.
-pub fn translate_select_into(
-    stmt: &SelectStatement,
-    dest_table: &QuotedTableName,
-    source: &str,
-    mapping: Option<&ColumnMapping>,
-) -> Result<String, HyperbytedbError> {
-    validate_select_into(stmt)?;
-    let select_sql = translate_inner(stmt, source, mapping, None, None)?;
-    let select_sql = rename_time_bucket_alias(&select_sql);
-    Ok(format!("INSERT INTO {dest_table}\n{select_sql}"))
-}
 
 pub(super) fn translate_materialized_view_field(
     field: &Field,

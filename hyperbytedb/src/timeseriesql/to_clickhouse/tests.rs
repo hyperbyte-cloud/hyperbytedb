@@ -1,3 +1,4 @@
+use super::coalesce::build_coalesced_fact_view_filtered;
 use super::conditions::quote_identifier;
 use super::*;
 use crate::domain::chdb_naming::QuotedTableName;
@@ -392,17 +393,6 @@ fn test_missing_fill_defaults_to_fill_null() {
 }
 
 #[test]
-fn test_select_into_does_not_default_fill() {
-    // Writes must not insert synthetic NULL grid rows.
-    let stmt = parse_select(r#"SELECT mean("value") INTO "dest" FROM "cpu" GROUP BY time(5m)"#);
-    let sql = translate_select_into(&stmt, &qname("`dest`"), test_table().as_str(), None).unwrap();
-    assert!(
-        !sql.contains("WITH FILL"),
-        "SELECT INTO without fill() must not emit WITH FILL, got: {sql}"
-    );
-}
-
-#[test]
 fn test_order_by_time_desc_with_fill_wraps_ascending_fill() {
     // WITH FILL on a DESC column generates nothing against ascending
     // FROM/TO anchors; the fill happens ascending in an inner SELECT and an
@@ -782,30 +772,10 @@ fn test_relative_time_still_uses_interval() {
 }
 
 #[test]
-fn test_translate_select_into() {
-    let q = r#"SELECT mean("value") INTO "cpu_1h" FROM "cpu" WHERE "host" = 'server01' GROUP BY time(1h), "host""#;
-    let stmt = parse_select(q);
-    let sql = translate_select_into(
-        &stmt,
-        &qname("`mydb_autogen_cpu_1h`"),
-        test_table().as_str(),
-        None,
-    )
-    .unwrap();
-    assert!(sql.starts_with("INSERT INTO `mydb_autogen_cpu_1h`"));
-    assert!(sql.contains("SELECT "));
-    assert!(sql.contains("time"));
-    assert!(!sql.contains("__time"));
-    assert!(sql.contains("avg(\"value\")"));
-    assert!(sql.contains("GROUP BY"));
-    assert!(sql.contains("toStartOfInterval(time, INTERVAL 1 HOUR)"));
-}
-
-#[test]
 fn test_select_into_requires_group_by_time() {
     let q = r#"SELECT mean("value") INTO "cpu_1h" FROM "cpu""#;
     let stmt = parse_select(q);
-    assert!(translate_select_into(&stmt, &qname("`dest`"), test_table().as_str(), None).is_err());
+    assert!(validate_select_into(&stmt).is_err());
 }
 
 #[test]
@@ -888,7 +858,7 @@ fn rollup_fact_view_uses_sum_for_additive_fields() {
     let mut map = cpu_mapping();
     map.field_rollups
         .insert("usage_idle".to_string(), RollupCombine::Sum);
-    let sql = build_coalesced_fact_view(&test_table(), &map);
+    let sql = build_coalesced_fact_view_filtered(&test_table(), &map, None, None);
     assert!(
         sql.contains("sum(\"usage_idle\") AS \"usage_idle\""),
         "rollup fields should merge with sum(), got: {sql}"
@@ -902,7 +872,7 @@ fn rollup_fact_view_uses_sum_for_additive_fields() {
 #[test]
 fn raw_fact_view_still_uses_argmax_without_rollups() {
     let map = cpu_mapping();
-    let sql = build_coalesced_fact_view(&test_table(), &map);
+    let sql = build_coalesced_fact_view_filtered(&test_table(), &map, None, None);
     assert!(
         sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
         "raw measurements should keep argMax coalesce, got: {sql}"
@@ -1503,12 +1473,11 @@ fn test_subquery_source_bucket_column_composes() {
     };
     let inner_sql =
         translate_native_table(&inner, test_table().as_str(), None, None, None).unwrap();
-    let inner_sql = rename_time_bucket_alias(&inner_sql);
+    let source = subquery_source(&inner, &inner_sql, None, None).unwrap();
     assert!(
-        inner_sql.contains("AS time"),
-        "inner bucket must be exposed as `time`, got: {inner_sql}"
+        source.contains("`__time` AS `time`"),
+        "inner bucket must be exposed as `time`, got: {source}"
     );
-    assert!(!inner_sql.contains("__time"), "got: {inner_sql}");
 
     let outer = SelectStatement {
         fields: vec![Field {
@@ -1535,7 +1504,7 @@ fn test_subquery_source_bucket_column_composes() {
         fill: None,
         timezone: None,
     };
-    let outer_sql = translate_with_source(&outer, &format!("({inner_sql})")).unwrap();
+    let outer_sql = translate_with_source(&outer, &source).unwrap();
     assert!(
         outer_sql.contains("toStartOfInterval(time, INTERVAL 5 MINUTE) AS __time"),
         "outer buckets the inner `time` column, got: {outer_sql}"
