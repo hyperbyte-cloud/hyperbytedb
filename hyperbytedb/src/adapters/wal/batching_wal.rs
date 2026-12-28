@@ -101,8 +101,19 @@ impl BatchingWal {
                     while let Some(first) = rx.blocking_recv() {
                         let t_coalesce_end = Self::gather(&mut rx, &mut batch, first, max_batch);
                         let (bundles, pre_encoded, responses) = Self::split(&mut batch);
-                        let result = wal.append_bundle_batch_sync_encoded(bundles, pre_encoded);
-                        Self::respond(responses, result.map_err(|e| e.to_string()), t_coalesce_end);
+                        // A panic in one write fails that batch only, as it
+                        // did when the write ran on the blocking pool.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            wal.append_bundle_batch_sync_encoded(bundles, pre_encoded)
+                        }));
+                        let result = match result {
+                            Ok(r) => r.map_err(|e| e.to_string()),
+                            Err(_) => {
+                                tracing::error!("WAL batch write panicked; failing that batch");
+                                Err("WAL batch write panicked".to_string())
+                            }
+                        };
+                        Self::respond(responses, result, t_coalesce_end);
                     }
                 }));
                 Self::writer_exited(run.is_err(), &alive);
