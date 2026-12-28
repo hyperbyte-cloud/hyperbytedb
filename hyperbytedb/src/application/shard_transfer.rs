@@ -428,6 +428,15 @@ pub struct ExportChunk {
     pub next: Option<ExportCursor>,
 }
 
+/// A JSON number, or a number as a string (64-bit integers are quoted).
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
 pub async fn export_region_points_from_chdb(
     query: &dyn QueryPort,
     metadata: &dyn MetadataPort,
@@ -443,7 +452,7 @@ pub async fn export_region_points_from_chdb(
         next: None,
     };
     use crate::domain::chdb_naming::{
-        field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
+        FIELD_SEQS, field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
     };
 
     // No metadata here means no rows here: a node registers a measurement
@@ -485,11 +494,13 @@ pub async fn export_region_points_from_chdb(
         "`time`".to_string(),
         "`series_id`".to_string(),
         "`ingest_seq`".to_string(),
+        format!("`{FIELD_SEQS}`"),
     ];
     let mut select_cols = vec![
         "f.`time`".to_string(),
         "f.`series_id`".to_string(),
         "f.`ingest_seq`".to_string(),
+        format!("f.`{FIELD_SEQS}`"),
     ];
     for field in mapping.field_names.iter() {
         let phys = quote_backticks(&field_column_name(field));
@@ -621,35 +632,37 @@ pub async fn export_region_points_from_chdb(
             }
         }
 
-        let version = match obj.get("ingest_seq") {
-            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
-            Some(serde_json::Value::String(v)) => v.parse().unwrap_or(0),
-            _ => 0,
-        };
-        let mut fields = BTreeMap::new();
+        let version = obj.get("ingest_seq").and_then(json_u64).unwrap_or(0);
+        // A merged row holds fields from several writes: send one point per
+        // write, at its version, so the destination merges them as this
+        // node did.
+        let field_seqs = obj.get(FIELD_SEQS).and_then(serde_json::Value::as_object);
+        let mut by_version: BTreeMap<u64, BTreeMap<String, FieldValue>> = BTreeMap::new();
         for field in &mapping.field_names {
             let phys = field_column_name(field);
             if let Some(val) = obj.get(&phys)
                 && let Some(fv) = json_field_to_value(val, meta.field_types.get(field).copied())
             {
-                fields.insert(field.clone(), fv);
+                let v = field_seqs
+                    .and_then(|m| m.get(&phys))
+                    .and_then(json_u64)
+                    .unwrap_or(version);
+                by_version.entry(v).or_default().insert(field.clone(), fv);
             }
         }
 
-        if fields.is_empty() {
-            continue;
+        for (version, fields) in by_version {
+            points.push((
+                version,
+                Point {
+                    measurement: key.measurement.clone(),
+                    tags: tags.clone(),
+                    fields,
+                    timestamp,
+                    series_id_cache: Default::default(),
+                },
+            ));
         }
-
-        points.push((
-            version,
-            Point {
-                measurement: key.measurement.clone(),
-                tags,
-                fields,
-                timestamp,
-                series_id_cache: Default::default(),
-            },
-        ));
     }
 
     let count = points.len();

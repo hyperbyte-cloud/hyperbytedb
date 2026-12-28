@@ -800,7 +800,7 @@ fn test_translate_materialized_view_select() {
     assert!(sql.contains("AS \"sum_value\""));
     assert!(!sql.contains("avg(\"value\")"));
     assert!(
-        sql.contains("argMax(\"value\", `ingest_seq`)"),
+        sql.contains("argMax(\"value\", if(mapContains(`__hb_fseq`, 'value'), `__hb_fseq`['value'], `ingest_seq`))"),
         "MV source should coalesce duplicate raw rows before aggregating"
     );
     assert!(
@@ -874,7 +874,7 @@ fn raw_fact_view_still_uses_argmax_without_rollups() {
     let map = cpu_mapping();
     let sql = build_coalesced_fact_view_filtered(&test_table(), &map, None, None);
     assert!(
-        sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
+        sql.contains("argMax(\"usage_idle\", if(mapContains(`__hb_fseq`, 'usage_idle'), `__hb_fseq`['usage_idle'], `ingest_seq`))"),
         "raw measurements should keep argMax coalesce, got: {sql}"
     );
 }
@@ -967,7 +967,7 @@ fn series_field_only_query_has_no_join() {
         "field-only query should not join the series table, got: {sql}"
     );
     assert!(
-        sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
+        sql.contains("argMax(\"usage_idle\", if(mapContains(`__hb_fseq`, 'usage_idle'), `__hb_fseq`['usage_idle'], `ingest_seq`))"),
         "field-only query should collapse duplicate rows by ingest_seq, got: {sql}"
     );
     assert!(sql.contains("FROM `mydb_autogen_cpu`"), "got: {sql}");
@@ -1007,7 +1007,7 @@ fn telegraf_cpu_multi_field_query_coalesces_partial_rows() {
     )
     .unwrap();
     assert!(
-        sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
+        sql.contains("argMax(\"usage_idle\", if(mapContains(`__hb_fseq`, 'usage_idle'), `__hb_fseq`['usage_idle'], `ingest_seq`))"),
         "expected coalesced fact view, got: {sql}"
     );
     assert!(
@@ -1795,7 +1795,7 @@ fn rows_outside_dedup_windows_skip_the_group_by() {
     assert!(
         sql.contains("NOT ((`time` >= fromUnixTimestamp64Nano(toInt64(5000000000), 'UTC') AND `time` < fromUnixTimestamp64Nano(toInt64(6000000000), 'UTC')))")
             && sql.contains("UNION ALL")
-            && sql.contains("argMax(\"usage_idle\", `ingest_seq`)"),
+            && sql.contains("argMax(\"usage_idle\", if(mapContains(`__hb_fseq`, 'usage_idle'), `__hb_fseq`['usage_idle'], `ingest_seq`))"),
         "{sql}"
     );
 }

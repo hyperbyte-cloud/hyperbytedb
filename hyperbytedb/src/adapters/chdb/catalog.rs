@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use chdb_rust::format::OutputFormat;
 
 use crate::adapters::chdb::session::{SharedSession, execute_connection};
-use crate::domain::chdb_naming::quote_backticks;
+use crate::domain::chdb_naming::{FIELD_SEQS, FIELD_SEQS_TYPE, quote_backticks};
 use crate::error::HyperbytedbError;
 
 /// Prepare on-disk metadata so a fresh libchdb process can attach restored tables.
@@ -116,6 +116,35 @@ pub async fn reload_persisted_tables(session: &SharedSession) -> Result<usize, H
     }
 
     Ok(attached)
+}
+
+/// Add the per-field versions column ([`FIELD_SEQS`]) to fact tables made
+/// before it existed. Metadata only: existing parts read it as empty maps.
+/// Fact tables are the ones with `series_id` and `ingest_seq` columns.
+pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, HyperbytedbError> {
+    let raw = query_tab_separated(
+        session,
+        &format!(
+            "SELECT table FROM system.columns WHERE database = currentDatabase() \
+             GROUP BY table HAVING has(groupArray(name), 'series_id') \
+             AND has(groupArray(name), 'ingest_seq') AND NOT has(groupArray(name), '{FIELD_SEQS}') \
+             ORDER BY table"
+        ),
+    )
+    .await?;
+    let mut added = 0;
+    for table in raw.lines().filter(|l| !l.is_empty()) {
+        execute_statement(
+            session,
+            &format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS `{FIELD_SEQS}` {FIELD_SEQS_TYPE}",
+                quote_backticks(table)
+            ),
+        )
+        .await?;
+        added += 1;
+    }
+    Ok(added)
 }
 
 fn repair_atomic_default_symlink(session_path: &Path) -> Result<(), HyperbytedbError> {

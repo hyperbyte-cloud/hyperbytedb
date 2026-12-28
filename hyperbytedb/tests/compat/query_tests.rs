@@ -1597,6 +1597,130 @@ async fn a_merge_keeps_every_field_of_a_point_written_in_parts() {
     );
 }
 
+/// Writes of one point that reach a replica out of order: `b=5` (seq +3)
+/// before `a=2` (seq +2), both after `a=1`. Each field keeps the value of
+/// its newest write, before a merge and after one, as on a replica that got
+/// them in order. Stamping merged fields with the row's `ingest_seq` kept
+/// `a=1` here.
+#[tokio::test]
+#[serial(chdb)]
+async fn writes_arriving_out_of_order_keep_each_fields_newest_value() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    // Registers both fields; another time.
+    ctx.write_and_flush("testdb", &format!("m,host=a a=0,b=0 {}", t - 1))
+        .await
+        .unwrap();
+    let base = 1_000_000_000u64;
+    let point = |fields: &[(&str, f64)]| hyperbytedb::domain::point::Point {
+        measurement: "m".into(),
+        tags: [("host".to_string(), "a".to_string())].into(),
+        fields: fields
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    hyperbytedb::domain::point::FieldValue::Float(*v),
+                )
+            })
+            .collect(),
+        timestamp: t,
+        series_id_cache: Default::default(),
+    };
+    for (seq, fields) in [
+        (base + 1, vec![("a", 1.0)]),
+        (base + 3, vec![("b", 5.0)]),
+        (base + 2, vec![("a", 2.0)]),
+    ] {
+        ctx.points_sink
+            .write_points("testdb", "autogen", "m", &[1], seq, &[point(&fields)])
+            .await
+            .unwrap();
+    }
+    let read = || async {
+        let resp = ctx
+            .query("testdb", &format!("SELECT a, b FROM m WHERE time = {t}"))
+            .await
+            .unwrap();
+        assert!(
+            resp.results[0].error.is_none(),
+            "{:?}",
+            resp.results[0].error
+        );
+        let row = resp.results[0].series.as_ref().unwrap()[0].values[0].clone();
+        (row[1].as_f64(), row[2].as_f64())
+    };
+    assert_eq!(read().await, (Some(2.0), Some(5.0)), "before a merge");
+    ctx.query_port
+        .execute_sql("OPTIMIZE TABLE `testdb_autogen_m` FINAL")
+        .await
+        .unwrap();
+    assert_eq!(read().await, (Some(2.0), Some(5.0)), "after a merge");
+    // The versions column is not a field.
+    let resp = ctx.query("testdb", "SHOW FIELD KEYS FROM m").await.unwrap();
+    let keys: Vec<String> = resp.results[0].series.as_ref().unwrap()[0]
+        .values
+        .iter()
+        .map(|v| v[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(keys, ["a", "b"]);
+}
+
+/// A fact table made before the field versions column gets it at startup,
+/// keeps its rows, and takes inserts that carry it.
+#[tokio::test]
+#[serial(chdb)]
+async fn fact_tables_made_before_field_versions_get_the_column() {
+    use hyperbytedb::adapters::chdb::catalog::add_field_seqs_columns;
+    let dir = tempfile::tempdir().unwrap();
+    let session = hyperbytedb::adapters::chdb::session::SharedSession::new_eager(
+        dir.path().to_str().unwrap(),
+        1,
+    )
+    .unwrap();
+    let query = hyperbytedb::adapters::chdb::query_adapter::ChdbQueryAdapter::from_shared(
+        session.clone(),
+        0,
+    );
+    use hyperbytedb::ports::query::QueryPort;
+    query
+        .execute_sql(
+            "CREATE TABLE `old_fact` (`time` DateTime64(9, 'UTC'), `origin_node_id` UInt64, \
+             `ingest_seq` UInt64, `series_id` UInt64, `v` Nullable(Float64)) \
+             ENGINE = ReplacingMergeTree(`ingest_seq`) ORDER BY (`series_id`, `time`)",
+        )
+        .await
+        .unwrap();
+    query
+        .execute_sql("INSERT INTO `old_fact` VALUES (now64(9), 1, 1, 7, 1.5)")
+        .await
+        .unwrap();
+    assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 1);
+    assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 0, "once");
+    query
+        .execute_sql(
+            "INSERT INTO `old_fact` (`time`, `origin_node_id`, `ingest_seq`, `series_id`, `v`, `__hb_fseq`) \
+             VALUES (now64(9), 1, 2, 8, 2.5, map('v', 1))",
+        )
+        .await
+        .unwrap();
+    let out = query
+        .execute_sql(
+            "SELECT count() AS n, sum(length(`__hb_fseq`)) AS l FROM `old_fact` FORMAT JSONEachRow",
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.contains("\"n\":\"2\"") || out.contains("\"n\":2"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\"l\":\"1\"") || out.contains("\"l\":1"),
+        "{out}"
+    );
+}
+
 /// Only a key already stored is an overwrite: a point older than the
 /// series' newest but never written is not logged, and reads stay raw.
 #[tokio::test]

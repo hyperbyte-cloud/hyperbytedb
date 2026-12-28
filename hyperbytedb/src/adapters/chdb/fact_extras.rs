@@ -19,6 +19,13 @@
 //! keeps has every field: merges used to drop the fields of an earlier
 //! write that the later one lacked.
 //!
+//! **Field versions.** A merged row holds fields from several writes, and
+//! each keeps the `ingest_seq` of the write that set it in
+//! [`FIELD_SEQS`] (when it is not the row's own). Merges and reads compare
+//! fields by these, so the newest write of each field wins whatever order
+//! the writes arrive in: replicas that apply the same writes in different
+//! orders store the same values.
+//!
 //! A key may be stored only if its time is at or below the newest time
 //! inserted for its series (the watermark), and, when the time is recent,
 //! only if it is in a Bloom filter of recently inserted keys. Concurrent
@@ -37,8 +44,8 @@ use metrics::counter;
 
 use crate::adapters::chdb::session::SharedSession;
 use crate::domain::chdb_naming::{
-    latest_mv_prefix, quote_backticks, unquoted_latest_table_name, unquoted_overwrites_table_name,
-    unquoted_table_name,
+    FIELD_SEQS, field_seq_sql, latest_mv_prefix, quote_backticks, unquoted_latest_table_name,
+    unquoted_overwrites_table_name, unquoted_table_name,
 };
 use crate::error::HyperbytedbError;
 pub use crate::ports::points_sink::FactReadState;
@@ -490,6 +497,9 @@ impl TableExtras {
         F: FnOnce(RecordBatch) -> Fut,
         Fut: std::future::Future<Output = Result<(), HyperbytedbError>>,
     {
+        // Every insert carries the field versions column, empty where the
+        // rows are single writes.
+        let insert = move |b: RecordBatch| async move { insert(with_field_seqs(b)?).await };
         if !self.is_set_up() {
             let _setup = self.gate.write().await;
             self.ensure(session).await;
@@ -715,8 +725,9 @@ impl TableExtras {
         );
         for (i, f) in fields.iter().enumerate() {
             let q = quote_backticks(f);
+            let seq = field_seq_sql(f);
             select.push_str(&format!(
-                ", argMax({q}, `ingest_seq`) AS `__hb_v{i}`, maxIf(`ingest_seq`, isNotNull({q})) AS `__hb_s{i}`"
+                ", argMax({q}, {seq}) AS `__hb_v{i}`, maxIf({seq}, isNotNull({q})) AS `__hb_s{i}`"
             ));
         }
         let sql = format!(
@@ -1102,11 +1113,12 @@ struct Stored {
     rows: HashMap<(u64, i64), (usize, usize)>,
 }
 
-/// The batch with each stored key's fields merged in: a field takes the
-/// stored value where the stored write that set it is newer than this row,
-/// or this row has none. The row's `ingest_seq` becomes the newer of its own
-/// and the stored one, so it wins every merge (on a tie, the newest part's
-/// row is kept).
+/// The batch with each stored key's fields merged in: each field takes the
+/// value of the newest write that set it, here or stored (on a tie, this
+/// row's). The row's `ingest_seq` becomes the newer of its own and the
+/// stored one, so it wins every merge (on a tie, the newest part's row is
+/// kept), and every field set by another write keeps that write's
+/// `ingest_seq` in [`FIELD_SEQS`].
 fn merge_stored(
     batch: RecordBatch,
     keys: &[(u64, i64)],
@@ -1114,15 +1126,16 @@ fn merge_stored(
 ) -> Result<RecordBatch, HyperbytedbError> {
     let schema = batch.schema();
     let seq_idx = index_of(&batch, "ingest_seq")?;
-    let seqs = batch.column(seq_idx).as_primitive::<UInt64Type>();
+    let seqs = batch.column(seq_idx).as_primitive::<UInt64Type>().clone();
+    let own_seqs = read_field_seqs(&batch)?;
     let at: Vec<Option<(usize, usize)>> =
         keys.iter().map(|k| stored.rows.get(k).copied()).collect();
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
 
-    let new_seqs: UInt64Array = (0..batch.num_rows())
+    let new_seqs: Vec<u64> = (0..batch.num_rows())
         .map(|i| {
             let own = seqs.value(i);
-            Some(match at[i] {
+            match at[i] {
                 Some((b, r)) => own.max(
                     stored.batches[b]
                         .column(2)
@@ -1130,10 +1143,10 @@ fn merge_stored(
                         .value(r),
                 ),
                 None => own,
-            })
+            }
         })
         .collect();
-    columns[seq_idx] = Arc::new(new_seqs);
+    let mut field_seqs: FieldSeqs = vec![Default::default(); batch.num_rows()];
 
     let safe = arrow::compute::CastOptions {
         safe: true,
@@ -1160,13 +1173,21 @@ fn merge_stored(
         let mut picks = Vec::with_capacity(batch.num_rows());
         let mut changed = false;
         for (i, loc) in at.iter().enumerate() {
-            let pick = match loc {
-                Some((b, r)) if !sources[b + 1].is_null(*r) => {
-                    let mine = !own.is_null(i) && seqs.value(i) >= stored_seqs[*b].value(*r);
-                    if mine { (0, i) } else { (b + 1, *r) }
+            let mine =
+                (!own.is_null(i)).then(|| field_seq(own_seqs.as_ref(), field, i, seqs.value(i)));
+            let (pick, seq) = match (loc, mine) {
+                (Some((b, r)), mine) if !sources[b + 1].is_null(*r) => {
+                    let theirs = stored_seqs[*b].value(*r);
+                    match mine {
+                        Some(m) if m >= theirs => ((0, i), Some(m)),
+                        _ => ((b + 1, *r), Some(theirs)),
+                    }
                 }
-                _ => (0, i),
+                _ => ((0, i), mine),
             };
+            if let Some(seq) = seq.filter(|s| *s != new_seqs[i]) {
+                field_seqs[i].insert(field.clone(), seq);
+            }
             changed |= pick.0 != 0;
             picks.push(pick);
         }
@@ -1176,19 +1197,24 @@ fn merge_stored(
                 .map_err(|e| HyperbytedbError::Internal(format!("merge {field}: {e}").into()))?;
         }
     }
-    RecordBatch::try_new(schema, columns)
-        .map_err(|e| HyperbytedbError::Internal(format!("merged batch: {e}").into()))
+    columns[seq_idx] = Arc::new(UInt64Array::from(new_seqs));
+    let merged = RecordBatch::try_new(schema, columns)
+        .map_err(|e| HyperbytedbError::Internal(format!("merged batch: {e}").into()))?;
+    set_field_seqs(merged, Some(&field_seqs))
 }
 
 /// One row per key of `batch` (`keys` are its rows' keys), in the order
 /// keys first appear: the key's newest row (highest `ingest_seq`, then the
-/// later row), each field from the newest row that has it. What a read's
-/// `argMax` and a merge with stored rows would make of the key.
+/// later row), each field from the newest write that set it (then the
+/// later row), whose `ingest_seq` is kept in [`FIELD_SEQS`] when it is not
+/// the row's. What a read's `argMax` and a merge with stored rows would make
+/// of the key.
 fn fold_repeated(batch: RecordBatch, keys: &[(u64, i64)]) -> Result<RecordBatch, HyperbytedbError> {
     let seqs = batch
         .column(index_of(&batch, "ingest_seq")?)
         .as_primitive::<UInt64Type>()
         .clone();
+    let own_seqs = read_field_seqs(&batch)?;
     let mut group_of: HashMap<(u64, i64), usize> = HashMap::with_capacity(keys.len());
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, k) in keys.iter().enumerate() {
@@ -1209,28 +1235,50 @@ fn fold_repeated(batch: RecordBatch, keys: &[(u64, i64)]) -> Result<RecordBatch,
         .iter()
         .map(|g| g.last().map_or(0, |&i| i as u32))
         .collect();
+    let mut field_seqs: FieldSeqs = vec![Default::default(); groups.len()];
     let schema = batch.schema();
+    let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (ci, f) in schema.fields().iter().enumerate() {
+        let name = f.name().as_str();
+        if name == FIELD_SEQS {
+            continue;
+        }
         let col = batch.column(ci);
-        let rows = if FIXED.contains(&f.name().as_str()) {
+        let rows = if FIXED.contains(&name) {
             newest.clone()
         } else {
             groups
                 .iter()
                 .zip(&newest)
-                .map(|(g, &n)| {
-                    g.iter()
-                        .rev()
-                        .find(|&&i| !col.is_null(i))
-                        .map_or(n, |&i| i as u32)
+                .enumerate()
+                .map(|(g, (rows, &n))| {
+                    // The newest write of the field: highest field seq,
+                    // then the later row in (seq, index) order.
+                    let pick = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &i)| !col.is_null(i))
+                        .max_by_key(|&(pos, &i)| {
+                            (field_seq(own_seqs.as_ref(), name, i, seqs.value(i)), pos)
+                        })
+                        .map(|(_, &i)| i);
+                    if let Some(i) = pick {
+                        let seq = field_seq(own_seqs.as_ref(), name, i, seqs.value(i));
+                        if seq != seqs.value(n as usize) {
+                            field_seqs[g].insert(name.to_string(), seq);
+                        }
+                    }
+                    pick.map_or(n, |i| i as u32)
                 })
                 .collect()
         };
+        fields.push(f.as_ref().clone());
         columns.push(take(col, rows)?);
     }
-    RecordBatch::try_new(schema, columns)
-        .map_err(|e| HyperbytedbError::Internal(format!("folded batch: {e}").into()))
+    let folded = RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
+        .map_err(|e| HyperbytedbError::Internal(format!("folded batch: {e}").into()))?;
+    set_field_seqs(folded, Some(&field_seqs))
 }
 
 fn index_of(batch: &RecordBatch, name: &str) -> Result<usize, HyperbytedbError> {
@@ -1240,7 +1288,97 @@ fn index_of(batch: &RecordBatch, name: &str) -> Result<usize, HyperbytedbError> 
         .map_err(|e| HyperbytedbError::Internal(format!("fact batch missing {name}: {e}").into()))
 }
 
-const FIXED: [&str; 4] = ["time", "origin_node_id", "ingest_seq", "series_id"];
+const FIXED: [&str; 5] = [
+    "time",
+    "origin_node_id",
+    "ingest_seq",
+    "series_id",
+    FIELD_SEQS,
+];
+
+/// Per row, the fields set by another write than the row's, and that
+/// write's `ingest_seq` (the [`FIELD_SEQS`] column).
+type FieldSeqs = Vec<std::collections::BTreeMap<String, u64>>;
+
+/// The [`FIELD_SEQS`] column of `batch`, if it has one.
+fn read_field_seqs(batch: &RecordBatch) -> Result<Option<FieldSeqs>, HyperbytedbError> {
+    let Ok(i) = batch.schema().index_of(FIELD_SEQS) else {
+        return Ok(None);
+    };
+    let map = batch.column(i).as_map_opt().ok_or_else(|| {
+        HyperbytedbError::Internal(format!("{FIELD_SEQS} is not a map column").into())
+    })?;
+    let keys = map.keys().as_string_opt::<i32>().ok_or_else(|| {
+        HyperbytedbError::Internal(format!("{FIELD_SEQS} keys are not strings").into())
+    })?;
+    let values = map
+        .values()
+        .as_primitive_opt::<UInt64Type>()
+        .ok_or_else(|| {
+            HyperbytedbError::Internal(format!("{FIELD_SEQS} values are not UInt64").into())
+        })?;
+    let offsets = map.value_offsets();
+    Ok(Some(
+        (0..batch.num_rows())
+            .map(|r| {
+                (offsets[r] as usize..offsets[r + 1] as usize)
+                    .map(|e| (keys.value(e).to_string(), values.value(e)))
+                    .collect()
+            })
+            .collect(),
+    ))
+}
+
+/// `batch` with its [`FIELD_SEQS`] column replaced by `seqs` (empty maps
+/// when `None`), as the last column.
+fn set_field_seqs(
+    batch: RecordBatch,
+    seqs: Option<&FieldSeqs>,
+) -> Result<RecordBatch, HyperbytedbError> {
+    use arrow::array::{MapBuilder, StringBuilder, UInt64Builder};
+    use arrow::datatypes::{DataType, Field};
+
+    let mut builder = MapBuilder::new(None, StringBuilder::new(), UInt64Builder::new())
+        .with_values_field(Field::new("values", DataType::UInt64, false));
+    for r in 0..batch.num_rows() {
+        if let Some(row) = seqs.and_then(|s| s.get(r)) {
+            for (k, v) in row {
+                builder.keys().append_value(k);
+                builder.values().append_value(*v);
+            }
+        }
+        builder
+            .append(true)
+            .map_err(|e| HyperbytedbError::Internal(format!("{FIELD_SEQS}: {e}").into()))?;
+    }
+    let map: ArrayRef = Arc::new(builder.finish());
+    let schema = batch.schema();
+    let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len() + 1);
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.capacity());
+    for (f, c) in schema.fields().iter().zip(batch.columns()) {
+        if f.name() != FIELD_SEQS {
+            fields.push(f.as_ref().clone());
+            columns.push(c.clone());
+        }
+    }
+    fields.push(Field::new(FIELD_SEQS, map.data_type().clone(), false));
+    columns.push(map);
+    RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
+        .map_err(|e| HyperbytedbError::Internal(format!("{FIELD_SEQS}: {e}").into()))
+}
+
+/// `batch` as inserted: with a [`FIELD_SEQS`] column, empty if it had none.
+pub fn with_field_seqs(batch: RecordBatch) -> Result<RecordBatch, HyperbytedbError> {
+    if batch.schema().index_of(FIELD_SEQS).is_ok() {
+        return Ok(batch);
+    }
+    set_field_seqs(batch, None)
+}
+
+/// The `ingest_seq` of the write that set field `name` in row `r`.
+fn field_seq(own: Option<&FieldSeqs>, name: &str, r: usize, row_seq: u64) -> u64 {
+    own.and_then(|s| s[r].get(name).copied()).unwrap_or(row_seq)
+}
 
 fn field_columns(batch: &RecordBatch) -> Vec<String> {
     batch
@@ -1748,6 +1886,104 @@ mod tests {
         let bb = out.column(5).as_primitive::<Int64Type>();
         let seq = out.column(2).as_primitive::<UInt64Type>();
         assert_eq!((a.value(0), bb.value(0), seq.value(0)), (2.0, 5, 30));
+    }
+
+    /// One stored row of key (1, 100): its `ingest_seq`, fields, and field
+    /// versions, as an insert left it.
+    type Kept = (
+        u64,
+        Option<f64>,
+        Option<i64>,
+        std::collections::BTreeMap<String, u64>,
+    );
+
+    /// What the lookup SQL reads from `kept`: per field, the value of the
+    /// write with the highest field version, and that version.
+    fn looked_up(kept: &[Kept]) -> Option<StoredRow> {
+        let seq_of = |k: &Kept, f: &str| k.3.get(f).copied().unwrap_or(k.0);
+        let a = kept
+            .iter()
+            .filter(|k| k.1.is_some())
+            .max_by_key(|k| seq_of(k, "a"))
+            .map(|k| (k.1, seq_of(k, "a")));
+        let b = kept
+            .iter()
+            .filter(|k| k.2.is_some())
+            .max_by_key(|k| seq_of(k, "b"))
+            .map(|k| (k.2, seq_of(k, "b")));
+        let seq = kept.iter().map(|k| k.0).max()?;
+        Some((1, 100, seq, a.unwrap_or((None, 0)), b.unwrap_or((None, 0))))
+    }
+
+    /// Insert `write` into `kept` the way an insert is screened: merged with
+    /// what is stored, if anything.
+    fn apply(kept: &mut Vec<Kept>, write: Row) {
+        let b = batch(&[write]);
+        let keys = batch_keys(&b).unwrap();
+        let out = match looked_up(kept) {
+            Some(row) => merge_stored(b, &keys, &stored(&[row])).unwrap(),
+            None => with_field_seqs(b).unwrap(),
+        };
+        let seqs = read_field_seqs(&out).unwrap().unwrap();
+        let a = out
+            .column(4)
+            .as_primitive::<arrow::datatypes::Float64Type>();
+        let bb = out.column(5).as_primitive::<Int64Type>();
+        kept.push((
+            out.column(2).as_primitive::<UInt64Type>().value(0),
+            (!a.is_null(0)).then(|| a.value(0)),
+            (!bb.is_null(0)).then(|| bb.value(0)),
+            seqs[0].clone(),
+        ));
+    }
+
+    /// The writes `a=1` (seq 1), `a=2` (seq 2) and `b=5` (seq 3) of one
+    /// point, applied in two orders, as two replicas of an asynchronously
+    /// replicated write can. Stamping merged fields with the row's
+    /// `ingest_seq` lost which write set them: the replica that got `a=2`
+    /// last kept `a=1`, merged in by the `b=5` write at seq 3.
+    #[test]
+    fn replicas_applying_writes_in_different_orders_agree() {
+        let w1 = (1, 100, 1, Some(1.0), None);
+        let w2 = (1, 100, 2, Some(2.0), None);
+        let w3 = (1, 100, 3, None, Some(5));
+        let mut in_order = Vec::new();
+        for w in [w1, w2, w3] {
+            apply(&mut in_order, w);
+        }
+        let mut late = Vec::new();
+        for w in [w1, w3, w2] {
+            apply(&mut late, w);
+        }
+        let read = |kept: &[Kept]| {
+            let r = looked_up(kept).unwrap();
+            (r.3.0, r.4.0)
+        };
+        assert_eq!(read(&in_order), (Some(2.0), Some(5)));
+        assert_eq!(read(&late), (Some(2.0), Some(5)));
+        // The row a merge keeps (highest seq, then the later insert) has
+        // every field at its newest too.
+        let last = |kept: &[Kept]| {
+            let top = kept.iter().map(|k| k.0).max().unwrap();
+            let k = kept.iter().rev().find(|k| k.0 == top).unwrap();
+            (k.1, k.2)
+        };
+        assert_eq!(last(&in_order), (Some(2.0), Some(5)));
+        assert_eq!(last(&late), (Some(2.0), Some(5)));
+    }
+
+    /// Folding a batch's repeated key keeps the version of each field it
+    /// takes from an older row.
+    #[test]
+    fn folding_keeps_the_versions_of_older_rows_fields() {
+        let b = batch(&[(1, 100, 20, Some(1.0), None), (1, 100, 22, None, Some(6))]);
+        let keys = batch_keys(&b).unwrap();
+        let out = fold_repeated(b, &keys).unwrap();
+        let seqs = read_field_seqs(&out).unwrap().unwrap();
+        assert_eq!(
+            seqs,
+            vec![std::collections::BTreeMap::from([("a".to_string(), 20)])]
+        );
     }
 }
 
