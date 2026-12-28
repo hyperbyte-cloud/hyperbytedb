@@ -914,119 +914,128 @@ impl IngestionPort for PeerIngestionService {
 
         let t1 = std::time::Instant::now();
         histogram!("hyperbytedb_ingest_metadata_lookup_seconds").record((t1 - t0).as_secs_f64());
-        // Columnar fast path: decode once, metadata from batch, then expand for WAL/replication
         #[cfg(feature = "columnar-ingest")]
         if matches!(format, WritePayloadFormat::ColumnarMsgpack) {
-            let wire = crate::application::columnar_msgpack::decode_columnar_batch_limited(
-                body,
-                self.max_points_per_request,
-            )?;
-            if wire.values.is_empty() {
-                return Ok(());
-            }
-            validate_point_count(wire.values.len(), self.max_points_per_request)?;
+            return self
+                .ingest_columnar(db, retention_policy, precision, body, t1)
+                .await;
+        }
+        self.ingest_points(db, retention_policy, precision, body, format, t1)
+            .await
+    }
+}
 
-            let t2 = std::time::Instant::now();
-            histogram!("hyperbytedb_ingest_parse_seconds").record((t2 - t1).as_secs_f64());
+impl PeerIngestionService {
+    /// Columnar fast path: decode once, register metadata from the batch,
+    /// and write the WAL slot straight from the wire (or, sharded, expand it
+    /// for routing).
+    #[cfg(feature = "columnar-ingest")]
+    async fn ingest_columnar(
+        &self,
+        db: &str,
+        retention_policy: String,
+        precision: Option<&str>,
+        body: &[u8],
+        t1: std::time::Instant,
+    ) -> Result<(), HyperbytedbError> {
+        let wire = crate::application::columnar_msgpack::decode_columnar_batch_limited(
+            body,
+            self.max_points_per_request,
+        )?;
+        if wire.values.is_empty() {
+            return Ok(());
+        }
+        validate_point_count(wire.values.len(), self.max_points_per_request)?;
 
-            self.name_guard
-                .check_columnar(
-                    &self.metadata,
-                    db,
-                    &retention_policy,
-                    &wire.measurement,
-                    &wire.field,
-                    wire.tags.keys().map(String::as_str),
-                )
-                .await?;
-            prepare_columnar_metadata(
+        let t2 = std::time::Instant::now();
+        histogram!("hyperbytedb_ingest_parse_seconds").record((t2 - t1).as_secs_f64());
+
+        self.name_guard
+            .check_columnar(
                 &self.metadata,
                 db,
                 &retention_policy,
-                &wire,
-                &self.limits,
-                Some(&self.schema_cache),
+                &wire.measurement,
+                &wire.field,
+                wire.tags.keys().map(String::as_str),
             )
             .await?;
+        prepare_columnar_metadata(
+            &self.metadata,
+            db,
+            &retention_policy,
+            &wire,
+            &self.limits,
+            Some(&self.schema_cache),
+        )
+        .await?;
+        self.refuse_materialized_destinations(
+            db,
+            &retention_policy,
+            std::iter::once(&wire.measurement),
+        )
+        .await?;
 
-            // Reject writes to materialized view destinations at ingestion time
-            // (before the WAL entry is created) to avoid stuck-flush liveness gaps.
-            if let Some(meta) = self
-                .metadata
-                .get_measurement(db, &retention_policy, &wire.measurement)
-                .await?
-                && meta.refuses_raw_writes(&retention_policy)
-            {
-                return Err(HyperbytedbError::WriteToMaterializedDestination(
-                    wire.measurement.clone(),
-                ));
-            }
+        let t3 = std::time::Instant::now();
+        histogram!("hyperbytedb_ingest_metadata_register_seconds").record((t3 - t2).as_secs_f64());
 
-            let t3 = std::time::Instant::now();
-            histogram!("hyperbytedb_ingest_metadata_register_seconds")
-                .record((t3 - t2).as_secs_f64());
-
-            let point_count = wire.values.len() as u64;
-            let precision_val = Precision::from_str_opt(precision);
-
-            // Sharded clusters: region routing needs per-row series_id, so
-            // expand the wire batch once and take the standard
-            // partition/forward path. The prepared-WAL slot optimization
-            // stays exclusive to the non-sharded single-writer flow below.
-            if self.shard_routing.is_some() {
-                let points = crate::application::columnar_msgpack::columnar_batch_to_points(
-                    &wire, precision,
-                )?;
-                return self
-                    .ingest_sharded_points(db, &retention_policy, precision, points)
-                    .await;
-            }
-
-            let replication_body =
-                crate::application::columnar_msgpack::columnar_wire_to_line_protocol(
-                    &wire,
-                    precision_val,
-                )?;
-
-            let version = self.wal.reserve_version(wire.values.len() as u64);
-            let wal_seq = append_columnar_with_prepared(
-                self.wal.as_ref(),
-                self.sink.as_ref(),
-                &ColumnarWalAppend {
-                    db,
-                    rp: &retention_policy,
-                    wire: &wire,
-                    precision,
-                    origin_node_id: self.node_id,
-                    max_points_per_request: self.max_points_per_request,
-                    version,
-                },
-            )
-            .await?;
-
-            let t4 = std::time::Instant::now();
-            histogram!("hyperbytedb_ingest_wal_append_seconds").record((t4 - t3).as_secs_f64());
-
-            counter!("hyperbytedb_ingestion_points_total", "db" => db.to_string())
-                .increment(point_count);
-            counter!("hyperbytedb_wal_appends_total").increment(1);
-
-            let result = self
-                .dispatch_replication(OutboundReplicationBatch {
-                    database: db.to_string(),
-                    retention_policy,
-                    precision: precision.map(|s| s.to_string()),
-                    body: replication_body,
-                    wal_seq,
-                    target_node_ids: None,
-                    region_id: None,
-                    version,
-                    applied_index: 0,
-                })
+        // Sharded clusters: region routing needs per-row series_id, so
+        // expand the wire batch once and take the standard
+        // partition/forward path. The prepared-WAL slot optimization
+        // stays exclusive to the non-sharded single-writer flow below.
+        if self.shard_routing.is_some() {
+            let points =
+                crate::application::columnar_msgpack::columnar_batch_to_points(&wire, precision)?;
+            return self
+                .ingest_sharded_points(db, &retention_policy, precision, points)
                 .await;
-            return result;
         }
 
+        let replication_body =
+            crate::application::columnar_msgpack::columnar_wire_to_line_protocol(
+                &wire,
+                Precision::from_str_opt(precision),
+            )?;
+        let point_count = wire.values.len() as u64;
+        let version = self.wal.reserve_version(point_count);
+        let wal_seq = append_columnar_with_prepared(
+            self.wal.as_ref(),
+            self.sink.as_ref(),
+            &ColumnarWalAppend {
+                db,
+                rp: &retention_policy,
+                wire: &wire,
+                precision,
+                origin_node_id: self.node_id,
+                max_points_per_request: self.max_points_per_request,
+                version,
+            },
+        )
+        .await?;
+        record_wal_append(db, point_count, t3);
+        self.replicate_local_write(
+            db,
+            retention_policy,
+            precision,
+            replication_body,
+            wal_seq,
+            version,
+        )
+        .await
+    }
+
+    /// Line protocol or msgpack points: drop the ones whose field types
+    /// conflict with stored ones, register the rest, write them to the WAL
+    /// (or route them, sharded) and replicate them.
+    async fn ingest_points(
+        &self,
+        db: &str,
+        retention_policy: String,
+        precision: Option<&str>,
+        body: &[u8],
+        format: WritePayloadFormat,
+        t1: std::time::Instant,
+    ) -> Result<(), HyperbytedbError> {
         let points = crate::application::ingest_metadata::parse_write_body(
             body,
             precision,
@@ -1088,23 +1097,16 @@ impl IngestionPort for PeerIngestionService {
             Some(&self.schema_cache),
         )
         .await?;
-
-        // Reject writes to materialized view destinations at ingestion time
-        // (before the WAL entry is created) to avoid stuck-flush liveness gaps.
-        let mut checked_meas = std::collections::HashSet::new();
-        for point in &points {
-            if checked_meas.insert(&point.measurement)
-                && let Some(meta) = self
-                    .metadata
-                    .get_measurement(db, &retention_policy, &point.measurement)
-                    .await?
-                && meta.refuses_raw_writes(&retention_policy)
-            {
-                return Err(HyperbytedbError::WriteToMaterializedDestination(
-                    point.measurement.clone(),
-                ));
-            }
-        }
+        let mut measurements = std::collections::HashSet::new();
+        self.refuse_materialized_destinations(
+            db,
+            &retention_policy,
+            points
+                .iter()
+                .map(|p| &p.measurement)
+                .filter(|m| measurements.insert(*m)),
+        )
+        .await?;
 
         let t3 = std::time::Instant::now();
         histogram!("hyperbytedb_ingest_metadata_register_seconds").record((t3 - t2).as_secs_f64());
@@ -1122,28 +1124,73 @@ impl IngestionPort for PeerIngestionService {
             version,
         )
         .await?;
+        record_wal_append(db, point_count, t3);
+        self.replicate_local_write(
+            db,
+            retention_policy,
+            precision,
+            replication_body,
+            wal_seq,
+            version,
+        )
+        .await?;
+        partial.map_or(Ok(()), Err)
+    }
 
-        let t4 = std::time::Instant::now();
-        histogram!("hyperbytedb_ingest_wal_append_seconds").record((t4 - t3).as_secs_f64());
+    /// Writes to a materialized view's destination are refused before a WAL
+    /// entry is made: one would block the flush forever.
+    async fn refuse_materialized_destinations<'a>(
+        &self,
+        db: &str,
+        retention_policy: &str,
+        measurements: impl Iterator<Item = &'a String>,
+    ) -> Result<(), HyperbytedbError> {
+        for measurement in measurements {
+            if let Some(meta) = self
+                .metadata
+                .get_measurement(db, retention_policy, measurement)
+                .await?
+                && meta.refuses_raw_writes(retention_policy)
+            {
+                return Err(HyperbytedbError::WriteToMaterializedDestination(
+                    measurement.clone(),
+                ));
+            }
+        }
+        Ok(())
+    }
 
-        counter!("hyperbytedb_ingestion_points_total", "db" => db.to_string())
-            .increment(point_count);
-        counter!("hyperbytedb_wal_appends_total").increment(1);
-
+    /// Send a write this node appended at `wal_seq` to its peers.
+    async fn replicate_local_write(
+        &self,
+        db: &str,
+        retention_policy: String,
+        precision: Option<&str>,
+        body: Vec<u8>,
+        wal_seq: u64,
+        version: u64,
+    ) -> Result<(), HyperbytedbError> {
         self.dispatch_replication(OutboundReplicationBatch {
             database: db.to_string(),
             retention_policy,
             precision: precision.map(|s| s.to_string()),
-            body: replication_body,
+            body,
             wal_seq,
             target_node_ids: None,
             region_id: None,
             version,
             applied_index: 0,
         })
-        .await?;
-        partial.map_or(Ok(()), Err)
+        .await
     }
+}
+
+/// The WAL append's timing and counters, from `since` (the end of metadata
+/// registration).
+fn record_wal_append(db: &str, point_count: u64, since: std::time::Instant) {
+    histogram!("hyperbytedb_ingest_wal_append_seconds").record(since.elapsed().as_secs_f64());
+    counter!("hyperbytedb_ingestion_points_total", "db" => db.to_string()).increment(point_count);
+    counter!("hyperbytedb_wal_appends_total").increment(1);
 }
 
 /// A write's result with the points dropped before it was sent added: a
