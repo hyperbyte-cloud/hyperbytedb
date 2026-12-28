@@ -657,6 +657,18 @@ async fn register_series_entries(
 ///
 /// Callers write what is kept and then return the error: the client is told
 /// `partial write: field type conflict: ... dropped=N` (400), as by InfluxDB.
+/// Same measurement, field keys and field types, and tag keys: one point
+/// can stand for the other in schema and type checks.
+fn same_shape(a: &Point, b: &Point) -> bool {
+    a.measurement == b.measurement
+        && a.fields.len() == b.fields.len()
+        && a.tags.len() == b.tags.len()
+        && a.fields.iter().zip(&b.fields).all(|((ka, va), (kb, vb))| {
+            ka == kb && va.type_discriminant() == vb.type_discriminant()
+        })
+        && a.tags.keys().zip(b.tags.keys()).all(|(x, y)| x == y)
+}
+
 pub async fn split_field_type_conflicts(
     metadata: &Arc<dyn MetadataPort>,
     db: &str,
@@ -669,6 +681,11 @@ pub async fn split_field_type_conflicts(
     let mut dropped = 0usize;
     let mut first: Option<HyperbytedbError> = None;
     for point in points {
+        // A point shaped like the last one kept passes and changes nothing.
+        if kept.last().is_some_and(|q| same_shape(q, &point)) {
+            kept.push(point);
+            continue;
+        }
         if !types.contains_key(&point.measurement) {
             let stored = metadata
                 .get_measurement(db, rp, &point.measurement)
@@ -740,7 +757,14 @@ impl BatchSchema {
     pub fn from_points(points: &[Point]) -> Result<Self, HyperbytedbError> {
         let mut measurements: HashMap<String, (HashMap<String, u8>, BTreeSet<String>)> =
             HashMap::new();
+        let mut last: Option<&Point> = None;
         for point in points {
+            // A point shaped like the one before adds nothing: TSBS and
+            // Telegraf batches are runs of such points.
+            if last.is_some_and(|q| same_shape(q, point)) {
+                continue;
+            }
+            last = Some(point);
             // Clone a name only the first time it is seen: this loop runs per
             // point, and cloning the measurement and every tag key on every
             // point was most of prepare_batch_metadata's own time.
@@ -1104,6 +1128,43 @@ mod tests {
         let clash = vec![
             point("m", &[("f", FieldValue::Float(1.0))], 1),
             point("m", &[("f", FieldValue::String("x".into()))], 2),
+        ];
+        assert!(matches!(
+            BatchSchema::from_points(&clash),
+            Err(HyperbytedbError::FieldTypeConflict { .. })
+        ));
+    }
+
+    /// Runs of same-shaped points are checked once, but a point that differs
+    /// in a field's type, a field or a tag key still counts.
+    #[test]
+    fn same_shaped_runs_still_see_every_difference() {
+        let int = |t| point("m", &[("f", FieldValue::Integer(1))], t);
+        let mut tagged = int(4);
+        tagged.tags.insert("dc".into(), "x".into());
+        let points = vec![
+            int(1),
+            int(2),
+            point("m", &[("f", FieldValue::Float(2.0))], 3),
+            tagged,
+            point(
+                "m",
+                &[
+                    ("f", FieldValue::Integer(1)),
+                    ("g", FieldValue::Boolean(true)),
+                ],
+                5,
+            ),
+        ];
+        let schema = BatchSchema::from_points(&points).unwrap();
+        let (fields, tags) = &schema.measurements["m"];
+        assert_eq!(fields["f"], FieldValue::Float(0.0).type_discriminant());
+        assert!(fields.contains_key("g"));
+        assert!(tags.contains("dc"));
+        let clash = vec![
+            int(1),
+            int(2),
+            point("m", &[("f", FieldValue::String("x".into()))], 3),
         ];
         assert!(matches!(
             BatchSchema::from_points(&clash),

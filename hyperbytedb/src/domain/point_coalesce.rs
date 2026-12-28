@@ -7,9 +7,9 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
 
 use crate::domain::point::Point;
+use crate::domain::series::series_id_for_point;
 
 /// Plan groups of input indices that share a `(timestamp, tags)` series-instant.
 ///
@@ -24,12 +24,18 @@ pub fn coalesce_plan(points: &[Point]) -> Option<Vec<Vec<u32>>> {
 /// (indices into `points`). Returned groups likewise hold indices into `points`.
 pub fn coalesce_plan_indexed(points: &[Point], idxs: &[u32]) -> Option<Vec<Vec<u32>>> {
     let mut groups: Vec<Vec<u32>> = Vec::with_capacity(idxs.len());
-    let mut buckets: HashMap<u64, Vec<u32>> = HashMap::with_capacity(idxs.len());
+    let mut buckets: HashMap<(u64, i64), Vec<u32>, BucketHash> =
+        HashMap::with_capacity_and_hasher(idxs.len(), BucketHash::with_seed(BUCKET_SEED));
 
     for &i in idxs {
         let p = &points[i as usize];
-        let h = series_instant_hash(p);
-        let bucket = buckets.entry(h).or_default();
+        // The point's series id (cached on it, and needed later anyway)
+        // stands in for its tags: hashing every tag of every point with
+        // SipHash was 4% of a node's CPU under TSBS load. Equal tags are
+        // still checked below.
+        let bucket = buckets
+            .entry((series_id_for_point(p), p.timestamp))
+            .or_default();
         let existing = bucket
             .iter()
             .copied()
@@ -97,15 +103,10 @@ pub fn group_and_coalesce_by_measurement(points: &[Point]) -> Vec<(&str, Vec<Cow
         .collect()
 }
 
-fn series_instant_hash(p: &Point) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    p.timestamp.hash(&mut h);
-    for (k, v) in &p.tags {
-        k.hash(&mut h);
-        v.hash(&mut h);
-    }
-    h.finish()
-}
+/// Buckets of one batch's points: a fixed seed, so the grouping is the same
+/// on every run (and under the simulation).
+type BucketHash = foldhash::fast::FixedState;
+const BUCKET_SEED: u64 = 0x0c0a_1e5c_e5ee_d000;
 
 fn same_series_instant(a: &Point, b: &Point) -> bool {
     a.timestamp == b.timestamp && a.tags == b.tags
