@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
+
 use crate::adapters::http::router::AppState;
 use crate::application::cluster::sync_manifest;
 use crate::domain::cluster::membership::is_departing;
@@ -41,6 +43,14 @@ pub async fn run_leader_replication_monitor(
 
         if !is_leader {
             continue;
+        }
+
+        // Nobody else triggers the leader's own copy of its peers' rows, and
+        // it refuses queries until that is done.
+        if crate::adapters::http::ping::copying_rows(&state) {
+            tracing::warn!(node_id, "leader still owes a copy of its peers' rows");
+            let _ = crate::adapters::http::peer_handlers::handle_sync_trigger(State(state.clone()))
+                .await;
         }
 
         let membership = match &state.membership {

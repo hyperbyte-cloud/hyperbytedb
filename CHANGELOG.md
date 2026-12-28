@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported itself in sync without anything flushed before it came. Until the
   copy is done it answers queries with 503, and hyperbytedb-proxy sends it no
   traffic.
+- Without sharding, a node removed from a cluster leaves once its peers have
+  the writes it still holds for them, for 30 minutes at most. It waited the
+  full 30 minutes whenever a materialized view had rows, and otherwise left
+  without delivering those writes.
 - With sharding, a node that applies a `DELETE` late, such as a new node
   replaying the Raft log, no longer repeats it on the other nodes, where it
   removed rows written since.
