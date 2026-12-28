@@ -120,12 +120,16 @@ pub async fn reload_persisted_tables(session: &SharedSession) -> Result<usize, H
 
 /// Add the per-field versions column ([`FIELD_SEQS`]) to fact tables made
 /// before it existed. Metadata only: existing parts read it as empty maps.
-/// Fact tables are the ones with `series_id` and `ingest_seq` columns.
+/// Fact tables are the `MergeTree`-family tables with `series_id` and
+/// `ingest_seq` columns: a view can have those columns too, and altering
+/// one fails.
 pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, HyperbytedbError> {
     let raw = query_tab_separated(
         session,
         &format!(
             "SELECT table FROM system.columns WHERE database = currentDatabase() \
+             AND table IN (SELECT name FROM system.tables WHERE database = currentDatabase() \
+             AND engine LIKE '%MergeTree') \
              GROUP BY table HAVING has(groupArray(name), 'series_id') \
              AND has(groupArray(name), 'ingest_seq') AND NOT has(groupArray(name), '{FIELD_SEQS}') \
              ORDER BY table"

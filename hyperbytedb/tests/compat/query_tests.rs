@@ -1696,6 +1696,11 @@ async fn fact_tables_made_before_field_versions_get_the_column() {
         .execute_sql("INSERT INTO `old_fact` VALUES (now64(9), 1, 1, 7, 1.5)")
         .await
         .unwrap();
+    // A view with the same columns is not a fact table: altering it fails.
+    query
+        .execute_sql("CREATE VIEW `fact_view` AS SELECT * FROM `old_fact`")
+        .await
+        .unwrap();
     assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 1);
     assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 0, "once");
     query
