@@ -200,6 +200,9 @@ impl BatchingWal {
                     * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT,
             );
             bundle.encode_entry_into(&mut bytes)?;
+            if self.inner.compresses() {
+                bytes = crate::adapters::wal::wal_ipc::compressed(&bytes)?;
+            }
             Some(bytes)
         } else {
             None

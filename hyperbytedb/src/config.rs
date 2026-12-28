@@ -446,6 +446,11 @@ pub struct StorageConfig {
     /// Durable WAL value encoding: `bincode` (default) or `arrow_ipc`.
     #[serde(default = "default_wal_format")]
     pub wal_format: String,
+    /// Compress `bincode` WAL entries (zstd). Releases before 1.0 cannot read
+    /// compressed entries: to downgrade, turn this off and let the WAL drain
+    /// (flush) first.
+    #[serde(default = "default_true")]
+    pub wal_compression: bool,
 }
 
 fn default_wal_format() -> String {
@@ -1069,6 +1074,7 @@ impl HyperbytedbConfig {
                 wal_dir: "./wal".to_string(),
                 meta_dir: "./meta".to_string(),
                 wal_format: default_wal_format(),
+                wal_compression: true,
             },
             flush: FlushConfig {
                 interval_secs: 10,

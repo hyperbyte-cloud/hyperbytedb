@@ -25,6 +25,36 @@ const VERSIONED_MAGIC: &[u8; 4] = b"HBW2";
 /// Marks a durable entry whose rows are a columnar batch, not points.
 const COLUMNAR_MAGIC: &[u8; 4] = b"HBWC";
 
+/// Marks a compressed durable entry: the magic, then any other encoding
+/// here, zstd-compressed ([`compress_entry`]).
+const COMPRESSED_MAGIC: &[u8; 4] = b"HBZ1";
+
+/// `encoded` (one of the encodings [`decode_entry`] reads) compressed for
+/// the WAL. Points repeat their measurement, tag and field names on every
+/// row, so a TSBS entry shrinks several times; the single WAL writer then
+/// writes that much less (it was the ingest bottleneck).
+pub fn compress_entry(encoded: &[u8]) -> std::io::Result<Vec<u8>> {
+    // One shot, so the frame records the decoded size ([`decoded_len`]).
+    let frame = zstd::bulk::compress(encoded, 1)?;
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + frame.len());
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    out.extend_from_slice(&frame);
+    Ok(out)
+}
+
+/// Bytes `bytes` (a durable entry) take once decoded: its own length, or for
+/// a compressed one the size its frame records. What a reader budgets by.
+#[must_use]
+pub fn decoded_len(bytes: &[u8]) -> usize {
+    match bytes.strip_prefix(COMPRESSED_MAGIC) {
+        Some(frame) => match zstd::zstd_safe::get_frame_content_size(frame) {
+            Ok(Some(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+            _ => bytes.len(),
+        },
+        None => bytes.len(),
+    }
+}
+
 /// Durable encoding of a columnar write: magic, version, then the entry's
 /// names and origin and the batch as it arrived, which is a fraction of the
 /// size and cost of its points. `batch` must carry nanosecond timestamps:
@@ -60,6 +90,13 @@ pub fn encode_entry_into(out: &mut Vec<u8>, entry: &WalEntry) -> Result<(), binc
 /// Inverse of [`encode_entry_into`] and [`encode_columnar_entry_into`]; also
 /// reads entries written before versions.
 pub fn decode_entry(bytes: &[u8]) -> Result<WalEntry, bincode::Error> {
+    if let Some(rest) = bytes.strip_prefix(COMPRESSED_MAGIC) {
+        let raw = zstd::stream::decode_all(rest).map_err(bincode::ErrorKind::Io)?;
+        if raw.starts_with(COMPRESSED_MAGIC) {
+            return Err(bincode::ErrorKind::Custom("WAL entry compressed twice".into()).into());
+        }
+        return decode_entry(&raw);
+    }
     if let Some(rest) = bytes.strip_prefix(VERSIONED_MAGIC)
         && let Some((version, body)) = rest.split_first_chunk::<8>()
     {
@@ -155,6 +192,59 @@ mod tests {
         let old = bincode::serialize(&entry).unwrap();
         let read = decode_entry(&old).unwrap();
         assert_eq!((read.version, read.origin_node_id), (0, 2));
+    }
+
+    /// A compressed entry reads back as the encoding it wraps, and is
+    /// smaller for points that repeat their names, as every TSBS row does.
+    #[test]
+    fn compressed_entries_read_back_and_shrink() {
+        use crate::domain::point::FieldValue;
+        let points: Vec<Point> = (0..1_000)
+            .map(|i| Point {
+                measurement: "cpu".into(),
+                tags: [
+                    ("hostname", format!("host_{}", i % 50)),
+                    ("region", "eu-west-1".into()),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+                fields: [
+                    ("usage_user", FieldValue::Integer(i)),
+                    ("usage_idle", FieldValue::Integer(100 - i)),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+                timestamp: 1_700_000_000_000_000_000 + i * 10_000_000_000,
+                series_id_cache: Default::default(),
+            })
+            .collect();
+        let entry = WalEntry {
+            database: "db".into(),
+            retention_policy: "autogen".into(),
+            points,
+            origin_node_id: 3,
+            version: 7,
+        };
+        let mut bytes = Vec::new();
+        encode_entry_into(&mut bytes, &entry).unwrap();
+        let packed = compress_entry(&bytes).unwrap();
+        assert!(
+            packed.len() * 4 < bytes.len(),
+            "{} of {}",
+            packed.len(),
+            bytes.len()
+        );
+        assert_eq!(decoded_len(&packed), bytes.len());
+        assert_eq!(decoded_len(&bytes), bytes.len());
+        let read = decode_entry(&packed).unwrap();
+        assert_eq!((read.version, read.origin_node_id), (7, 3));
+        let mut again = Vec::new();
+        encode_entry_into(&mut again, &read).unwrap();
+        assert_eq!(again, bytes);
+        // Compressed twice is refused, not looped on.
+        assert!(decode_entry(&compress_entry(&packed).unwrap()).is_err());
     }
 }
 

@@ -122,12 +122,15 @@ pub struct RocksDbWal {
     arrow_cache: Arc<WalArrowCache>,
     wal_format: WalFormat,
     arrow_wal_enabled: bool,
+    compress: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct RocksDbWalOptions {
     pub wal_format: WalFormat,
     pub arrow_wal_enabled: bool,
+    /// Compress `bincode` entries (`storage.wal_compression`).
+    pub compress: bool,
 }
 
 impl Default for RocksDbWalOptions {
@@ -135,6 +138,7 @@ impl Default for RocksDbWalOptions {
         Self {
             wal_format: WalFormat::Bincode,
             arrow_wal_enabled: true,
+            compress: true,
         }
     }
 }
@@ -350,12 +354,18 @@ impl RocksDbWal {
             arrow_cache: Arc::new(WalArrowCache::new()),
             wal_format: options.wal_format,
             arrow_wal_enabled: options.arrow_wal_enabled,
+            compress: options.compress,
             versions: VersionClock::default(),
         })
     }
 
     pub fn wal_format(&self) -> WalFormat {
         self.wal_format
+    }
+
+    /// Whether `bincode` entries are written compressed.
+    pub fn compresses(&self) -> bool {
+        self.compress
     }
 
     pub fn arrow_wal_enabled(&self) -> bool {
@@ -497,6 +507,7 @@ impl RocksDbWal {
             &self.arrow_cache,
             self.wal_format,
             self.arrow_wal_enabled,
+            self.compress,
             bundles,
             pre_encoded,
         )
@@ -513,6 +524,7 @@ fn write_bundle_batch(
     arrow_cache: &WalArrowCache,
     wal_format: WalFormat,
     arrow_wal_enabled: bool,
+    compress: bool,
     mut bundles: Vec<WalAppendBundle>,
     mut pre_encoded: Vec<Option<Vec<u8>>>,
 ) -> Result<Vec<u64>, HyperbytedbError> {
@@ -553,7 +565,7 @@ fn write_bundle_batch(
         // inline (e.g. ArrowIpc, whose payload depends on the assigned seq).
         let value = match pre_encoded.get_mut(i).and_then(|slot| slot.take()) {
             Some(bytes) => bytes,
-            None => wal_ipc::encode_wal_value(wal_format, bundle)?,
+            None => wal_ipc::encode_wal_value(wal_format, compress, bundle)?,
         };
         lens.push(value.len() as u64);
         wb.put_cf(&wal_cf, u64_to_be_bytes(wal_seq), value);
@@ -597,6 +609,7 @@ impl WalPort for RocksDbWal {
         let arrow_cache = Arc::clone(&self.arrow_cache);
         let wal_format = self.wal_format;
         let arrow_wal_enabled = self.arrow_wal_enabled;
+        let compress = self.compress;
 
         let result = tokio::task::spawn_blocking(move || {
             write_bundle_batch(
@@ -606,6 +619,7 @@ impl WalPort for RocksDbWal {
                 &arrow_cache,
                 wal_format,
                 arrow_wal_enabled,
+                compress,
                 vec![bundle],
                 vec![None],
             )
@@ -710,9 +724,9 @@ impl WalPort for RocksDbWal {
                 }
                 let seq = be_bytes_to_u64(&key);
                 let (prepared, entry) = wal_ipc::decode_wal_value(wal_format, &value)?;
-                // A columnar entry is 16 bytes a row until it is decoded.
-                read_bytes += value
-                    .len()
+                // A columnar entry is 16 bytes a row until it is decoded, and
+                // a compressed one a fraction of its decoded size.
+                read_bytes += crate::domain::wal::decoded_len(&value)
                     .max(entry.points.len() * crate::domain::point_codec::POINT_ENCODED_SIZE_HINT);
                 if arrow_wal_enabled && let Some(slot) = prepared {
                     arrow_cache.insert(seq, slot);
@@ -983,6 +997,7 @@ impl WalPort for RocksDbWal {
             .purge_measurement(database, retention_policy, measurement);
         let db = self.db.clone();
         let wal_format = self.wal_format;
+        let compress = self.compress;
         let database = database.to_string();
         let retention_policy = retention_policy.to_string();
         let measurement = measurement.to_string();
@@ -1023,7 +1038,7 @@ impl WalPort for RocksDbWal {
                     prepared: slot,
                     columnar: None,
                 };
-                let bytes = wal_ipc::encode_wal_value(wal_format, &bundle)?;
+                let bytes = wal_ipc::encode_wal_value(wal_format, compress, &bundle)?;
                 batch.put_cf(&wal_cf, key, bytes);
             }
             if !batch.is_empty() {
@@ -1432,6 +1447,7 @@ mod tests {
             RocksDbWalOptions {
                 wal_format: WalFormat::ArrowIpc,
                 arrow_wal_enabled: true,
+                compress: true,
             },
         )
         .unwrap();
