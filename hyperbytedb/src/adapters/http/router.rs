@@ -175,10 +175,52 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let timeout_duration = std::time::Duration::from_secs(state.request_timeout_secs);
+    let mut router = public_routes(&state);
+    if state.peer_client.is_some() || state.raft.is_some() {
+        let mut cluster = Router::new();
+        if state.peer_client.is_some() {
+            cluster = cluster.merge(peer_routes(&state));
+            if state.sharding_enabled {
+                cluster = cluster.merge(shard_routes(&state));
+            }
+        }
+        if state.raft.is_some() {
+            cluster = cluster.merge(raft_routes());
+        }
+        router = router.merge(cluster.route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware::internal_auth_layer,
+        )));
+    }
+    let long_router = if state.sharding_enabled && state.peer_client.is_some() {
+        region_move_routes(&state)
+    } else {
+        Router::new()
+    };
+
+    layer_routes(router, long_router, timeout_duration)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::http::Request<_>| {
+                    tracing::span!(
+                        tracing::Level::DEBUG,
+                        "request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        version = ?request.version(),
+                    )
+                })
+                .on_failure(log_server_failure),
+        )
+        .with_state(state)
+}
+
+/// What clients call: ping and health, writes, queries, metrics, statement
+/// summaries and the raw chDB endpoint.
+fn public_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     let auth_state = state.clone();
     let body_limit = state.max_body_size_bytes;
-    let replicate_body_limit = state.replicate_body_limit_bytes;
-    let timeout_duration = std::time::Duration::from_secs(state.request_timeout_secs);
 
     let mut statements_router = Router::new().route(
         "/api/v1/statements",
@@ -191,7 +233,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         ));
     }
 
-    let public_router = Router::new()
+    Router::new()
         .route("/ping", get(ping::ping).head(ping::ping))
         .route("/health", get(ping::health).head(ping::health))
         .route(
@@ -250,239 +292,208 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 auth_state,
                 auth_middleware::auth_layer,
             )),
-        );
-
-    let mut cluster_router = Router::new();
-
-    if state.peer_client.is_some() {
-        cluster_router = cluster_router
-            .route(
-                "/internal/replicate",
-                post(peer_handlers::handle_replicate_write)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route(
-                "/internal/replicate-batch",
-                post(peer_handlers::handle_replicate_batch)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route(
-                "/internal/replicate-mutation",
-                post(peer_handlers::handle_replicate_mutation)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route("/cluster/metrics", get(cluster::handle_cluster_metrics))
-            .route("/cluster/nodes", get(cluster::handle_cluster_nodes))
-            .route(
-                "/internal/membership",
-                get(peer_handlers::handle_get_membership),
-            )
-            .route(
-                "/internal/membership/join",
-                post(peer_handlers::handle_join),
-            )
-            .route(
-                "/internal/membership/leave",
-                post(peer_handlers::handle_leave),
-            )
-            .route(
-                "/internal/sync/manifest",
-                get(peer_handlers::handle_sync_manifest),
-            )
-            .route(
-                "/internal/sync/metadata",
-                get(peer_handlers::handle_sync_metadata),
-            )
-            .route("/internal/sync/wal", get(peer_handlers::handle_sync_wal))
-            .route("/internal/sync/rows", post(peer_handlers::handle_sync_rows))
-            .route(
-                "/internal/sync/trigger",
-                post(peer_handlers::handle_sync_trigger),
-            )
-            .route("/internal/drain", post(peer_handlers::handle_drain))
-            .route(
-                "/internal/decommission",
-                post(peer_handlers::handle_decommission),
-            );
-
-        if state.sharding_enabled {
-            cluster_router = cluster_router
-                .route(
-                    "/internal/schema",
-                    post(peer_handlers::handle_schema_announcement),
-                )
-                .route(
-                    "/internal/shard/bootstrap",
-                    post(shard_handlers::handle_shard_bootstrap),
-                )
-                .route(
-                    "/internal/shard/write",
-                    post(shard_handlers::handle_shard_write)
-                        .layer(DefaultBodyLimit::max(replicate_body_limit))
-                        .layer(axum::middleware::from_fn_with_state(
-                            state.clone(),
-                            auth_middleware::shard_write_admission_layer,
-                        )),
-                )
-                .route(
-                    "/internal/shard/write-batch",
-                    post(shard_handlers::handle_shard_write_batch)
-                        .layer(DefaultBodyLimit::max(replicate_body_limit))
-                        .layer(axum::middleware::from_fn_with_state(
-                            state.clone(),
-                            auth_middleware::shard_write_admission_layer,
-                        )),
-                )
-                .route(
-                    "/internal/shard/query",
-                    post(shard_handlers::handle_shard_query),
-                )
-                .route(
-                    "/internal/shard/mv-backfill",
-                    post(shard_handlers::handle_shard_mv_backfill),
-                )
-                .route(
-                    "/internal/shard/heartbeat",
-                    post(shard_handlers::handle_shard_heartbeat),
-                )
-                // Region transfers carry bulk line protocol, sized like
-                // replication rather than like a control message. Without an
-                // explicit limit these fell back to axum's 2 MiB default and a
-                // large region could NEVER move: the receiver answered
-                // "413 Failed to buffer the request body: length limit
-                // exceeded", the split committed anyway, and the child sat
-                // staging while its transfer retried forever.
-                .route(
-                    "/internal/shard/metadata",
-                    post(shard_handlers::handle_shard_metadata),
-                )
-                .route(
-                    "/internal/shard/delete",
-                    post(shard_handlers::handle_shard_delete),
-                )
-                .route("/internal/shard/map", get(shard_handlers::handle_shard_map));
-        }
-    }
-
-    if state.raft.is_some() {
-        cluster_router = cluster_router
-            .route("/internal/raft/vote", post(raft_handlers::handle_raft_vote))
-            .route(
-                "/internal/raft/append",
-                post(raft_handlers::handle_raft_append),
-            )
-            .route(
-                "/internal/raft/snapshot",
-                post(raft_handlers::handle_raft_snapshot),
-            )
-            .route(
-                "/cluster/raft/metrics",
-                get(raft_handlers::handle_raft_metrics),
-            )
-            .route(
-                "/internal/raft/admitted",
-                post(raft_handlers::handle_raft_admitted),
-            )
-            .route(
-                "/cluster/raft/add-learner",
-                post(raft_handlers::handle_add_learner),
-            )
-            .route(
-                "/cluster/raft/change-membership",
-                post(raft_handlers::handle_change_membership),
-            )
-            .route(
-                "/internal/raft/read-index",
-                get(raft_handlers::handle_read_index),
-            )
-            .route(
-                "/cluster/raft/client-write",
-                post(raft_handlers::handle_client_write),
-            )
-            .route("/cluster/leader", get(cluster::handle_cluster_leader))
-            .route(
-                "/cluster/membership/add-node",
-                post(cluster::handle_cluster_add_node),
-            )
-            .route(
-                "/cluster/membership/remove-node",
-                post(cluster::handle_cluster_remove_node),
-            );
-    }
-
-    // Region moves: bulk copies that legitimately run for minutes. They sit
-    // outside the router-wide request timeout -- their callers bound them
-    // (120s push, 300s rehome). Under it, any region whose copy took over
-    // 30s came back 408, the learner never finished staging, and primaries
-    // never moved: on n3 one node stayed primary of 26 of 35 regions for 25
-    // minutes.
-    let mut long_router = Router::new();
-    if state.sharding_enabled && state.peer_client.is_some() {
-        long_router = long_router
-            // Region transfers carry bulk line protocol, sized like
-            // replication rather than like a control message. Without an
-            // explicit limit these fell back to axum's 2 MiB default and a
-            // large region could NEVER move: the receiver answered
-            // "413 Failed to buffer the request body: length limit
-            // exceeded", the split committed anyway, and the child sat
-            // staging while its transfer retried forever.
-            .route(
-                "/internal/shard/transfer",
-                post(shard_handlers::handle_shard_transfer)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route(
-                "/internal/shard/transfer/raw",
-                post(shard_handlers::handle_shard_transfer_raw)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route(
-                "/internal/shard/rehome",
-                post(shard_handlers::handle_shard_rehome),
-            )
-            // A departing node's view rollups, sent to a node that stays
-            // before it leaves; as long as copying its destination tables.
-            .route(
-                "/internal/mv/handoff",
-                post(shard_handlers::handle_mv_handoff),
-            )
-            .route(
-                "/internal/mv/handoff-chunk",
-                post(shard_handlers::handle_mv_handoff_chunk)
-                    .layer(DefaultBodyLimit::max(replicate_body_limit)),
-            )
-            .route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                auth_middleware::internal_auth_layer,
-            ));
-    }
-
-    let router = if state.peer_client.is_some() || state.raft.is_some() {
-        let internal_auth = state.clone();
-        let cluster_router = cluster_router.route_layer(axum::middleware::from_fn_with_state(
-            internal_auth,
-            auth_middleware::internal_auth_layer,
-        ));
-        public_router.merge(cluster_router)
-    } else {
-        public_router
-    };
-
-    layer_routes(router, long_router, timeout_duration)
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(|request: &axum::http::Request<_>| {
-                    tracing::span!(
-                        tracing::Level::DEBUG,
-                        "request",
-                        method = %request.method(),
-                        path = %request.uri().path(),
-                        version = ?request.version(),
-                    )
-                })
-                .on_failure(log_server_failure),
         )
-        .with_state(state)
+}
+
+/// Peer replication, membership, sync and drain (any cluster node).
+fn peer_routes(state: &AppState) -> Router<Arc<AppState>> {
+    let replicate_body_limit = state.replicate_body_limit_bytes;
+    Router::new()
+        .route(
+            "/internal/replicate",
+            post(peer_handlers::handle_replicate_write)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route(
+            "/internal/replicate-batch",
+            post(peer_handlers::handle_replicate_batch)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route(
+            "/internal/replicate-mutation",
+            post(peer_handlers::handle_replicate_mutation)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route("/cluster/metrics", get(cluster::handle_cluster_metrics))
+        .route("/cluster/nodes", get(cluster::handle_cluster_nodes))
+        .route(
+            "/internal/membership",
+            get(peer_handlers::handle_get_membership),
+        )
+        .route(
+            "/internal/membership/join",
+            post(peer_handlers::handle_join),
+        )
+        .route(
+            "/internal/membership/leave",
+            post(peer_handlers::handle_leave),
+        )
+        .route(
+            "/internal/sync/manifest",
+            get(peer_handlers::handle_sync_manifest),
+        )
+        .route(
+            "/internal/sync/metadata",
+            get(peer_handlers::handle_sync_metadata),
+        )
+        .route("/internal/sync/wal", get(peer_handlers::handle_sync_wal))
+        .route("/internal/sync/rows", post(peer_handlers::handle_sync_rows))
+        .route(
+            "/internal/sync/trigger",
+            post(peer_handlers::handle_sync_trigger),
+        )
+        .route("/internal/drain", post(peer_handlers::handle_drain))
+        .route(
+            "/internal/decommission",
+            post(peer_handlers::handle_decommission),
+        )
+}
+
+/// Shard placement, forwarding, queries and heartbeats (sharded clusters).
+fn shard_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let replicate_body_limit = state.replicate_body_limit_bytes;
+    Router::new()
+        .route(
+            "/internal/schema",
+            post(peer_handlers::handle_schema_announcement),
+        )
+        .route(
+            "/internal/shard/bootstrap",
+            post(shard_handlers::handle_shard_bootstrap),
+        )
+        .route(
+            "/internal/shard/write",
+            post(shard_handlers::handle_shard_write)
+                .layer(DefaultBodyLimit::max(replicate_body_limit))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    auth_middleware::shard_write_admission_layer,
+                )),
+        )
+        .route(
+            "/internal/shard/write-batch",
+            post(shard_handlers::handle_shard_write_batch)
+                .layer(DefaultBodyLimit::max(replicate_body_limit))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    auth_middleware::shard_write_admission_layer,
+                )),
+        )
+        .route(
+            "/internal/shard/query",
+            post(shard_handlers::handle_shard_query),
+        )
+        .route(
+            "/internal/shard/mv-backfill",
+            post(shard_handlers::handle_shard_mv_backfill),
+        )
+        .route(
+            "/internal/shard/heartbeat",
+            post(shard_handlers::handle_shard_heartbeat),
+        )
+        .route(
+            "/internal/shard/metadata",
+            post(shard_handlers::handle_shard_metadata),
+        )
+        .route(
+            "/internal/shard/delete",
+            post(shard_handlers::handle_shard_delete),
+        )
+        .route("/internal/shard/map", get(shard_handlers::handle_shard_map))
+}
+
+/// Raft RPCs and the operator's membership calls (Raft clusters).
+fn raft_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/internal/raft/vote", post(raft_handlers::handle_raft_vote))
+        .route(
+            "/internal/raft/append",
+            post(raft_handlers::handle_raft_append),
+        )
+        .route(
+            "/internal/raft/snapshot",
+            post(raft_handlers::handle_raft_snapshot),
+        )
+        .route(
+            "/cluster/raft/metrics",
+            get(raft_handlers::handle_raft_metrics),
+        )
+        .route(
+            "/internal/raft/admitted",
+            post(raft_handlers::handle_raft_admitted),
+        )
+        .route(
+            "/cluster/raft/add-learner",
+            post(raft_handlers::handle_add_learner),
+        )
+        .route(
+            "/cluster/raft/change-membership",
+            post(raft_handlers::handle_change_membership),
+        )
+        .route(
+            "/internal/raft/read-index",
+            get(raft_handlers::handle_read_index),
+        )
+        .route(
+            "/cluster/raft/client-write",
+            post(raft_handlers::handle_client_write),
+        )
+        .route("/cluster/leader", get(cluster::handle_cluster_leader))
+        .route(
+            "/cluster/membership/add-node",
+            post(cluster::handle_cluster_add_node),
+        )
+        .route(
+            "/cluster/membership/remove-node",
+            post(cluster::handle_cluster_remove_node),
+        )
+}
+
+/// Region moves: bulk copies that legitimately run for minutes. They sit
+/// outside the router-wide request timeout -- their callers bound them
+/// (120s push, 300s rehome). Under it, any region whose copy took over
+/// 30s came back 408, the learner never finished staging, and primaries
+/// never moved: on n3 one node stayed primary of 26 of 35 regions for 25
+/// minutes.
+fn region_move_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let replicate_body_limit = state.replicate_body_limit_bytes;
+    Router::new()
+        // Region transfers carry bulk line protocol, sized like
+        // replication rather than like a control message. Without an
+        // explicit limit these fell back to axum's 2 MiB default and a
+        // large region could NEVER move: the receiver answered
+        // "413 Failed to buffer the request body: length limit
+        // exceeded", the split committed anyway, and the child sat
+        // staging while its transfer retried forever.
+        .route(
+            "/internal/shard/transfer",
+            post(shard_handlers::handle_shard_transfer)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route(
+            "/internal/shard/transfer/raw",
+            post(shard_handlers::handle_shard_transfer_raw)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route(
+            "/internal/shard/rehome",
+            post(shard_handlers::handle_shard_rehome),
+        )
+        // A departing node's view rollups, sent to a node that stays
+        // before it leaves; as long as copying its destination tables.
+        .route(
+            "/internal/mv/handoff",
+            post(shard_handlers::handle_mv_handoff),
+        )
+        .route(
+            "/internal/mv/handoff-chunk",
+            post(shard_handlers::handle_mv_handoff_chunk)
+                .layer(DefaultBodyLimit::max(replicate_body_limit)),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware::internal_auth_layer,
+        ))
 }
 
 /// Whether a failed response is expected load shedding (503/429), which is
