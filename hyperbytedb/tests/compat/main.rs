@@ -94,10 +94,33 @@ pub struct TestContext {
     pub ingestion: IngestionServiceImpl,
     pub flush_service: Arc<FlushServiceImpl>,
     pub points_sink: Arc<dyn PointsSinkPort>,
+    chdb: Option<SharedSession>,
     _tmpdir: tempfile::TempDir,
 }
 
 impl TestContext {
+    /// What a restart does to the points sink: a new one over the same chDB
+    /// data, knowing nothing this process wrote.
+    pub fn restart_points_sink(&mut self) {
+        let shared = self.chdb.clone().expect("a chDB context");
+        self.points_sink = Arc::new(ChdbNativeAdapter::with_metadata(
+            shared,
+            Some(self.metadata.clone()),
+        ));
+        self.query_service = Arc::new(QueryServiceImpl::new(
+            self.query_port.clone(),
+            self.metadata.clone(),
+            self.wal.clone(),
+            30,
+            self.points_sink.clone(),
+        ));
+        self.flush_service = Arc::new(FlushServiceImpl::new(
+            self.wal.clone(),
+            0,
+            self.points_sink.clone(),
+        ));
+    }
+
     /// What a restart does to the WAL: close it, open it again, and build
     /// the services over it anew. The services first move to a scratch WAL,
     /// so that nothing holds the old one open.
@@ -148,7 +171,7 @@ impl TestContext {
         let query_port: Arc<dyn QueryPort> =
             Arc::new(ChdbQueryAdapter::from_shared(shared.clone(), 0));
         let points_sink: Arc<dyn PointsSinkPort> = Arc::new(ChdbNativeAdapter::with_metadata(
-            shared,
+            shared.clone(),
             Some(metadata.clone()),
         ));
 
@@ -173,6 +196,7 @@ impl TestContext {
             ingestion,
             flush_service,
             points_sink,
+            chdb: Some(shared),
             _tmpdir: tmpdir,
         })
     }
@@ -217,6 +241,7 @@ impl TestContext {
             ingestion,
             flush_service,
             points_sink,
+            chdb: None,
             _tmpdir: tmpdir,
         })
     }

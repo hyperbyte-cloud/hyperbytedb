@@ -2011,6 +2011,9 @@ async fn execute_local_measurement_query(
     // read the overwriting row without deduplicating it: run it again with
     // the new ranges. Logging is rare, so one more run is almost always
     // enough.
+    if effective_mapping.is_some() {
+        svc.points_sink.prepare_reads(db, rp, measurement).await;
+    }
     let mut attempt = 0;
     loop {
         attempt += 1;

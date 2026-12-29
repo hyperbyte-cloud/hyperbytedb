@@ -35,6 +35,10 @@ pub trait PointsSinkPort: Send + Sync {
         FactReadState::default()
     }
 
+    /// Before reading [`Self::fact_read_state`] for a table this process may
+    /// not have written: load what the sink kept for it on disk.
+    async fn prepare_reads(&self, _db: &str, _rp: &str, _measurement: &str) {}
+
     /// The current generation of [`FactReadState::overwrites`].
     fn overwrite_generation(&self, _db: &str, _rp: &str, _measurement: &str) -> Option<u64> {
         None
