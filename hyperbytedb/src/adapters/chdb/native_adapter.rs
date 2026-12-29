@@ -706,6 +706,67 @@ impl ChdbNativeAdapter {
             .map_err(|e| HyperbytedbError::Internal(format!("chDB DDL join error: {e}").into()))?
     }
 
+    /// This table's cached fact (fields) and series (tags) schemas.
+    fn cached_schemas(&self, key: &TableKey) -> (TableSchema, TableSchema) {
+        let cached = {
+            let mut guard = self.schemas.write();
+            schema_cache_get(&mut guard, key)
+        }
+        .unwrap_or_default();
+        let series_cached = {
+            let mut guard = self.series_schemas.write();
+            schema_cache_get(&mut guard, key)
+        }
+        .unwrap_or_default();
+        (cached, series_cached)
+    }
+
+    /// Run a [`DdlPlan`]: the CREATEs, then the ALTERs.
+    async fn run_ddl(&self, table_unquoted: &str, plan: DdlPlan) -> Result<(), HyperbytedbError> {
+        if let Some(sql) = plan.create_fact {
+            tracing::debug!(table = %table_unquoted, "creating chDB native fact table");
+            self.execute(sql).await?;
+        }
+        if let Some(sql) = plan.create_series {
+            tracing::debug!(table = %table_unquoted, "creating chDB native series table");
+            self.execute(sql).await?;
+        }
+        for stmt in plan.alters {
+            tracing::debug!(table = %table_unquoted, alter = %stmt, "altering chDB native table");
+            self.execute(stmt).await?;
+        }
+        Ok(())
+    }
+
+    /// After DDL: record the fact (fields) and series (tags) columns the
+    /// tables now have. Call with the table's DDL mutex held.
+    fn record_schema(
+        &self,
+        key: &TableKey,
+        field_phys: &[(String, String, u8)],
+        tag_phys: &[(String, String, ColumnKind)],
+        probed: bool,
+    ) {
+        {
+            let mut writers = self.schemas.write();
+            let entry = schema_cache_entry(&mut writers, key);
+            for (_, phys, d) in field_phys {
+                entry.columns.insert(phys.clone(), ColumnKind::Field(*d));
+            }
+            entry.materialized = true;
+            // `field_phys` includes what the probe found, so the cache
+            // now matches the engine. Without a probe it only matches
+            // if it already did.
+            entry.columns_verified |= probed;
+        }
+        let mut writers = self.series_schemas.write();
+        let entry = schema_cache_entry(&mut writers, key);
+        for (_, phys, kind) in tag_phys {
+            entry.columns.insert(phys.clone(), *kind);
+        }
+        entry.materialized = true;
+    }
+
     /// Compute the union of tag keys across `points`, then ensure the
     /// table exists with at least those columns plus all fields. Returns
     /// the post-update schema snapshot used by the INSERT renderer.
@@ -722,35 +783,7 @@ impl ChdbNativeAdapter {
             .to_string();
         let table_unquoted = unquoted_table_name(&key.db, &key.rp, &key.measurement);
 
-        // Discover required columns from this batch. A fixed-schema telemetry
-        // stream repeats the same ~handful of tag/field keys across every one
-        // of the (often tens of thousands of) points, so only clone a key
-        // string when it is genuinely new — cloning unconditionally meant
-        // hundreds of thousands of wasted allocations per flush. Membership
-        // checks are allocation-free.
-        let mut tag_keys: BTreeSet<String> = BTreeSet::new();
-        let mut field_types: HashMap<String, u8> = HashMap::new();
-        for p in points {
-            let p = p.borrow();
-            for k in p.tags.keys() {
-                if !tag_keys.contains(k) {
-                    tag_keys.insert(k.clone());
-                }
-            }
-            for (k, v) in &p.fields {
-                let new_disc = v.type_discriminant();
-                match field_types.get_mut(k) {
-                    Some(existing) => {
-                        if let Some(w) = widen_field_disc(*existing, new_disc) {
-                            *existing = w;
-                        }
-                    }
-                    None => {
-                        field_types.insert(k.clone(), new_disc);
-                    }
-                }
-            }
-        }
+        let (mut tag_keys, mut field_types) = batch_columns(points);
 
         if let Some(meta) = &self.metadata
             && let Some(meas_meta) = meta
@@ -772,16 +805,7 @@ impl ChdbNativeAdapter {
         // Snapshot pre-existing schemas first (enables flush fast path without
         // scanning all tag values when both tables are materialized). The fact
         // schema holds only field columns; the series schema holds tag columns.
-        let cached = {
-            let mut guard = self.schemas.write();
-            schema_cache_get(&mut guard, key)
-        }
-        .unwrap_or_default();
-        let series_cached = {
-            let mut guard = self.series_schemas.write();
-            schema_cache_get(&mut guard, key)
-        }
-        .unwrap_or_default();
+        let (cached, series_cached) = self.cached_schemas(key);
 
         // Union cached/materialized chDB columns so sparse batches still pad to
         // the full on-disk table width after restart (metadata may be partial).
@@ -872,120 +896,29 @@ impl ChdbNativeAdapter {
         // Hold the mutex only while reading caches and building statements; release
         // before chDB I/O so slow DDL does not block other flush tasks.
         let ddl_lock = self.ddl_mutex(key).await;
-        let (create_fact, create_series, ddl_stmts) = {
+        let plan = {
             let _guard = ddl_lock.lock().await;
 
             // Re-read caches under the DDL lock; another writer may have already
             // added the columns we needed while we were waiting.
-            let cached = {
-                let mut guard = self.schemas.write();
-                schema_cache_get(&mut guard, key)
-            }
-            .unwrap_or_default();
-            let series_cached = {
-                let mut guard = self.series_schemas.write();
-                schema_cache_get(&mut guard, key)
-            }
-            .unwrap_or_default();
+            let (cached, series_cached) = self.cached_schemas(key);
 
-            // Fact table: fields only. ALTERs run only against an already-existing
-            // table (materialized) or a warmed-from-metadata entry; a cold CREATE
-            // already includes every field, so no redundant ADD COLUMN.
-            let create_fact = if !cached.materialized {
-                Some(build_create_table_sql(&table, &field_phys, None))
-            } else {
-                None
-            };
-            let mut fact_alters = if cached.materialized || !cached.columns.is_empty() {
-                let mut alters = build_alter_add_field_columns(&table, &cached, &field_phys);
-                alters.extend(build_alter_reconcile_field_widening(
-                    &table,
-                    &cached,
-                    &field_phys,
-                ));
-                alters
-            } else {
-                Vec::new()
-            };
-
-            // Series (dimension) table: tag columns only.
-            let create_series = if !series_cached.materialized {
-                Some(build_create_series_table_sql(&series_table, &tag_phys))
-            } else {
-                None
-            };
-            let mut series_alters =
-                if series_cached.materialized || !series_cached.columns.is_empty() {
-                    build_alter_add_series_columns(&series_table, &series_cached, &tag_phys)
-                } else {
-                    Vec::new()
-                };
-            if !series_cached.materialized && !series_cached.columns.is_empty() {
-                // Warmed-from-metadata series table may still carry LowCardinality
-                // tags that have since crossed the configured threshold.
-                series_alters.extend(build_alter_reconcile_tag_strings(&series_table, &tag_phys));
-            }
-
-            // A CREATE may be a no-op: another writer can plan its own CREATE
-            // while this one waits, and whichever runs first sets the columns
-            // (`IF NOT EXISTS`). The cache below records THIS plan's columns,
-            // so make sure the table has them. On n3 a series table created
-            // without `host` was cached with it, and every flush on two nodes
-            // failed until their WAL backlog got them OOM-killed.
-            if create_fact.is_some() {
-                fact_alters.extend(build_alter_add_field_columns(
-                    &table,
-                    &TableSchema::default(),
-                    &field_phys,
-                ));
-            }
-            if create_series.is_some() {
-                series_alters.extend(build_alter_add_series_columns(
-                    &series_table,
-                    &TableSchema::default(),
-                    &tag_phys,
-                ));
-            }
-            fact_alters.append(&mut series_alters);
-            (create_fact, create_series, fact_alters)
+            plan_ddl(
+                &table,
+                &series_table,
+                &cached,
+                &series_cached,
+                &field_phys,
+                &tag_phys,
+            )
         };
 
-        if let Some(sql) = create_fact {
-            tracing::debug!(table = %table_unquoted, "creating chDB native fact table");
-            self.execute(sql).await?;
-        }
-        if let Some(sql) = create_series {
-            tracing::debug!(table = %table_unquoted, "creating chDB native series table");
-            self.execute(sql).await?;
-        }
-        for stmt in ddl_stmts {
-            tracing::debug!(table = %table_unquoted, alter = %stmt, "altering chDB native table");
-            self.execute(stmt).await?;
-        }
+        self.run_ddl(table_unquoted.as_str(), plan).await?;
 
         // Update the fact cache (fields) and series cache (tags).
         {
             let _guard = ddl_lock.lock().await;
-            {
-                let mut writers = self.schemas.write();
-                let entry = schema_cache_entry(&mut writers, key);
-                for (_, phys, d) in &field_phys {
-                    entry.columns.insert(phys.clone(), ColumnKind::Field(*d));
-                }
-                entry.materialized = true;
-                // `field_phys` includes what the probe found, so the cache
-                // now matches the engine. Without a probe it only matches
-                // if it already did.
-                entry.columns_verified |= probed;
-            }
-            {
-                let mut writers = self.series_schemas.write();
-                let entry = schema_cache_entry(&mut writers, key);
-                for (_, phys, kind) in &tag_phys {
-                    entry.columns.insert(phys.clone(), *kind);
-                }
-                entry.materialized = true;
-            }
+            self.record_schema(key, &field_phys, &tag_phys, probed);
         }
 
         if let Err(e) = catalog::persist_default_database_metadata(&self.session).await {
@@ -2780,6 +2713,120 @@ fn append_float(out: &mut String, f: f64) {
     }
 }
 
+/// A batch's tag keys and field types (widened across its points).
+///
+/// A fixed-schema telemetry stream repeats the same ~handful of tag/field
+/// keys across every one of the (often tens of thousands of) points, so only
+/// clone a key string when it is genuinely new — cloning unconditionally
+/// meant hundreds of thousands of wasted allocations per flush. Membership
+/// checks are allocation-free.
+fn batch_columns<P: Borrow<Point>>(points: &[P]) -> (BTreeSet<String>, HashMap<String, u8>) {
+    let mut tag_keys: BTreeSet<String> = BTreeSet::new();
+    let mut field_types: HashMap<String, u8> = HashMap::new();
+    for p in points {
+        let p = p.borrow();
+        for k in p.tags.keys() {
+            if !tag_keys.contains(k) {
+                tag_keys.insert(k.clone());
+            }
+        }
+        for (k, v) in &p.fields {
+            let new_disc = v.type_discriminant();
+            match field_types.get_mut(k) {
+                Some(existing) => {
+                    if let Some(w) = widen_field_disc(*existing, new_disc) {
+                        *existing = w;
+                    }
+                }
+                None => {
+                    field_types.insert(k.clone(), new_disc);
+                }
+            }
+        }
+    }
+    (tag_keys, field_types)
+}
+
+/// The statements that give a fact and series table the columns of
+/// `field_phys` and `tag_phys`, from their cached schemas.
+struct DdlPlan {
+    create_fact: Option<String>,
+    create_series: Option<String>,
+    /// Fact table ALTERs, then series table ALTERs.
+    alters: Vec<String>,
+}
+
+fn plan_ddl(
+    table: &str,
+    series_table: &str,
+    cached: &TableSchema,
+    series_cached: &TableSchema,
+    field_phys: &[(String, String, u8)],
+    tag_phys: &[(String, String, ColumnKind)],
+) -> DdlPlan {
+    // Fact table: fields only. ALTERs run only against an already-existing
+    // table (materialized) or a warmed-from-metadata entry; a cold CREATE
+    // already includes every field, so no redundant ADD COLUMN.
+    let create_fact = if !cached.materialized {
+        Some(build_create_table_sql(table, field_phys, None))
+    } else {
+        None
+    };
+    let mut fact_alters = if cached.materialized || !cached.columns.is_empty() {
+        let mut alters = build_alter_add_field_columns(table, cached, field_phys);
+        alters.extend(build_alter_reconcile_field_widening(
+            table, cached, field_phys,
+        ));
+        alters
+    } else {
+        Vec::new()
+    };
+
+    // Series (dimension) table: tag columns only.
+    let create_series = if !series_cached.materialized {
+        Some(build_create_series_table_sql(series_table, tag_phys))
+    } else {
+        None
+    };
+    let mut series_alters = if series_cached.materialized || !series_cached.columns.is_empty() {
+        build_alter_add_series_columns(series_table, series_cached, tag_phys)
+    } else {
+        Vec::new()
+    };
+    if !series_cached.materialized && !series_cached.columns.is_empty() {
+        // Warmed-from-metadata series table may still carry LowCardinality
+        // tags that have since crossed the configured threshold.
+        series_alters.extend(build_alter_reconcile_tag_strings(series_table, tag_phys));
+    }
+
+    // A CREATE may be a no-op: another writer can plan its own CREATE
+    // while this one waits, and whichever runs first sets the columns
+    // (`IF NOT EXISTS`). The cache is then given THIS plan's columns,
+    // so make sure the table has them. On n3 a series table created
+    // without `host` was cached with it, and every flush on two nodes
+    // failed until their WAL backlog got them OOM-killed.
+    if create_fact.is_some() {
+        fact_alters.extend(build_alter_add_field_columns(
+            table,
+            &TableSchema::default(),
+            field_phys,
+        ));
+    }
+    if create_series.is_some() {
+        series_alters.extend(build_alter_add_series_columns(
+            series_table,
+            &TableSchema::default(),
+            tag_phys,
+        ));
+    }
+    fact_alters.append(&mut series_alters);
+    DdlPlan {
+        create_fact,
+        create_series,
+        alters: fact_alters,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3382,5 +3429,46 @@ mod tests {
         let mut out = String::new();
         append_quoted_string(&mut out, "a'b\\c\nd");
         assert_eq!(out, "'a\\'b\\\\c\\nd'");
+    }
+
+    /// A table this process has not created gets a CREATE plus an ADD
+    /// COLUMN for each column (another writer's CREATE may have won); one
+    /// whose cache already holds every column gets nothing.
+    #[test]
+    fn ddl_plan_creates_cold_tables_and_skips_known_columns() {
+        let fields = vec![("v".to_string(), "v".to_string(), 0u8)];
+        let tags = vec![(
+            "host".to_string(),
+            "host".to_string(),
+            ColumnKind::TagString,
+        )];
+        let cold = plan_ddl(
+            "`f`",
+            "`s`",
+            &TableSchema::default(),
+            &TableSchema::default(),
+            &fields,
+            &tags,
+        );
+        assert!(cold.create_fact.is_some() && cold.create_series.is_some());
+        assert_eq!(cold.alters.len(), 2, "{:?}", cold.alters);
+        assert!(cold.alters[0].starts_with("ALTER TABLE `f` ADD COLUMN IF NOT EXISTS `v`"));
+        assert!(cold.alters[1].starts_with("ALTER TABLE `s` ADD COLUMN IF NOT EXISTS `host`"));
+
+        let known = |cols: &[(&str, ColumnKind)]| TableSchema {
+            columns: cols.iter().map(|(n, k)| (n.to_string(), *k)).collect(),
+            materialized: true,
+            ..TableSchema::default()
+        };
+        let warm = plan_ddl(
+            "`f`",
+            "`s`",
+            &known(&[("v", ColumnKind::Field(0))]),
+            &known(&[("host", ColumnKind::TagString)]),
+            &fields,
+            &tags,
+        );
+        assert!(warm.create_fact.is_none() && warm.create_series.is_none());
+        assert!(warm.alters.is_empty(), "{:?}", warm.alters);
     }
 }
