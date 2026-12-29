@@ -451,9 +451,6 @@ pub async fn export_region_points_from_chdb(
         rows: 0,
         next: None,
     };
-    use crate::domain::chdb_naming::{
-        FIELD_SEQS, field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
-    };
 
     // No metadata here means no rows here: a node registers a measurement
     // before any of its points reach the WAL. That is nothing to copy, not an
@@ -487,6 +484,75 @@ pub async fn export_region_points_from_chdb(
     }
 
     let mapping = ColumnMapping::from_measurement_meta(&meta);
+    let sql = export_sql(key, &mapping, region, after, max_points);
+
+    let raw = query.execute_sql(&sql).await?;
+    if raw.trim().is_empty() {
+        return Ok(empty);
+    }
+
+    // A point's rows are kept back until the next point's start, so the
+    // chunk can stop between points: a merged row is a point per field
+    // version, and a chunk of `max_points` rows could otherwise carry more
+    // points than the destination takes in one request.
+    let mut chunk = ChunkBuilder::new(max_points);
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+            HyperbytedbError::Internal(format!("transfer export JSON parse: {e}").into())
+        })?;
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+
+        // The series dictionary entry must exist, or every tag on this row is a
+        // LEFT JOIN default rather than data. Both ways of carrying that
+        // forward corrupt: emitting `host=` produces invalid line protocol and
+        // the destination rejects the whole payload with 500, while dropping
+        // the tag changes the point's series_id, so `apply_transfer_push`
+        // recomputes it, finds it outside [start, end) and discards the row.
+        // Fail the chunk instead -- the disposition for a 500 is Retryable, so
+        // the movement is retried rather than silently losing rows.
+        let fact_sid = joined_series_id(obj, &mapping, key)?;
+        let timestamp = point_timestamp(obj, &key.measurement)?;
+        if !chunk.start_row(ExportCursor {
+            series_id: fact_sid,
+            time_nanos: timestamp,
+        }) {
+            break;
+        }
+
+        for (version, point) in points_of_row(obj, &mapping, &meta, &key.measurement, timestamp) {
+            chunk.push(version, point);
+        }
+    }
+
+    let (points, rows, next) = chunk.finish();
+    let count = points.len();
+    let body = encode_versioned_body(points)?;
+    Ok(ExportChunk {
+        body,
+        points: count,
+        rows,
+        next,
+    })
+}
+
+/// The query for one export chunk: up to `max_points` fact rows of
+/// `region` after `after`, in sort order, with their series' tags.
+fn export_sql(
+    key: &MeasurementKey,
+    mapping: &ColumnMapping,
+    region: &ShardRegion,
+    after: Option<ExportCursor>,
+    max_points: usize,
+) -> String {
+    use crate::domain::chdb_naming::{
+        FIELD_SEQS, field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
+    };
     let fact = quoted_table_name(&key.db, &key.rp, &key.measurement);
     let series = quoted_series_table_name(&key.db, &key.rp, &key.measurement);
 
@@ -552,7 +618,7 @@ pub async fn export_region_points_from_chdb(
     // order and stops after one chunk. Adding `ingest_seq` made it sort
     // every remaining row of the region for each chunk: 3.7 s a chunk on a
     // 280M-row region on n3 (0.13 s now), and copies ran at 0.3-0.5 MB/s.
-    let sql = format!(
+    format!(
         "SELECT {} FROM (SELECT {} FROM {fact} WHERE {fact_range} \
          ORDER BY `series_id`, `time` LIMIT {max_points} WITH TIES) AS f \
          ANY LEFT JOIN (SELECT {} FROM {series} WHERE {range}) AS s \
@@ -562,121 +628,94 @@ pub async fn export_region_points_from_chdb(
         select_cols.join(", "),
         fact_cols.join(", "),
         series_cols.join(", "),
-    );
+    )
+}
 
-    let raw = query.execute_sql(&sql).await?;
-    if raw.trim().is_empty() {
-        return Ok(empty);
+/// A row's `series_id`, once its series row was found by the join.
+fn joined_series_id(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    mapping: &ColumnMapping,
+    key: &MeasurementKey,
+) -> Result<u64, HyperbytedbError> {
+    let fact_sid = obj
+        .get("series_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let joined_sid = obj
+        .get("__joined_series_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    if !mapping.tag_keys.is_empty() && joined_sid != fact_sid {
+        counter!("hyperbytedb_shard_transfer_missing_series_total").increment(1);
+        return Err(HyperbytedbError::Internal(
+            format!(
+                "transfer export: no series row for series_id {fact_sid} in \
+                 {}.{}.{}; tags would be empty defaults",
+                key.db, key.rp, key.measurement
+            )
+            .into(),
+        ));
+    }
+    Ok(fact_sid)
+}
+
+/// A row's points: one per write its fields came from (a merged row holds
+/// fields of several), at that write's version, so the destination merges
+/// them as this node did.
+fn points_of_row(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    mapping: &ColumnMapping,
+    meta: &crate::ports::metadata::MeasurementMeta,
+    measurement: &str,
+    timestamp: i64,
+) -> Vec<(u64, Point)> {
+    use crate::domain::chdb_naming::{FIELD_SEQS, field_column_name};
+    let mut tags = BTreeMap::new();
+    for tag in &mapping.tag_keys {
+        let phys = mapping.physical_tag_column_name(tag);
+        if let Some(serde_json::Value::String(v)) = obj.get(&phys)
+            && !v.is_empty()
+        {
+            // An empty value is a tag this series does not carry. Line
+            // protocol has no representation for `host=`, so it must be
+            // omitted, not emitted empty.
+            tags.insert(tag.clone(), v.clone());
+        }
     }
 
-    // A point's rows are kept back until the next point's start, so the
-    // chunk can stop between points: a merged row is a point per field
-    // version, and a chunk of `max_points` rows could otherwise carry more
-    // points than the destination takes in one request.
-    let mut chunk = ChunkBuilder::new(max_points);
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let version = obj.get("ingest_seq").and_then(json_u64).unwrap_or(0);
+    // A merged row holds fields from several writes: send one point per
+    // write, at its version, so the destination merges them as this
+    // node did.
+    let field_seqs = obj.get(FIELD_SEQS).and_then(serde_json::Value::as_object);
+    let mut by_version: BTreeMap<u64, BTreeMap<String, FieldValue>> = BTreeMap::new();
+    for field in &mapping.field_names {
+        let phys = field_column_name(field);
+        if let Some(val) = obj.get(&phys)
+            && let Some(fv) = json_field_to_value(val, meta.field_types.get(field).copied())
+        {
+            let v = field_seqs
+                .and_then(|m| m.get(&phys))
+                .and_then(json_u64)
+                .unwrap_or(version);
+            by_version.entry(v).or_default().insert(field.clone(), fv);
         }
-        let row: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-            HyperbytedbError::Internal(format!("transfer export JSON parse: {e}").into())
-        })?;
-        let Some(obj) = row.as_object() else {
-            continue;
-        };
-
-        // The series dictionary entry must exist, or every tag on this row is a
-        // LEFT JOIN default rather than data. Both ways of carrying that
-        // forward corrupt: emitting `host=` produces invalid line protocol and
-        // the destination rejects the whole payload with 500, while dropping
-        // the tag changes the point's series_id, so `apply_transfer_push`
-        // recomputes it, finds it outside [start, end) and discards the row.
-        // Fail the chunk instead -- the disposition for a 500 is Retryable, so
-        // the movement is retried rather than silently losing rows.
-        let fact_sid = obj
-            .get("series_id")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or_default();
-        let joined_sid = obj
-            .get("__joined_series_id")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or_default();
-        if !mapping.tag_keys.is_empty() && joined_sid != fact_sid {
-            counter!("hyperbytedb_shard_transfer_missing_series_total").increment(1);
-            return Err(HyperbytedbError::Internal(
-                format!(
-                    "transfer export: no series row for series_id {fact_sid} in \
-                     {}.{}.{}; tags would be empty defaults",
-                    key.db, key.rp, key.measurement
-                )
-                .into(),
-            ));
-        }
-
-        let timestamp = point_timestamp(obj, &key.measurement)?;
-        if !chunk.start_row(ExportCursor {
-            series_id: fact_sid,
-            time_nanos: timestamp,
-        }) {
-            break;
-        }
-
-        let mut tags = BTreeMap::new();
-        for tag in &mapping.tag_keys {
-            let phys = mapping.physical_tag_column_name(tag);
-            if let Some(serde_json::Value::String(v)) = obj.get(&phys)
-                && !v.is_empty()
-            {
-                // An empty value is a tag this series does not carry. Line
-                // protocol has no representation for `host=`, so it must be
-                // omitted, not emitted empty.
-                tags.insert(tag.clone(), v.clone());
-            }
-        }
-
-        let version = obj.get("ingest_seq").and_then(json_u64).unwrap_or(0);
-        // A merged row holds fields from several writes: send one point per
-        // write, at its version, so the destination merges them as this
-        // node did.
-        let field_seqs = obj.get(FIELD_SEQS).and_then(serde_json::Value::as_object);
-        let mut by_version: BTreeMap<u64, BTreeMap<String, FieldValue>> = BTreeMap::new();
-        for field in &mapping.field_names {
-            let phys = field_column_name(field);
-            if let Some(val) = obj.get(&phys)
-                && let Some(fv) = json_field_to_value(val, meta.field_types.get(field).copied())
-            {
-                let v = field_seqs
-                    .and_then(|m| m.get(&phys))
-                    .and_then(json_u64)
-                    .unwrap_or(version);
-                by_version.entry(v).or_default().insert(field.clone(), fv);
-            }
-        }
-
-        for (version, fields) in by_version {
-            chunk.push(
+    }
+    by_version
+        .into_iter()
+        .map(|(version, fields)| {
+            (
                 version,
                 Point {
-                    measurement: key.measurement.clone(),
+                    measurement: measurement.to_string(),
                     tags: tags.clone(),
                     fields,
                     timestamp,
                     series_id_cache: Default::default(),
                 },
-            );
-        }
-    }
-
-    let (points, rows, next) = chunk.finish();
-    let count = points.len();
-    let body = encode_versioned_body(points)?;
-    Ok(ExportChunk {
-        body,
-        points: count,
-        rows,
-        next,
-    })
+            )
+        })
+        .collect()
 }
 
 /// The points of an export chunk, a whole point (every row of one series and
