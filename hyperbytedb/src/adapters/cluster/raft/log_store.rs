@@ -164,6 +164,26 @@ pub struct RaftStore {
 }
 
 impl RaftStore {
+    /// Another handle on the same store: the log reader and snapshot
+    /// builder openraft asks for.
+    fn share(&self) -> Self {
+        RaftStore {
+            db: self.db.clone(),
+            vote: self.vote,
+            last_purged_log_id: self.last_purged_log_id,
+            sm: self.sm.clone(),
+            shared_membership: self.shared_membership.clone(),
+            metadata: self.metadata.clone(),
+            mv_service: self.mv_service.clone(),
+            points_sink: self.points_sink.clone(),
+            wal: self.wal.clone(),
+            shard_map: self.shard_map.clone(),
+            shard_location_cache: self.shard_location_cache.clone(),
+            runtime_settings: self.runtime_settings.clone(),
+            dropped: self.dropped.clone(),
+        }
+    }
+
     /// Open (or create) the RocksDB-backed Raft store, recovering any
     /// previously persisted state.
     pub fn open<P: AsRef<Path>>(
@@ -588,21 +608,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
-        RaftStore {
-            db: self.db.clone(),
-            vote: self.vote,
-            last_purged_log_id: self.last_purged_log_id,
-            sm: self.sm.clone(),
-            shared_membership: self.shared_membership.clone(),
-            metadata: self.metadata.clone(),
-            mv_service: self.mv_service.clone(),
-            points_sink: self.points_sink.clone(),
-            wal: self.wal.clone(),
-            shard_map: self.shard_map.clone(),
-            shard_location_cache: self.shard_location_cache.clone(),
-            runtime_settings: self.runtime_settings.clone(),
-            dropped: self.dropped.clone(),
-        }
+        self.share()
     }
 
     async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
@@ -796,21 +802,7 @@ impl RaftStorage<TypeConfig> for RaftStore {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        RaftStore {
-            db: self.db.clone(),
-            vote: self.vote,
-            last_purged_log_id: self.last_purged_log_id,
-            sm: self.sm.clone(),
-            shared_membership: self.shared_membership.clone(),
-            metadata: self.metadata.clone(),
-            mv_service: self.mv_service.clone(),
-            points_sink: self.points_sink.clone(),
-            wal: self.wal.clone(),
-            shard_map: self.shard_map.clone(),
-            shard_location_cache: self.shard_location_cache.clone(),
-            runtime_settings: self.runtime_settings.clone(),
-            dropped: self.dropped.clone(),
-        }
+        self.share()
     }
 
     async fn begin_receiving_snapshot(
