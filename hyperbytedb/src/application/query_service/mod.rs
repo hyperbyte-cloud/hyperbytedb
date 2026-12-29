@@ -1704,8 +1704,13 @@ async fn execute_sharded_measurement_query(
         None => (Some(inferred_mapping_from_select(stmt)), true),
     };
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
-    let (effective_stmt, resolved_group_by_tags) =
-        select_with_expanded_group_by(stmt, &tag_keys, column_mapping.as_ref());
+    // An inferred mapping's fields are the query's identifiers and a
+    // placeholder, not the measurement's: `mean(*)` must not expand to them.
+    let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(
+        stmt,
+        &tag_keys,
+        column_mapping.as_ref().filter(|_| !mapping_inferred),
+    );
     let tombstones = svc.metadata.list_tombstones(db, rp, measurement).await?;
     let table = quoted_table_name(db, rp, measurement);
     let series_table = quoted_series_table_name(db, rp, measurement);
