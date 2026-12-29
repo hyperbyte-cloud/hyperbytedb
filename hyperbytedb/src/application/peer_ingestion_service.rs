@@ -214,19 +214,9 @@ impl PeerIngestionService {
             }
         }
 
-        // Reject direct writes to materialized view destinations before any
-        // WAL append — same guard as the non-sharded path. This was
-        // previously skipped on the sharded path, allowing writes that the
-        // flush pipeline cannot serve (stuck-flush liveness gaps).
-        for meas in &measurements {
-            if let Some(meta) = self.metadata.get_measurement(db, rp, meas).await?
-                && meta.refuses_raw_writes(rp)
-            {
-                return Err(HyperbytedbError::WriteToMaterializedDestination(
-                    meas.clone(),
-                ));
-            }
-        }
+        // Same guard as the non-sharded path, before any WAL append.
+        self.refuse_materialized_destinations(db, rp, measurements.iter())
+            .await?;
 
         // What this node has applied as it accepts the write: a forward held
         // for later must not outlive a DROP MEASUREMENT applied after it.
@@ -326,51 +316,7 @@ impl PeerIngestionService {
             applied_index,
         )
         .await;
-        let forward_results: Vec<Result<(), HyperbytedbError>> =
-            forward_results.into_iter().map(|(_, r)| r).collect();
-        let mut forward_failures = 0usize;
-        let mut first_forward_error: Option<HyperbytedbError> = None;
-        // Points a primary refused (a type conflict it knows, a cardinality
-        // limit): the client is told a partial write, not a failure to retry.
-        let mut refused_points = 0usize;
-        let mut all_refused = true;
-        // Every failure was a primary shedding load: the client should back
-        // off and retry, not treat the batch as lost.
-        let mut all_capacity = true;
-        for result in forward_results {
-            if let Err(e) = result {
-                forward_failures += 1;
-                all_capacity &= matches!(e, HyperbytedbError::ClusterUnavailable(_));
-                match &e {
-                    HyperbytedbError::PartialWrite { dropped, .. } => refused_points += dropped,
-                    _ => all_refused = false,
-                }
-                // Classify before deciding anything about retries. A forward
-                // targets the region's primary only (`RegionTargetRole::Write`
-                // resolves to it alone), so the interesting question is whether
-                // these are "primary momentarily unreachable mid-failover" —
-                // which a bounded retry would recover — or rejections, which it
-                // would not. Guessing would just amplify load during exactly
-                // the window convergence is busiest.
-                let reason = match &e {
-                    HyperbytedbError::PeerUnreachable(_) => "peer_unreachable",
-                    HyperbytedbError::StaleShardEpoch { .. } => "stale_epoch",
-                    HyperbytedbError::TransferRejected { .. } => "rejected",
-                    HyperbytedbError::ShardMap(_) => "shard_map",
-                    HyperbytedbError::ClusterUnavailable(_) => "capacity",
-                    HyperbytedbError::PartialWrite { .. } => "refused",
-                    _ => "other",
-                };
-                counter!(
-                    "hyperbytedb_shard_forward_failed_total",
-                    "reason" => reason
-                )
-                .increment(1);
-                if first_forward_error.is_none() {
-                    first_forward_error = Some(e);
-                }
-            }
-        }
+        let failures = ForwardFailures::count(forward_results.into_iter().map(|(_, r)| r));
 
         local_result?;
 
@@ -379,32 +325,7 @@ impl PeerIngestionService {
         // not land, and the caller has to know that. Naming the counts is what
         // lets a reader tell a partial write from a total one — the split-write
         // suite could not, and read the difference as duplication.
-        if let Some(err) = first_forward_error {
-            counter!("hyperbytedb_shard_ingest_partial_total").increment(1);
-            if all_refused && let HyperbytedbError::PartialWrite { reason, .. } = err {
-                return Err(HyperbytedbError::PartialWrite {
-                    reason,
-                    dropped: refused_points,
-                });
-            }
-            // A capacity-only failure makes the client resend the whole
-            // batch, including every region that did land.
-            if all_capacity {
-                counter!("hyperbytedb_shard_ingest_capacity_retry_total").increment(1);
-                counter!("hyperbytedb_shard_ingest_capacity_retry_regions_landed_total")
-                    .increment((forward_region_count - forward_failures) as u64);
-            }
-            metrics::counter!("hyperbytedb_shard_ingest_forward_region_failures_total")
-                .increment(forward_failures as u64);
-            return Err(partial_write_error(
-                forward_failures,
-                forward_region_count,
-                all_capacity,
-                &err,
-            ));
-        }
-
-        Ok(())
+        failures.into_result(forward_region_count)
     }
 
     /// Queue the regions this write forwards to other primaries, when async
@@ -1191,6 +1112,93 @@ fn record_wal_append(db: &str, point_count: u64, since: std::time::Instant) {
     histogram!("hyperbytedb_ingest_wal_append_seconds").record(since.elapsed().as_secs_f64());
     counter!("hyperbytedb_ingestion_points_total", "db" => db.to_string()).increment(point_count);
     counter!("hyperbytedb_wal_appends_total").increment(1);
+}
+
+/// How a sharded write's forwards failed, if any did.
+struct ForwardFailures {
+    failures: usize,
+    first: Option<HyperbytedbError>,
+    /// Points a primary refused (a type conflict it knows, a cardinality
+    /// limit): the client is told a partial write, not a failure to retry.
+    refused_points: usize,
+    all_refused: bool,
+    /// Every failure was a primary shedding load: the client should back
+    /// off and retry, not treat the batch as lost.
+    all_capacity: bool,
+}
+
+impl ForwardFailures {
+    /// Count and classify each failed forward (`hyperbytedb_shard_forward_failed_total`).
+    fn count(results: impl Iterator<Item = Result<(), HyperbytedbError>>) -> Self {
+        let mut out = Self {
+            failures: 0,
+            first: None,
+            refused_points: 0,
+            all_refused: true,
+            all_capacity: true,
+        };
+        for e in results.filter_map(Result::err) {
+            out.failures += 1;
+            out.all_capacity &= matches!(e, HyperbytedbError::ClusterUnavailable(_));
+            match &e {
+                HyperbytedbError::PartialWrite { dropped, .. } => out.refused_points += dropped,
+                _ => out.all_refused = false,
+            }
+            // Classify before deciding anything about retries. A forward
+            // targets the region's primary only (`RegionTargetRole::Write`
+            // resolves to it alone), so the interesting question is whether
+            // these are "primary momentarily unreachable mid-failover" —
+            // which a bounded retry would recover — or rejections, which it
+            // would not. Guessing would just amplify load during exactly
+            // the window convergence is busiest.
+            let reason = match &e {
+                HyperbytedbError::PeerUnreachable(_) => "peer_unreachable",
+                HyperbytedbError::StaleShardEpoch { .. } => "stale_epoch",
+                HyperbytedbError::TransferRejected { .. } => "rejected",
+                HyperbytedbError::ShardMap(_) => "shard_map",
+                HyperbytedbError::ClusterUnavailable(_) => "capacity",
+                HyperbytedbError::PartialWrite { .. } => "refused",
+                _ => "other",
+            };
+            counter!("hyperbytedb_shard_forward_failed_total", "reason" => reason).increment(1);
+            if out.first.is_none() {
+                out.first = Some(e);
+            }
+        }
+        out
+    }
+
+    /// The write's result: `Ok` when every forward landed, else the
+    /// partial write the client is told about.
+    fn into_result(self, forward_region_count: usize) -> Result<(), HyperbytedbError> {
+        let Some(err) = self.first else {
+            return Ok(());
+        };
+        counter!("hyperbytedb_shard_ingest_partial_total").increment(1);
+        if self.all_refused
+            && let HyperbytedbError::PartialWrite { reason, .. } = err
+        {
+            return Err(HyperbytedbError::PartialWrite {
+                reason,
+                dropped: self.refused_points,
+            });
+        }
+        // A capacity-only failure makes the client resend the whole
+        // batch, including every region that did land.
+        if self.all_capacity {
+            counter!("hyperbytedb_shard_ingest_capacity_retry_total").increment(1);
+            counter!("hyperbytedb_shard_ingest_capacity_retry_regions_landed_total")
+                .increment((forward_region_count - self.failures) as u64);
+        }
+        metrics::counter!("hyperbytedb_shard_ingest_forward_region_failures_total")
+            .increment(self.failures as u64);
+        Err(partial_write_error(
+            self.failures,
+            forward_region_count,
+            self.all_capacity,
+            &err,
+        ))
+    }
 }
 
 /// A write's result with the points dropped before it was sent added: a
