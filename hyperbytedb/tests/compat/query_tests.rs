@@ -1712,6 +1712,11 @@ async fn fact_tables_made_before_field_versions_get_the_column() {
         )
         .await
         .unwrap();
+    // A view over it shows the old type too, and is left alone.
+    query
+        .execute_sql("CREATE VIEW `older_view` AS SELECT * FROM `older_fact`")
+        .await
+        .unwrap();
     assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 1);
     let types = query
         .execute_sql(

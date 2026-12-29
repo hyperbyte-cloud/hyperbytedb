@@ -125,13 +125,17 @@ pub async fn reload_persisted_tables(session: &SharedSession) -> Result<usize, H
 /// Fact tables are the `MergeTree`-family tables with `series_id` and
 /// `ingest_seq` columns: a view can have those columns too, and altering
 /// one fails.
+/// This database's `MergeTree`-family tables: views can show the same
+/// columns, and altering a view fails.
+const MERGE_TREE_TABLES: &str = "SELECT name FROM system.tables WHERE database = currentDatabase() \
+     AND engine LIKE '%MergeTree'";
+
 pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, HyperbytedbError> {
     let raw = query_tab_separated(
         session,
         &format!(
             "SELECT table FROM system.columns WHERE database = currentDatabase() \
-             AND table IN (SELECT name FROM system.tables WHERE database = currentDatabase() \
-             AND engine LIKE '%MergeTree') \
+             AND table IN ({MERGE_TREE_TABLES}) \
              GROUP BY table HAVING has(groupArray(name), 'series_id') \
              AND has(groupArray(name), 'ingest_seq') AND NOT has(groupArray(name), '{FIELD_SEQS}') \
              ORDER BY table"
@@ -158,6 +162,7 @@ pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, Hy
         session,
         &format!(
             "SELECT table FROM system.columns WHERE database = currentDatabase() \
+             AND table IN ({MERGE_TREE_TABLES}) \
              AND name = '{FIELD_SEQS}' AND type != '{FIELD_SEQS_TYPE}' ORDER BY table"
         ),
     )
