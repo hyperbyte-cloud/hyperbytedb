@@ -692,7 +692,8 @@ impl QueryService for QueryServiceImpl {
 
         // Fail the whole HTTP response on timeout; mutating statements executed before
         // expiry remain committed (Influx-style best-effort batch semantics).
-        self.with_query_timeout(fut).await
+        // Boxed: the statement futures are over clippy's 16 KB limit.
+        Box::pin(self.with_query_timeout(fut)).await
     }
 
     async fn execute_continuous_query(
@@ -1202,9 +1203,12 @@ async fn execute_select_from_source(
                         latest: None,
                     });
             let sub_tag_keys = tag_keys_from_mapping(sub_effective_mapping.as_ref());
-            let (sub_stmt_expanded, _) = select_with_expanded_group_by(sub_stmt, &sub_tag_keys);
+            let sub_fields = wildcard_fields(sub_mapping.as_ref(), &sub_table_cols.fact);
+            let (sub_stmt_expanded, _) =
+                select_with_expanded_group_by(sub_stmt, &sub_tag_keys, sub_fields.as_deref());
+            let outer_fields = subquery_output_fields(&sub_stmt_expanded, sub_fields.as_deref());
             let (select_stmt_expanded, resolved_group_by_tags) =
-                select_with_expanded_group_by(select_stmt, &sub_tag_keys);
+                select_with_expanded_group_by(select_stmt, &sub_tag_keys, Some(&outer_fields));
 
             if svc.shard_routing.is_some() {
                 // Times in nanoseconds, so the outer query gets a real `time`
@@ -1699,11 +1703,18 @@ async fn execute_sharded_measurement_query(
         None => (Some(inferred_mapping_from_select(stmt)), true),
     };
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
-    let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(stmt, &tag_keys);
+    let table_cols = svc.table_columns(db, rp, measurement).await?;
+    // An inferred mapping's fields are the query's identifiers and a
+    // placeholder, not the measurement's: `mean(*)` must not expand to them.
+    let fields = wildcard_fields(
+        column_mapping.as_ref().filter(|_| !mapping_inferred),
+        &table_cols.fact,
+    );
+    let (effective_stmt, resolved_group_by_tags) =
+        select_with_expanded_group_by(stmt, &tag_keys, fields.as_deref());
     let tombstones = svc.metadata.list_tombstones(db, rp, measurement).await?;
     let table = quoted_table_name(db, rp, measurement);
     let series_table = quoted_series_table_name(db, rp, measurement);
-    let table_cols = svc.table_columns(db, rp, measurement).await?;
     let effective_mapping = reconcile_column_mapping_with(column_mapping, &table_cols.fact);
     let missing_local_schema = table_cols.fact.is_empty() && table_cols.series.is_empty();
     let series_tag_columns: Vec<String> = if table_cols.series.is_empty() {
@@ -1992,7 +2003,10 @@ async fn execute_local_measurement_query(
 ) -> Result<Vec<SeriesResult>, HyperbytedbError> {
     let column_mapping = svc.column_mapping_for(db, rp, measurement).await?;
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
-    let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(stmt, &tag_keys);
+    let table_cols = svc.table_columns(db, rp, measurement).await?;
+    let fields = wildcard_fields(column_mapping.as_ref(), &table_cols.fact);
+    let (effective_stmt, resolved_group_by_tags) =
+        select_with_expanded_group_by(stmt, &tag_keys, fields.as_deref());
 
     // Tombstone predicates (spliced into WHERE below) may reference tag columns,
     // which only exist on the series-rejoin inline view — so force the join when
@@ -2003,7 +2017,6 @@ async fn execute_local_measurement_query(
     let series_table = quoted_series_table_name(db, rp, measurement);
 
     // Reconcile the column mapping's field names with the fact table's actual columns.
-    let table_cols = svc.table_columns(db, rp, measurement).await?;
     let effective_mapping = reconcile_column_mapping_with(column_mapping, &table_cols.fact);
 
     let series_tag_columns: Vec<String> = table_cols.series.iter().cloned().collect();
@@ -2327,15 +2340,64 @@ fn tag_keys_from_mapping(
     keys
 }
 
+/// The fields `mean(*)` expands to: the measurement's fields with their
+/// types, less any its fact table no longer has (as `SELECT *` reads it).
+/// `fact_cols` empty (no local table) keeps them all.
+fn wildcard_fields(
+    mapping: Option<&ColumnMapping>,
+    fact_cols: &[String],
+) -> Option<Vec<(String, Option<u8>)>> {
+    let m = mapping?;
+    Some(
+        m.field_names
+            .iter()
+            .filter(|f| {
+                fact_cols.is_empty()
+                    || fact_cols.contains(&crate::domain::chdb_naming::field_column_name(f))
+            })
+            .map(|f| (f.clone(), m.field_types.get(f).copied()))
+            .collect(),
+    )
+}
+
+/// The columns a subquery gives its outer query, for `mean(*)` there: each
+/// named output, and for its `*` the fields it read.
+fn subquery_output_fields(
+    inner: &SelectStatement,
+    inner_fields: Option<&[(String, Option<u8>)]>,
+) -> Vec<(String, Option<u8>)> {
+    let mut out = Vec::new();
+    for f in to_clickhouse::with_output_names(inner).fields {
+        match (&f.alias, &f.expr) {
+            (Some(a), _) => out.push((a.clone(), None)),
+            (None, Expr::Identifier(n) | Expr::FieldRef { name: n, .. }) => {
+                out.push((n.clone(), None));
+            }
+            (None, Expr::Star | Expr::Wildcard) => {
+                out.extend(inner_fields.unwrap_or_default().iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `stmt` with `GROUP BY *` spelled out as `tag_keys` and wildcard
+/// aggregates (`mean(*)`) as one call per field of `fields`
+/// ([`SelectStatement::expand_field_wildcards`]), and the tags it groups by.
 fn select_with_expanded_group_by(
     stmt: &crate::timeseriesql::ast::SelectStatement,
     tag_keys: &[String],
+    fields: Option<&[(String, Option<u8>)]>,
 ) -> (crate::timeseriesql::ast::SelectStatement, Vec<String>) {
-    let Some(ref gb) = stmt.group_by else {
-        return (stmt.clone(), Vec::new());
+    let mut effective = match fields {
+        Some(fields) => stmt.expand_field_wildcards(fields),
+        None => stmt.clone(),
+    };
+    let Some(gb) = effective.group_by.take() else {
+        return (effective, Vec::new());
     };
     let (expanded_gb, resolved_tags) = gb.expand_all_tags(tag_keys);
-    let mut effective = stmt.clone();
     effective.group_by = Some(expanded_gb);
     (effective, resolved_tags)
 }

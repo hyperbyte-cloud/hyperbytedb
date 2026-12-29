@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Aggregates over several fields.** `mean(*)`, `last(*)`, `count(*)` and
+  regex forms like `max(/usage_/)` give one column per field, named as
+  InfluxDB names them (`mean_usage_user`). `last(*)` and `max(*)` failed
+  before, and `count(*)` returned a single count.
+
+### Fixed
+
+- **Deduplicating reads were about 40x slower** with the per-field versions
+  column: its map keys are now `String` (converted at startup).
+- **Reads after a restart** deduplicated every range where parts overlap
+  until the next write; they now use the stored overwrite log.
+
 ## [1.0.0] - 2026-12-29
 
 ### Upgrade notes

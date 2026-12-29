@@ -195,6 +195,10 @@ SELECT <field_expression>[, ...] FROM <measurement>
 **Field expressions:**
 - Column references: `"usage_idle"`, `*`
 - Aggregate functions: `mean("value")`, `count(*)`, etc.
+- Aggregates over several fields: `mean(*)` or `mean(/usage_/)` give one
+  column per matching field, named `mean_<field>` (`<alias>_<field>` with
+  `AS <alias>`). Numeric functions skip string and boolean fields; `count`,
+  `first`, `last`, `distinct` and `mode` take every field.
 - Transform functions: `derivative(mean("value"), 1s)`, etc.
 - Arithmetic: `mean("a") * 100 + mean("b")`
 - Aliases: `mean("value") AS avg_value`
