@@ -9,12 +9,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use metrics::histogram;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use crate::adapters::wal::rocksdb_wal::RocksDbWal;
 use crate::domain::prepared_wal::PreparedWalSlot;
 use crate::error::HyperbytedbError;
 use crate::ports::wal::{WalAppendBundle, WalEntry, WalFormat, WalPort};
+
+/// Where one request's result goes, and when it was queued.
+type Responder = (
+    Instant,
+    oneshot::Sender<Result<(u64, BatchTiming), HyperbytedbError>>,
+);
 
 struct BatchRequest {
     bundle: WalAppendBundle,
@@ -58,13 +63,8 @@ impl BatchingWal {
             );
         }
         let (tx, rx) = mpsc::channel(channel_depth.max(1));
-        let wal = inner.clone();
         let writer_alive = Arc::new(AtomicBool::new(true));
-        let writer = tokio::spawn(async move {
-            Self::writer_loop(rx, wal, max_batch).await;
-        });
-        let alive = writer_alive.clone();
-        tokio::spawn(Self::supervise_writer(writer, alive));
+        Self::spawn_writer(rx, inner.clone(), max_batch, writer_alive.clone());
 
         Arc::new(Self {
             sender: tx,
@@ -75,106 +75,173 @@ impl BatchingWal {
         })
     }
 
-    /// Shared flag flipped to `false` when the background writer task exits.
+    /// Shared flag flipped to `false` when the background writer exits.
     pub fn writer_alive(&self) -> Arc<AtomicBool> {
         self.writer_alive.clone()
     }
 
-    async fn supervise_writer(handle: JoinHandle<()>, writer_alive: Arc<AtomicBool>) {
-        if handle.await.is_err() {
-            tracing::error!("WAL batcher writer task panicked");
+    /// The writer on a thread of its own. As a runtime task it waited for a
+    /// worker twice per batch (the `spawn_blocking` hop for the write, then
+    /// the poll that resumed it), behind requests parsing for tens of ms
+    /// without yielding: under TSBS load a 2.6 ms write took 32 ms, and the
+    /// writer was busy 29 s of every 30.
+    #[cfg(not(madsim))]
+    fn spawn_writer(
+        mut rx: mpsc::Receiver<BatchRequest>,
+        wal: Arc<RocksDbWal>,
+        max_batch: usize,
+        writer_alive: Arc<AtomicBool>,
+    ) {
+        let alive = writer_alive.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hb-wal-writer".into())
+            .spawn(move || {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut batch = Vec::with_capacity(max_batch);
+                    while let Some(first) = rx.blocking_recv() {
+                        let t_coalesce_end = Self::gather(&mut rx, &mut batch, first, max_batch);
+                        let (bundles, pre_encoded, responses) = Self::split(&mut batch);
+                        // A panic in one write fails that batch only, as it
+                        // did when the write ran on the blocking pool.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            wal.append_bundle_batch_sync_encoded(bundles, pre_encoded)
+                        }));
+                        let result = match result {
+                            Ok(r) => r.map_err(|e| e.to_string()),
+                            Err(_) => {
+                                tracing::error!("WAL batch write panicked; failing that batch");
+                                Err("WAL batch write panicked".to_string())
+                            }
+                        };
+                        Self::respond(responses, result, t_coalesce_end);
+                    }
+                }));
+                Self::writer_exited(run.is_err(), &alive);
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "could not start the WAL batcher writer thread");
+            writer_alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Under the simulation the writer stays a runtime task: an OS thread
+    /// would run outside the simulated scheduler.
+    #[cfg(madsim)]
+    fn spawn_writer(
+        mut rx: mpsc::Receiver<BatchRequest>,
+        wal: Arc<RocksDbWal>,
+        max_batch: usize,
+        writer_alive: Arc<AtomicBool>,
+    ) {
+        let writer = tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(max_batch);
+            while let Some(first) = rx.recv().await {
+                let t_coalesce_end = Self::gather(&mut rx, &mut batch, first, max_batch);
+                let (bundles, pre_encoded, responses) = Self::split(&mut batch);
+                let wal = wal.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    wal.append_bundle_batch_sync_encoded(bundles, pre_encoded)
+                })
+                .await;
+                let result = match result {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("WAL batcher write join error: {e}")),
+                };
+                Self::respond(responses, result, t_coalesce_end);
+            }
+        });
+        tokio::spawn(async move {
+            let panicked = writer.await.is_err();
+            Self::writer_exited(panicked, &writer_alive);
+        });
+    }
+
+    fn writer_exited(panicked: bool, writer_alive: &AtomicBool) {
+        if panicked {
+            tracing::error!("WAL batcher writer panicked");
         } else {
             tracing::error!(
-                "WAL batcher writer task exited; WAL appends will fail until process restart"
+                "WAL batcher writer exited; WAL appends will fail until process restart"
             );
         }
         writer_alive.store(false, Ordering::SeqCst);
     }
 
-    async fn writer_loop(
-        mut rx: mpsc::Receiver<BatchRequest>,
-        wal: Arc<RocksDbWal>,
+    /// `first` and whatever else is queued, up to `max_batch`, into `batch`;
+    /// returns when the batch was cut.
+    fn gather(
+        rx: &mut mpsc::Receiver<BatchRequest>,
+        batch: &mut Vec<BatchRequest>,
+        first: BatchRequest,
         max_batch: usize,
+    ) -> Instant {
+        batch.clear();
+        let t_first = Instant::now();
+        histogram!("hyperbytedb_wal_batcher_queue_wait_seconds")
+            .record(t_first.duration_since(first.enqueued_at).as_secs_f64());
+        batch.push(first);
+        while batch.len() < max_batch {
+            match rx.try_recv() {
+                Ok(req) => batch.push(req),
+                Err(_) => break,
+            }
+        }
+        let t_coalesce_end = Instant::now();
+        histogram!("hyperbytedb_wal_batcher_coalesce_seconds")
+            .record(t_coalesce_end.duration_since(t_first).as_secs_f64());
+        histogram!("hyperbytedb_wal_batcher_batch_size").record(batch.len() as f64);
+        t_coalesce_end
+    }
+
+    /// The batch's bundles, their pre-encoded values, and whom to answer.
+    #[allow(clippy::type_complexity)]
+    fn split(
+        batch: &mut Vec<BatchRequest>,
+    ) -> (Vec<WalAppendBundle>, Vec<Option<Vec<u8>>>, Vec<Responder>) {
+        let n = batch.len();
+        let mut bundles = Vec::with_capacity(n);
+        let mut pre_encoded = Vec::with_capacity(n);
+        let mut responses = Vec::with_capacity(n);
+        // `drain`, not `into_iter`: `batch` is reused across loop turns
+        // and keeps its allocation.
+        #[allow(clippy::iter_with_drain)]
+        for req in batch.drain(..) {
+            bundles.push(req.bundle);
+            pre_encoded.push(req.pre_encoded);
+            responses.push((req.enqueued_at, req.tx));
+        }
+        (bundles, pre_encoded, responses)
+    }
+
+    /// Answer every request of a batch whose write began at
+    /// `t_coalesce_end` and ended now.
+    fn respond(
+        responses: Vec<Responder>,
+        result: Result<Vec<u64>, String>,
+        t_coalesce_end: Instant,
     ) {
-        let mut batch: Vec<BatchRequest> = Vec::with_capacity(max_batch);
-
-        while let Some(first) = rx.recv().await {
-            batch.clear();
-
-            let t_first = Instant::now();
-            histogram!("hyperbytedb_wal_batcher_queue_wait_seconds")
-                .record(t_first.duration_since(first.enqueued_at).as_secs_f64());
-            batch.push(first);
-
-            while batch.len() < max_batch {
-                match rx.try_recv() {
-                    Ok(req) => batch.push(req),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+        let now = Instant::now();
+        let write_elapsed = now.duration_since(t_coalesce_end);
+        histogram!("hyperbytedb_wal_batcher_write_seconds").record(write_elapsed.as_secs_f64());
+        let batch_len = responses.len();
+        match result {
+            Ok(seqs) => {
+                for ((enqueued_at, tx), seq) in responses.into_iter().zip(seqs) {
+                    histogram!("hyperbytedb_wal_batcher_response_seconds")
+                        .record(now.duration_since(enqueued_at).as_secs_f64());
+                    let timing = BatchTiming {
+                        queued: t_coalesce_end.saturating_duration_since(enqueued_at),
+                        write: write_elapsed,
+                        batch_len,
+                    };
+                    let _ = tx.send(Ok((seq, timing)));
                 }
             }
-
-            let t_coalesce_end = Instant::now();
-            let coalesce_elapsed = t_coalesce_end.duration_since(t_first);
-            histogram!("hyperbytedb_wal_batcher_coalesce_seconds")
-                .record(coalesce_elapsed.as_secs_f64());
-            histogram!("hyperbytedb_wal_batcher_batch_size").record(batch.len() as f64);
-
-            let batch_len = batch.len();
-            let mut bundles = Vec::with_capacity(batch_len);
-            let mut pre_encoded = Vec::with_capacity(batch_len);
-            let mut responses = Vec::<(
-                Instant,
-                oneshot::Sender<Result<(u64, BatchTiming), HyperbytedbError>>,
-            )>::with_capacity(batch_len);
-            // `drain`, not `into_iter`: `batch` is reused across loop turns
-            // and keeps its allocation.
-            #[allow(clippy::iter_with_drain)]
-            for req in batch.drain(..) {
-                bundles.push(req.bundle);
-                pre_encoded.push(req.pre_encoded);
-                responses.push((req.enqueued_at, req.tx));
-            }
-
-            let wal_for_write = wal.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                wal_for_write.append_bundle_batch_sync_encoded(bundles, pre_encoded)
-            })
-            .await;
-
-            let t_write_end = Instant::now();
-            let write_elapsed = t_write_end.duration_since(t_coalesce_end);
-            histogram!("hyperbytedb_wal_batcher_write_seconds").record(write_elapsed.as_secs_f64());
-
-            let now = Instant::now();
-            match result {
-                Ok(Ok(seqs)) => {
-                    for ((enqueued_at, tx), seq) in responses.into_iter().zip(seqs) {
-                        histogram!("hyperbytedb_wal_batcher_response_seconds")
-                            .record(now.duration_since(enqueued_at).as_secs_f64());
-                        let timing = BatchTiming {
-                            queued: t_coalesce_end.saturating_duration_since(enqueued_at),
-                            write: write_elapsed,
-                            batch_len,
-                        };
-                        let _ = tx.send(Ok((seq, timing)));
-                    }
-                }
-                Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    for (enqueued_at, tx) in responses {
-                        histogram!("hyperbytedb_wal_batcher_response_seconds")
-                            .record(now.duration_since(enqueued_at).as_secs_f64());
-                        let _ = tx.send(Err(HyperbytedbError::Wal(msg.clone().into())));
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("WAL batcher write join error: {e}");
-                    for (enqueued_at, tx) in responses {
-                        histogram!("hyperbytedb_wal_batcher_response_seconds")
-                            .record(now.duration_since(enqueued_at).as_secs_f64());
-                        let _ = tx.send(Err(HyperbytedbError::Internal(msg.clone().into())));
-                    }
+            Err(msg) => {
+                for (enqueued_at, tx) in responses {
+                    histogram!("hyperbytedb_wal_batcher_response_seconds")
+                        .record(now.duration_since(enqueued_at).as_secs_f64());
+                    let _ = tx.send(Err(HyperbytedbError::Wal(msg.clone().into())));
                 }
             }
         }
