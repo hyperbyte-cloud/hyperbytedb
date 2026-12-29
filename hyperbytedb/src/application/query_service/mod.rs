@@ -1787,99 +1787,35 @@ async fn execute_sharded_measurement_query(
         Some((time_min, time_max)),
     )?;
     sql = inject_tombstone_predicates(sql, &tombstones);
-    tracing::debug!(
+    record_region_selection(
         db,
         rp,
         measurement,
-        regions_total = space.regions.len(),
-        regions_selected = selected_regions.len(),
-        "sharded query region selection"
+        space.regions.len(),
+        selected_regions.len(),
     );
-    metrics::gauge!(
-        "hyperbytedb_shard_query_regions_total",
-        "db" => db.to_string(),
-        "rp" => rp.to_string(),
-        "measurement" => measurement.to_string(),
-    )
-    .set(space.regions.len() as f64);
-    metrics::gauge!(
-        "hyperbytedb_shard_query_regions_selected",
-        "db" => db.to_string(),
-        "rp" => rp.to_string(),
-        "measurement" => measurement.to_string(),
-    )
-    .set(selected_regions.len() as f64);
-
-    let materialized_meta_ref = measurement_meta.as_ref().filter(|_| is_materialized_dest);
     stage.lap("translate");
 
-    const SHARD_QUERY_REGION_CONCURRENCY: usize = 32;
-    let resolved_tags_owned = resolved_group_by_tags.to_vec();
-    let materialized_meta_owned = materialized_meta_ref.cloned();
-    let epoch_owned = epoch.map(str::to_string);
-    let mut region_results = Vec::with_capacity(selected_regions.len());
-    if let Some(meta) = materialized_meta_owned.as_ref() {
-        let holders = {
-            let m = ctx.membership.read().await;
-            materialized_partial_holders(ctx.node_id, &m)
-        };
-        let futures: Vec<_> = holders
-            .iter()
-            .map(|(node_id, addr)| {
-                query_materialized_dest_node(
-                    svc,
-                    ctx,
-                    db,
-                    rp,
-                    measurement,
-                    *node_id,
-                    addr,
-                    &sql,
-                    t_min,
-                    t_max,
-                    epoch,
-                    &resolved_tags_owned,
-                    meta,
-                )
-            })
-            .collect();
-        region_results.extend(futures::future::try_join_all(futures).await?);
-    }
-    let selected_regions = if is_materialized_dest {
-        Vec::new()
-    } else {
-        selected_regions
+    let scatter = ScatterQuery {
+        svc,
+        ctx,
+        db,
+        rp,
+        measurement,
+        sql: &sql,
+        t_min,
+        t_max,
+        epoch,
+        tags: &resolved_group_by_tags,
     };
-    for chunk in selected_regions.chunks(SHARD_QUERY_REGION_CONCURRENCY) {
-        let chunk_futures: Vec<_> = chunk
-            .iter()
-            .map(|region| {
-                let region = region.clone();
-                let region_sql =
-                    inject_region_series_id_predicate(sql.clone(), region.start, region.end);
-                let tags = resolved_tags_owned.clone();
-                let epoch = epoch_owned.as_deref();
-                async move {
-                    query_sharded_region(
-                        svc,
-                        ctx,
-                        db,
-                        rp,
-                        measurement,
-                        &region,
-                        region_sql,
-                        t_min,
-                        t_max,
-                        epoch,
-                        &tags,
-                        is_global_aggregate,
-                    )
-                    .await
-                }
-            })
-            .collect();
-        region_results.extend(futures::future::try_join_all(chunk_futures).await?);
-    }
+    let region_results = match measurement_meta.as_ref().filter(|_| is_materialized_dest) {
+        Some(meta) => scatter.materialized_holders(meta).await?,
+        None => {
+            scatter
+                .regions(&selected_regions, is_global_aggregate)
+                .await?
+        }
+    };
     stage.lap("regions");
     let mut parts = Vec::with_capacity(region_results.len());
     for series in region_results {
@@ -1915,6 +1851,106 @@ async fn execute_sharded_measurement_query(
     };
     stage.lap("merge");
     Ok(first_statement_series(merged))
+}
+
+/// Log and record how many of the measurement's regions a query reads.
+fn record_region_selection(db: &str, rp: &str, measurement: &str, total: usize, selected: usize) {
+    tracing::debug!(
+        db,
+        rp,
+        measurement,
+        regions_total = total,
+        regions_selected = selected,
+        "sharded query region selection"
+    );
+    let labels = [
+        ("db", db.to_string()),
+        ("rp", rp.to_string()),
+        ("measurement", measurement.to_string()),
+    ];
+    metrics::gauge!("hyperbytedb_shard_query_regions_total", &labels).set(total as f64);
+    metrics::gauge!("hyperbytedb_shard_query_regions_selected", &labels).set(selected as f64);
+}
+
+/// One sharded query's SQL and bounds, sent to each region (or, for a
+/// materialized view's destination, to each node holding partials).
+struct ScatterQuery<'a> {
+    svc: &'a QueryServiceImpl,
+    ctx: &'a ShardRoutingContext,
+    db: &'a str,
+    rp: &'a str,
+    measurement: &'a str,
+    sql: &'a str,
+    t_min: i64,
+    t_max: i64,
+    epoch: Option<&'a str>,
+    tags: &'a [String],
+}
+
+impl ScatterQuery<'_> {
+    /// Each region's series, up to 32 regions at a time.
+    async fn regions(
+        &self,
+        regions: &[ShardRegion],
+        is_global_aggregate: bool,
+    ) -> Result<Vec<Vec<SeriesResult>>, HyperbytedbError> {
+        const SHARD_QUERY_REGION_CONCURRENCY: usize = 32;
+        let mut results = Vec::with_capacity(regions.len());
+        for chunk in regions.chunks(SHARD_QUERY_REGION_CONCURRENCY) {
+            let queries = chunk.iter().map(|region| {
+                let region_sql = inject_region_series_id_predicate(
+                    self.sql.to_string(),
+                    region.start,
+                    region.end,
+                );
+                query_sharded_region(
+                    self.svc,
+                    self.ctx,
+                    self.db,
+                    self.rp,
+                    self.measurement,
+                    region,
+                    region_sql,
+                    self.t_min,
+                    self.t_max,
+                    self.epoch,
+                    self.tags,
+                    is_global_aggregate,
+                )
+            });
+            results.extend(futures::future::try_join_all(queries).await?);
+        }
+        Ok(results)
+    }
+
+    /// A materialized view's destination: every node holding its partials.
+    async fn materialized_holders(
+        &self,
+        meta: &MeasurementMeta,
+    ) -> Result<Vec<Vec<SeriesResult>>, HyperbytedbError> {
+        let holders = {
+            let m = self.ctx.membership.read().await;
+            materialized_partial_holders(self.ctx.node_id, &m)
+        };
+        let queries = holders.iter().map(|(node_id, addr)| {
+            query_materialized_dest_node(
+                self.svc,
+                self.ctx,
+                self.db,
+                self.rp,
+                self.measurement,
+                *node_id,
+                addr,
+                self.sql,
+                self.t_min,
+                self.t_max,
+                self.epoch,
+                self.tags,
+                meta,
+            )
+        });
+        futures::future::try_join_all(queries).await
+    }
 }
 
 /// Reconcile the column mapping's field names with the fact table's actual
