@@ -1835,6 +1835,10 @@ async fn wildcard_aggregates_give_a_column_per_field() {
     let (cols, row) = columns_and_row("SELECT last(/^(n|s)$/) AS l FROM m").await;
     assert_eq!(cols, vec!["time", "l_n", "l_s"], "{row:?}");
     assert_eq!(row[2].as_str(), Some("v"), "{row:?}");
+    // Over a subquery: its output columns.
+    let (cols, row) = columns_and_row("SELECT max(*) FROM (SELECT n, x FROM m)").await;
+    assert_eq!(cols, vec!["time", "max_n", "max_x"], "{row:?}");
+    assert_eq!((row[1].as_f64(), row[2].as_f64()), (Some(4.0), Some(2.5)));
 }
 
 /// After a restart, reads use the overwrite log the last process left
