@@ -48,150 +48,37 @@ pub async fn handle_replicate_write(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if let Some(ref membership) = state.membership {
-        let m = membership.read().await;
-        if let Some(node) = m.get_node(state.node_id)
-            && (node.state == NodeState::Draining || node.state == NodeState::Leaving)
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": "node is draining"})),
-            );
-        }
+    if let Some(refusal) = refuse_while_draining(&state).await {
+        return refusal;
     }
-
-    let origin_node_id = headers
-        .get(HTTP_HEADER_ORIGIN_NODE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let number = |name| text(name).and_then(|s| s.parse::<u64>().ok());
+    let origin_node_id = number(HTTP_HEADER_ORIGIN_NODE).unwrap_or(0);
     if let Err(status) = validate_origin_node_id(&state, origin_node_id).await {
-        return (
-            status,
-            Json(serde_json::json!({"error": "invalid origin node id"})),
-        );
+        return json_error(status, "invalid origin node id");
     }
-
-    // B.4 — region check, deliberately narrow.
-    //
-    // Absent header means "no region scoping available": unsharded writes, and
-    // replayed hinted-handoff records, whose on-disk format predates the
-    // region being carried. Those apply as before. Rejecting them would turn
-    // a permanent 4xx into permanent unavailability, because the hint drain
-    // re-enqueues on ANY non-success and retries the same head-of-queue record
-    // forever, wedging every hint behind it.
-    //
-    // Epoch is NOT checked here. The sender is authoritative about which
-    // region a row belongs to; the receiver's shard map merely lags, and every
-    // AddPeer/Split/PromotePeer moves the epoch. Rejecting on skew would drop
-    // legitimate writes during exactly the window convergence is busiest —
-    // and those writes then burn the retry budget into the hint queue. Only a
-    // sender that is not a member of the region at all is refused.
-    if let Some(region_id) = headers
-        .get(HTTP_HEADER_REGION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        && let Some(ctx) = state.shard_routing.as_ref()
-        && let Ok(map) = ctx.shard_map.snapshot().await
-        && let Some(region) = crate::application::shard_routing::region_by_id(&map, region_id)
-        && !region.peers.contains(&state.node_id)
-    {
-        counter!(
-            "hyperbytedb_replicate_rejected_total",
-            "reason" => "not_a_region_peer"
-        )
-        .increment(1);
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "not a peer of this region",
-                "region_id": region_id,
-            })),
-        );
+    if let Some(refusal) = refuse_non_region_peer(&state, number(HTTP_HEADER_REGION)).await {
+        return refusal;
     }
-
-    let ct = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim();
-
-    if ct != LINE_PROTOCOL_MEDIA_TYPE_V1 {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(serde_json::json!({
-                "error": format!(
-                    "Content-Type must be {}",
-                    LINE_PROTOCOL_MEDIA_TYPE_V1
-                )
-            })),
-        );
+    if let Some(refusal) = refuse_unless_line_protocol(&headers) {
+        return refusal;
     }
-
     let Some(queue) = state.replication_apply.as_ref() else {
-        return (
+        return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "replication apply queue not configured"})),
+            "replication apply queue not configured",
         );
     };
-
-    let database = match headers
-        .get(HTTP_HEADER_DATABASE)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(d) if !d.is_empty() => d.to_string(),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "missing X-Hyperbytedb-DB"})),
-            );
-        }
+    let h = match ReplicateHeaders::parse(&headers, origin_node_id) {
+        Ok(h) => h,
+        Err(refusal) => return refusal,
     };
-    let retention_policy = match headers
-        .get(HTTP_HEADER_RETENTION_POLICY)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(r) if !r.is_empty() => r.to_string(),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "missing X-Hyperbytedb-RP"})),
-            );
-        }
-    };
-    let precision = headers
-        .get(HTTP_HEADER_PRECISION)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    let sync_requested = headers
-        .get(HTTP_HEADER_SYNC)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-
-    let version = headers
-        .get(HTTP_HEADER_VERSION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let applied_index = headers
-        .get(HTTP_HEADER_APPLIED_INDEX)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    if let Err(refusal) = await_origins_schema(&state, applied_index).await {
+    if let Err(refusal) = await_origins_schema(&state, h.applied_index).await {
         return refusal;
     }
     if state
         .dropped_databases
-        .dropped_after(&database, applied_index)
+        .dropped_after(&h.database, h.applied_index)
     {
         return (
             StatusCode::OK,
@@ -200,13 +87,13 @@ pub async fn handle_replicate_write(
     }
 
     let rx = match queue.try_enqueue(
-        database,
-        retention_policy,
-        precision,
+        h.database,
+        h.retention_policy,
+        h.precision,
         body,
-        origin_node_id,
-        version,
-        applied_index,
+        h.origin_node_id,
+        h.version,
+        h.applied_index,
         state.dropped_databases.clone(),
     ) {
         Ok(rx) => rx,
@@ -225,7 +112,7 @@ pub async fn handle_replicate_write(
         }
     };
 
-    if !sync_requested {
+    if !h.sync_requested {
         // Fire-and-forget (async coordinator path). Behavior preserved
         // byte-for-byte: ack immediately after enqueue and let the apply
         // workers process in the background. Holding the HTTP connection open
@@ -260,6 +147,115 @@ pub async fn handle_replicate_write(
                 Json(serde_json::json!({"error": "apply worker dropped before completing"})),
             )
         }
+    }
+}
+
+type JsonReply = (StatusCode, Json<serde_json::Value>);
+
+fn json_error(status: StatusCode, msg: &str) -> JsonReply {
+    (status, Json(serde_json::json!({ "error": msg })))
+}
+
+/// A draining or leaving node takes no replicated writes.
+async fn refuse_while_draining(state: &AppState) -> Option<JsonReply> {
+    let membership = state.membership.as_ref()?;
+    let m = membership.read().await;
+    let node = m.get_node(state.node_id)?;
+    matches!(node.state, NodeState::Draining | NodeState::Leaving)
+        .then(|| json_error(StatusCode::SERVICE_UNAVAILABLE, "node is draining"))
+}
+
+// B.4 — region check, deliberately narrow.
+//
+// Absent header means "no region scoping available": unsharded writes, and
+// replayed hinted-handoff records, whose on-disk format predates the
+// region being carried. Those apply as before. Rejecting them would turn
+// a permanent 4xx into permanent unavailability, because the hint drain
+// re-enqueues on ANY non-success and retries the same head-of-queue record
+// forever, wedging every hint behind it.
+//
+// Epoch is NOT checked here. The sender is authoritative about which
+// region a row belongs to; the receiver's shard map merely lags, and every
+// AddPeer/Split/PromotePeer moves the epoch. Rejecting on skew would drop
+// legitimate writes during exactly the window convergence is busiest —
+// and those writes then burn the retry budget into the hint queue. Only a
+// sender that is not a member of the region at all is refused.
+async fn refuse_non_region_peer(state: &AppState, region_id: Option<u64>) -> Option<JsonReply> {
+    let ctx = state.shard_routing.as_ref()?;
+    let region_id = region_id?;
+    let map = ctx.shard_map.snapshot().await.ok()?;
+    let region = crate::application::shard_routing::region_by_id(&map, region_id)?;
+    if region.peers.contains(&state.node_id) {
+        return None;
+    }
+    counter!(
+        "hyperbytedb_replicate_rejected_total",
+        "reason" => "not_a_region_peer"
+    )
+    .increment(1);
+    Some((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "not a peer of this region",
+            "region_id": region_id,
+        })),
+    ))
+}
+
+/// A replicated write must be line protocol.
+fn refuse_unless_line_protocol(headers: &axum::http::HeaderMap) -> Option<JsonReply> {
+    let ct = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    (ct != LINE_PROTOCOL_MEDIA_TYPE_V1).then(|| {
+        json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &format!("Content-Type must be {LINE_PROTOCOL_MEDIA_TYPE_V1}"),
+        )
+    })
+}
+
+/// What a replicated write's headers say about it.
+struct ReplicateHeaders {
+    origin_node_id: u64,
+    database: String,
+    retention_policy: String,
+    precision: Option<String>,
+    sync_requested: bool,
+    version: u64,
+    applied_index: u64,
+}
+
+impl ReplicateHeaders {
+    /// The headers, or the refusal for a write that names no database or
+    /// retention policy.
+    fn parse(headers: &axum::http::HeaderMap, origin_node_id: u64) -> Result<Self, JsonReply> {
+        let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+        let number = |name| text(name).and_then(|s| s.parse::<u64>().ok());
+        let required = |name, what: &str| match text(name) {
+            Some(v) if !v.is_empty() => Ok(v.to_string()),
+            _ => Err(json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("missing {what}"),
+            )),
+        };
+        Ok(Self {
+            origin_node_id,
+            database: required(HTTP_HEADER_DATABASE, "X-Hyperbytedb-DB")?,
+            retention_policy: required(HTTP_HEADER_RETENTION_POLICY, "X-Hyperbytedb-RP")?,
+            precision: text(HTTP_HEADER_PRECISION)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            sync_requested: text(HTTP_HEADER_SYNC)
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
+            version: number(HTTP_HEADER_VERSION).unwrap_or(0),
+            applied_index: number(HTTP_HEADER_APPLIED_INDEX).unwrap_or(0),
+        })
     }
 }
 
