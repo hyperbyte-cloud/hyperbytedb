@@ -490,11 +490,7 @@ impl FlushServiceImpl {
         let chunk_entry_count = prepared.len();
         let chunk_max_seq = prepared.iter().map(|(s, _)| *s).max().unwrap_or(*cursor);
         for (seq, slot) in &prepared {
-            let origin = slot.origin_node_id;
-            if origin == self.node_id || (self.node_id > 0 && origin == 0) {
-                self.last_local_wal_seq
-                    .fetch_max(*seq, std::sync::atomic::Ordering::Relaxed);
-            }
+            self.note_local_seq(*seq, slot.origin_node_id);
         }
 
         let prepare_start = std::time::Instant::now();
@@ -590,26 +586,30 @@ impl FlushServiceImpl {
         }
 
         let sink_start = std::time::Instant::now();
-        let mut chunk_points_written = 0u64;
-        let mut any_failed = false;
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(count)) => chunk_points_written += count as u64,
-                Ok(Err(e)) => {
-                    any_failed = true;
-                    tracing::error!(error = %e, "prepared flush work item failed");
-                }
-                Err(e) => {
-                    any_failed = true;
-                    tracing::error!(error = %e, "prepared sink task panicked");
-                }
-            }
-        }
+        let (chunk_points_written, any_failed) = await_inserts(handles, "prepared").await;
         histogram!("hyperbytedb_flush_sink_write_seconds", "path" => "prepared")
             .record(sink_start.elapsed().as_secs_f64());
-
         *total_points_flushed += chunk_points_written;
 
+        *cursor = self
+            .commit_chunk(from_seq, chunk_max_seq, any_failed, "prepared")
+            .await?;
+        *total_entries_processed += chunk_entry_count as u64;
+        Ok(())
+    }
+
+    /// After a chunk's inserts: truncate the WAL and move the flush cursor
+    /// through the chunk, or, when an insert failed, hold both at its start
+    /// and fail this flush, so the chunk is retried on the next one (and
+    /// `drain` does not loop forever on a chunk that keeps failing). Returns
+    /// the new cursor.
+    async fn commit_chunk(
+        &self,
+        from_seq: u64,
+        chunk_max_seq: u64,
+        any_failed: bool,
+        path: &'static str,
+    ) -> Result<u64, HyperbytedbError> {
         // If any sink write failed, hold the WAL at the start of this chunk so the
         // failed entries are retried on the next flush instead of being truncated
         // away (silent data loss). Coalescing merges multiple WAL sequences into a
@@ -633,18 +633,20 @@ impl FlushServiceImpl {
 
         *self.last_flushed.lock().await = flushed_through;
         self.wal.set_flushed_through(flushed_through);
-        *cursor = flushed_through;
-        *total_entries_processed += chunk_entry_count as u64;
-
         if any_failed {
-            // Stop this flush cycle (retry next tick). Returning Err also prevents
-            // drain() from looping forever on a persistently-failing chunk.
             return Err(HyperbytedbError::Internal(crate::error::ChainedError::new(
-                "prepared flush sink write failed; holding WAL for retry",
+                format!("{path} flush sink write failed; holding WAL for retry"),
             )));
         }
+        Ok(flushed_through)
+    }
 
-        Ok(())
+    /// Record `seq` as the newest WAL entry this node originated, when it did.
+    fn note_local_seq(&self, seq: u64, origin: u64) {
+        if origin == self.node_id || (self.node_id > 0 && origin == 0) {
+            self.last_local_wal_seq
+                .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Force an immediate full WAL flush for graceful shutdown / drain.
@@ -763,37 +765,7 @@ impl FlushServiceImpl {
             // later write win whatever order the entries arrived in.
             entries.sort_by_key(|(seq, e)| entry_seq_base(*seq, e));
             let prepare_start = std::time::Instant::now();
-            // Group by (db, rp, measurement) only. `origin_node_id` is carried
-            // per-row (parallel to points) rather than being part of the key,
-            // so rows from different cluster nodes land in ONE insert per
-            // measurement instead of fanning out one insert per origin.
-            let mut by_meas: MeasurementBatchMap = BTreeMap::new();
-            let mut chunk_point_count = 0usize;
-
-            for (seq, entry) in entries {
-                let origin = entry.origin_node_id;
-                if origin == self.node_id || (self.node_id > 0 && origin == 0) {
-                    self.last_local_wal_seq
-                        .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
-                }
-                // Direct client writes carry origin 0; record them as this node.
-                let eff_origin = if origin == 0 { self.node_id } else { origin };
-                let seq_base = entry_seq_base(seq, &entry);
-                for (offset, point) in entry.points.into_iter().enumerate() {
-                    let key = (
-                        entry.database.clone(),
-                        entry.retention_policy.clone(),
-                        point.measurement.clone(),
-                    );
-                    let slot = by_meas.entry(key).or_default();
-                    slot.0.push(point);
-                    slot.1.push(eff_origin);
-                    slot.2.push(seq_base.saturating_add(offset as u64));
-                    slot.3.push(seq_base);
-                    chunk_point_count += 1;
-                }
-            }
-
+            let (by_meas, chunk_point_count) = self.group_native_entries(entries);
             tracing::debug!(
                 entries = chunk_entry_count,
                 points = chunk_point_count,
@@ -802,156 +774,21 @@ impl FlushServiceImpl {
                 to_seq = chunk_max_seq,
                 "flushing WAL chunk to chDB"
             );
-
-            let mut work_items: Vec<FlushWork> = Vec::new();
-            for ((db, rp, measurement), (mut points, mut origins, mut seqs, writes)) in by_meas {
-                // Telegraf / columnar writers often emit several lines that share
-                // the same tag set and timestamp but carry disjoint field sets.
-                // Coalesce over the full measurement batch *before* splitting into
-                // max_points_per_batch chunks so partial rows are never separated.
-                // Only rows of one write merge: a merged row has one version, so
-                // merging across writes would give an older write's fields a newer
-                // one, and they would beat a write flushed in an earlier chunk.
-                // Rows of different writes stay apart for the query's per-field
-                // `argMax`.
-                if self.coalesce {
-                    let coalesced_start = std::time::Instant::now();
-                    if let Some(groups) = coalesce_plan(&points) {
-                        // Equal writes are adjacent: entries are in version order.
-                        let groups: Vec<&[u32]> = groups
-                            .iter()
-                            .flat_map(|g| {
-                                g.chunk_by(|&a, &b| writes[a as usize] == writes[b as usize])
-                            })
-                            .collect();
-                        // A merged row takes its last contributor's origin
-                        // and sequence.
-                        let last = |g: &&[u32]| g[g.len() - 1] as usize;
-                        origins = groups.iter().map(|g| origins[last(g)]).collect();
-                        seqs = groups.iter().map(|g| seqs[last(g)]).collect();
-                        points = groups
-                            .iter()
-                            .map(|g| merge_point_group(&points, g))
-                            .collect();
-                    }
-                    histogram!("hyperbytedb_flush_coalesce_points_seconds")
-                        .record(coalesced_start.elapsed().as_secs_f64());
-                }
-                // No Rust-side sort: chDB re-sorts every inserted block by the
-                // table's ORDER BY (tags, time) key, so a time-only pre-sort here
-                // is redundant work. Slice points/origins into
-                // max_points_per_batch chunks in parallel by moving (no clone).
-                while !points.is_empty() {
-                    let take = points.len().min(self.max_points_per_batch);
-                    let rest_points = points.split_off(take);
-                    let rest_origins = origins.split_off(take);
-                    let rest_seqs = seqs.split_off(take);
-                    work_items.push(FlushWork {
-                        db: db.clone(),
-                        rp: rp.clone(),
-                        measurement: measurement.clone(),
-                        points,
-                        origins,
-                        seqs,
-                    });
-                    points = rest_points;
-                    origins = rest_origins;
-                    seqs = rest_seqs;
-                }
-            }
-
+            let work_items = self.native_work_items(by_meas);
             histogram!("hyperbytedb_flush_prepare_seconds")
                 .record(prepare_start.elapsed().as_secs_f64());
-            let sink = self.sink.clone();
-            let mut handles = Vec::with_capacity(work_items.len());
-            let inserts = Arc::new(tokio::sync::Semaphore::new(FLUSH_INSERT_CONCURRENCY));
-            for work in work_items {
-                let sink = sink.clone();
-                // In WAL order; see the prepared path.
-                let slot = inserts.clone().acquire_owned().await;
-                handles.push(tokio::spawn(async move {
-                    let _slot = slot;
-                    let count = work.points.len();
-                    tracing::debug!(
-                        db = %work.db,
-                        rp = %work.rp,
-                        measurement = %work.measurement,
-                        points = count,
-                        "writing native chDB rows"
-                    );
-                    let written = sink
-                        .write_points_versioned(
-                            &work.db,
-                            &work.rp,
-                            &work.measurement,
-                            &work.origins,
-                            &work.seqs,
-                            &work.points,
-                        )
-                        .await;
-                    if unwritable_rows(&written, count) {
-                        return Ok(0);
-                    }
-                    written?;
-                    counter!("hyperbytedb_native_rows_written_total", "path" => "native")
-                        .increment(count as u64);
-                    Ok::<usize, HyperbytedbError>(count)
-                }));
-            }
+
+            let handles = self.spawn_native_inserts(work_items).await;
             let sink_start = std::time::Instant::now();
-            let mut chunk_points_written = 0u64;
-            let mut any_failed = false;
-            for handle in handles {
-                match handle.await {
-                    Ok(Ok(count)) => chunk_points_written += count as u64,
-                    Ok(Err(e)) => {
-                        any_failed = true;
-                        tracing::error!(error = %e, "native flush work item failed");
-                    }
-                    Err(e) => {
-                        any_failed = true;
-                        tracing::error!(error = %e, "native flush task panicked");
-                    }
-                }
-            }
+            let (chunk_points_written, any_failed) = await_inserts(handles, "native").await;
             histogram!("hyperbytedb_flush_sink_write_seconds")
                 .record(sink_start.elapsed().as_secs_f64());
             total_points_flushed += chunk_points_written;
 
-            // If any sink write failed, hold the WAL at the start of this chunk so the
-            // failed entries are retried on the next flush instead of being truncated
-            // away (silent data loss). Coalescing merges multiple WAL sequences into a
-            // single work item, so the chunk is the finest safe retry granularity.
-            let flushed_through = if any_failed {
-                from_seq.saturating_sub(1)
-            } else {
-                chunk_max_seq
-            };
-
-            let safe_truncate_seq = self.compute_safe_truncate_seq(flushed_through).await;
-
-            self.wal.truncate_before(safe_truncate_seq + 1).await?;
-            #[cfg(madsim)]
-            sim_truncation_evidence(safe_truncate_seq);
-            if let Some(ref rl) = self.replication_log
-                && let Ok(Some(min_mut_ack)) = rl.min_mutation_ack()
-                && let Err(e) = rl.truncate_mutations_before(min_mut_ack)
-            {
-                tracing::warn!(error = %e, "failed to truncate mutation log");
-            }
-
-            *self.last_flushed.lock().await = flushed_through;
-            self.wal.set_flushed_through(flushed_through);
-            cursor = flushed_through;
+            cursor = self
+                .commit_chunk(from_seq, chunk_max_seq, any_failed, "native")
+                .await?;
             total_entries_processed += chunk_entry_count as u64;
-
-            if any_failed {
-                // Stop this flush cycle (retry next tick). Returning Err also prevents
-                // drain() from looping forever on a persistently-failing chunk.
-                return Err(HyperbytedbError::Internal(crate::error::ChainedError::new(
-                    "native flush sink write failed; holding WAL for retry",
-                )));
-            }
         }
 
         self.replay_deletes_through(cursor).await?;
@@ -972,6 +809,168 @@ impl FlushServiceImpl {
 
         Ok(())
     }
+
+    /// A native chunk's points by `(db, rp, measurement)`, each with its
+    /// origin, `ingest_seq` and write, and how many points that is.
+    /// `origin_node_id` is carried per row rather than in the key, so rows
+    /// from different cluster nodes land in ONE insert per measurement
+    /// instead of fanning out one insert per origin.
+    fn group_native_entries(
+        &self,
+        entries: Vec<(u64, crate::domain::wal::WalEntry)>,
+    ) -> (MeasurementBatchMap, usize) {
+        let mut by_meas: MeasurementBatchMap = BTreeMap::new();
+        let mut point_count = 0usize;
+        for (seq, entry) in entries {
+            let origin = entry.origin_node_id;
+            self.note_local_seq(seq, origin);
+            // Direct client writes carry origin 0; record them as this node.
+            let eff_origin = if origin == 0 { self.node_id } else { origin };
+            let seq_base = entry_seq_base(seq, &entry);
+            for (offset, point) in entry.points.into_iter().enumerate() {
+                let key = (
+                    entry.database.clone(),
+                    entry.retention_policy.clone(),
+                    point.measurement.clone(),
+                );
+                let slot = by_meas.entry(key).or_default();
+                slot.0.push(point);
+                slot.1.push(eff_origin);
+                slot.2.push(seq_base.saturating_add(offset as u64));
+                slot.3.push(seq_base);
+                point_count += 1;
+            }
+        }
+        (by_meas, point_count)
+    }
+
+    /// Each measurement's points, coalesced, in inserts of at most
+    /// `max_points_per_batch`.
+    fn native_work_items(&self, by_meas: MeasurementBatchMap) -> Vec<FlushWork> {
+        let mut work_items = Vec::new();
+        for ((db, rp, measurement), (mut points, mut origins, mut seqs, writes)) in by_meas {
+            // Telegraf / columnar writers often emit several lines that share
+            // the same tag set and timestamp but carry disjoint field sets.
+            // Coalesce over the full measurement batch *before* splitting into
+            // max_points_per_batch chunks so partial rows are never separated.
+            // Only rows of one write merge: a merged row has one version, so
+            // merging across writes would give an older write's fields a newer
+            // one, and they would beat a write flushed in an earlier chunk.
+            // Rows of different writes stay apart for the query's per-field
+            // `argMax`.
+            if self.coalesce {
+                let coalesced_start = std::time::Instant::now();
+                if let Some(groups) = coalesce_plan(&points) {
+                    // Equal writes are adjacent: entries are in version order.
+                    let groups: Vec<&[u32]> = groups
+                        .iter()
+                        .flat_map(|g| g.chunk_by(|&a, &b| writes[a as usize] == writes[b as usize]))
+                        .collect();
+                    // A merged row takes its last contributor's origin
+                    // and sequence.
+                    let last = |g: &&[u32]| g[g.len() - 1] as usize;
+                    origins = groups.iter().map(|g| origins[last(g)]).collect();
+                    seqs = groups.iter().map(|g| seqs[last(g)]).collect();
+                    points = groups
+                        .iter()
+                        .map(|g| merge_point_group(&points, g))
+                        .collect();
+                }
+                histogram!("hyperbytedb_flush_coalesce_points_seconds")
+                    .record(coalesced_start.elapsed().as_secs_f64());
+            }
+            // No Rust-side sort: chDB re-sorts every inserted block by the
+            // table's ORDER BY (tags, time) key, so a time-only pre-sort here
+            // is redundant work. Slice points/origins into
+            // max_points_per_batch chunks in parallel by moving (no clone).
+            while !points.is_empty() {
+                let take = points.len().min(self.max_points_per_batch);
+                let rest_points = points.split_off(take);
+                let rest_origins = origins.split_off(take);
+                let rest_seqs = seqs.split_off(take);
+                work_items.push(FlushWork {
+                    db: db.clone(),
+                    rp: rp.clone(),
+                    measurement: measurement.clone(),
+                    points,
+                    origins,
+                    seqs,
+                });
+                points = rest_points;
+                origins = rest_origins;
+                seqs = rest_seqs;
+            }
+        }
+        work_items
+    }
+
+    /// Start a chunk's inserts, at most `FLUSH_INSERT_CONCURRENCY` at a
+    /// time, in WAL order (see [`Self::flush_prepared_chunk`]).
+    async fn spawn_native_inserts(
+        &self,
+        work_items: Vec<FlushWork>,
+    ) -> Vec<tokio::task::JoinHandle<Result<usize, HyperbytedbError>>> {
+        let sink = self.sink.clone();
+        let mut handles = Vec::with_capacity(work_items.len());
+        let inserts = Arc::new(tokio::sync::Semaphore::new(FLUSH_INSERT_CONCURRENCY));
+        for work in work_items {
+            let sink = sink.clone();
+            let slot = inserts.clone().acquire_owned().await;
+            handles.push(tokio::spawn(async move {
+                let _slot = slot;
+                let count = work.points.len();
+                tracing::debug!(
+                    db = %work.db,
+                    rp = %work.rp,
+                    measurement = %work.measurement,
+                    points = count,
+                    "writing native chDB rows"
+                );
+                let written = sink
+                    .write_points_versioned(
+                        &work.db,
+                        &work.rp,
+                        &work.measurement,
+                        &work.origins,
+                        &work.seqs,
+                        &work.points,
+                    )
+                    .await;
+                if unwritable_rows(&written, count) {
+                    return Ok(0);
+                }
+                written?;
+                counter!("hyperbytedb_native_rows_written_total", "path" => "native")
+                    .increment(count as u64);
+                Ok::<usize, HyperbytedbError>(count)
+            }));
+        }
+        handles
+    }
+}
+
+/// Wait for a chunk's insert tasks: the points they wrote, and whether any
+/// failed.
+async fn await_inserts(
+    handles: Vec<tokio::task::JoinHandle<Result<usize, HyperbytedbError>>>,
+    path: &'static str,
+) -> (u64, bool) {
+    let mut written = 0u64;
+    let mut any_failed = false;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(count)) => written += count as u64,
+            Ok(Err(e)) => {
+                any_failed = true;
+                tracing::error!(error = %e, path, "flush insert failed");
+            }
+            Err(e) => {
+                any_failed = true;
+                tracing::error!(error = %e, path, "flush insert task panicked");
+            }
+        }
+    }
+    (written, any_failed)
 }
 
 /// DST seam (`cfg(madsim)` only): the WAL truncation just applied (logged
