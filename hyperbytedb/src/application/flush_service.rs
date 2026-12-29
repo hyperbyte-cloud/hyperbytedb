@@ -1112,6 +1112,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1182,6 +1183,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1227,6 +1229,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1262,6 +1265,7 @@ mod tests {
         // A budget of two and a half entries keeps the newest two.
         let one = crate::adapters::wal::wal_ipc::encode_wal_value(
             WalFormat::Bincode,
+            true,
             &crate::ports::wal::WalAppendBundle {
                 entry: entry(),
                 prepared: None,
@@ -1298,6 +1302,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1372,6 +1377,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1440,6 +1446,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),
@@ -1482,6 +1489,7 @@ mod tests {
                 RocksDbWalOptions {
                     wal_format: WalFormat::Bincode,
                     arrow_wal_enabled: false,
+                    compress: true,
                 },
             )
             .unwrap(),

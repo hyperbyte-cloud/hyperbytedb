@@ -288,6 +288,7 @@ mod tests {
                     RocksDbWalOptions {
                         wal_format,
                         arrow_wal_enabled: true,
+                        compress: true,
                     },
                 )
                 .unwrap()

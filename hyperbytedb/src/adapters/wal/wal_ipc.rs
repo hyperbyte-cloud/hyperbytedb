@@ -270,13 +270,17 @@ pub fn decode_prepared_slot(
     ))
 }
 
+/// The durable value of `bundle`; a `bincode` one is compressed when
+/// `compress` ([`crate::domain::wal::compress_entry`]).
 pub fn encode_wal_value(
     format: WalFormat,
+    compress: bool,
     bundle: &WalAppendBundle,
 ) -> Result<Vec<u8>, HyperbytedbError> {
     let mut entry = Vec::new();
     bundle.encode_entry_into(&mut entry)?;
     match format {
+        WalFormat::Bincode if compress => compressed(&entry),
         WalFormat::Bincode => Ok(entry),
         WalFormat::ArrowIpc => {
             let slot = bundle.prepared.as_ref().ok_or_else(|| {
@@ -285,6 +289,16 @@ pub fn encode_wal_value(
             encode_prepared_slot(slot, &entry)
         }
     }
+}
+
+/// `encoded` as a compressed WAL value.
+pub fn compressed(encoded: &[u8]) -> Result<Vec<u8>, HyperbytedbError> {
+    crate::domain::wal::compress_entry(encoded).map_err(|e| {
+        HyperbytedbError::Wal(crate::error::ChainedError::with_context(
+            "compress WAL entry",
+            e,
+        ))
+    })
 }
 
 pub fn decode_wal_value(

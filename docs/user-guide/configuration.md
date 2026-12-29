@@ -55,6 +55,7 @@ Local directories for the write-ahead log and metadata store. Time-series data l
 | `wal_dir` | string | `"./wal"` | Write-ahead log directory (RocksDB) |
 | `meta_dir` | string | `"./meta"` | Metadata directory (RocksDB) |
 | `wal_format` | string | `"bincode"` | Durable WAL value encoding: `bincode` or `arrow_ipc` (Arrow IPC stream + embedded legacy entry for peer sync) |
+| `wal_compression` | bool | `true` | Compress `bincode` WAL entries with zstd. Releases before 1.0 cannot read compressed entries: to downgrade, set `false` and wait until every entry written before is truncated, not only flushed (a cluster keeps flushed entries until peers acknowledge them, and a sharded node keeps a byte margin of them) |
 
 ---
 

@@ -635,6 +635,7 @@ fn open_wal(config: &HyperbytedbConfig) -> anyhow::Result<(Arc<dyn WalPort>, Wri
         RocksDbWalOptions {
             wal_format: WalFormat::from_config(&config.storage.wal_format),
             arrow_wal_enabled: config.flush.arrow_wal_enabled,
+            compress: config.storage.wal_compression,
         },
     )?);
     if config.flush.wal_batch_size == 0 {
