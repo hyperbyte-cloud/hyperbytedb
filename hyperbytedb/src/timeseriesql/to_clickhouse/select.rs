@@ -214,32 +214,7 @@ fn translate_inner_ordered(
         translate_expr(cond, &mut out, true, mapping)?;
     }
 
-    // GROUP BY
-    if let Some(ref gb) = stmt.group_by {
-        let mut gb_parts = Vec::new();
-
-        if let Some(Dimension::Time { interval, offset }) = gb.time_dimension() {
-            gb_parts.push(time_bucket_expr(interval, offset.as_ref(), tz));
-        }
-
-        // Tag dimensions only group the SQL when a true aggregate is present.
-        // Raw selects / bare window transforms keep one row per point: their
-        // tag columns stay projected (for per-series splitting in the result
-        // parser and PARTITION BY in window clauses) but grouping by them
-        // would be NOT_AN_AGGREGATE in ClickHouse.
-        if has_true_aggregate {
-            for tag in gb.tag_dimensions() {
-                // Must match the SELECT expression: physical column name (handles the
-                // `__tag__` collision prefix). Previously emitted the logical name,
-                // which is wrong for collision-renamed tags.
-                gb_parts.push(group_by_tag_sql(tag, mapping)?);
-            }
-        }
-
-        if !gb_parts.is_empty() {
-            write!(out, "\nGROUP BY {}", gb_parts.join(", "))?;
-        }
-    }
+    out.push_str(&group_by_clause(stmt, has_true_aggregate, tz, mapping)?);
 
     // Compute time column expression for ORDER BY
     let time_col = stmt.group_by.as_ref().and_then(|gb| {
@@ -293,57 +268,13 @@ fn translate_inner_ordered(
             && let Some(ref gb) = stmt.group_by
             && let Some(Dimension::Time { interval, offset }) = gb.time_dimension()
         {
-            let step = interval.to_clickhouse_interval();
-            write!(out, " WITH FILL")?;
-            if let Some((min_nanos, max_nanos)) = time_bounds
-                && let (Some(min), Some(max)) = (min_nanos, max_nanos)
-            {
-                // The grid anchors must use the same bucket shape (offset +
-                // timezone) as the bucket expression, or the generated grid
-                // interleaves phantom buckets. `WITH FILL ... TO` is exclusive,
-                // so extend one step past the bucket containing the upper WHERE
-                // bound to emit the final bucket.
-                let from_anchor =
-                    time_bucket_expr_on(&nanos_to_ch_timestamp(min), interval, offset.as_ref(), tz);
-                let to_anchor =
-                    time_bucket_expr_on(&nanos_to_ch_timestamp(max), interval, offset.as_ref(), tz);
-                write!(out, " FROM {from_anchor} TO {to_anchor} + {step}")?;
-            }
-            write!(out, " STEP {}", step)?;
-
-            match effective_fill {
-                // fill(previous): use INTERPOLATE to carry forward last known value
-                FillOption::Previous if !field_aliases.is_empty() => {
-                    let interp_cols: Vec<String> = field_aliases
-                        .iter()
-                        .map(|a| quote_identifier(a))
-                        .collect::<Result<Vec<String>, HyperbytedbError>>()?;
-                    write!(out, " INTERPOLATE ({})", interp_cols.join(", "))?;
-                }
-                // fill(linear): use INTERPOLATE with linear expressions
-                FillOption::Linear if !field_aliases.is_empty() => {
-                    let interp_cols: Vec<String> = field_aliases
-                        .iter()
-                        .map(|a| -> Result<String, HyperbytedbError> {
-                            let q = quote_identifier(a)?;
-                            Ok(format!("{q} AS {q}"))
-                        })
-                        .collect::<Result<Vec<String>, HyperbytedbError>>()?;
-                    write!(out, " INTERPOLATE ({})", interp_cols.join(", "))?;
-                }
-                // fill(<number>): WITH FILL-generated rows get column defaults
-                // (NULL) that the ifNull() around the aggregate can't reach; a
-                // constant INTERPOLATE expression sets generated rows —
-                // including leading gaps — to the fill value.
-                FillOption::Value(v) if !field_aliases.is_empty() => {
-                    let interp_cols: Vec<String> = field_aliases
-                        .iter()
-                        .map(|a| Ok(format!("{} AS {}", quote_identifier(a)?, format_float(v))))
-                        .collect::<Result<Vec<String>, HyperbytedbError>>()?;
-                    write!(out, " INTERPOLATE ({})", interp_cols.join(", "))?;
-                }
-                _ => {}
-            }
+            out.push_str(&with_fill_clause(
+                interval,
+                offset.as_ref(),
+                tz,
+                time_bounds,
+            ));
+            out.push_str(&interpolate_clause(&effective_fill, &field_aliases)?);
         }
     }
 
@@ -369,55 +300,157 @@ fn translate_inner_ordered(
             order_parts.join(", ")
         );
     } else if has_raw_transform && !has_group_by_time {
-        // InfluxQL omits rows where a per-point window transform has no value
-        // yet (difference/derivative/elapsed first point, moving_average until
-        // the window is full). Those surface as NULL transform outputs here;
-        // filter them in a wrapper. Rows where every named transform output is
-        // NULL are dropped — in InfluxDB a point with a null input field would
-        // not exist in that field's series at all.
-        let transform_aliases: Vec<String> = stmt
-            .fields
-            .iter()
-            .filter(|f| expr_contains_raw_transform(&f.expr))
-            .filter_map(select_output_field_name)
-            .collect();
-        if !transform_aliases.is_empty() {
-            let cond = transform_aliases
-                .iter()
-                .map(|a| Ok(format!("{} IS NOT NULL", quote_identifier(a)?)))
-                .collect::<Result<Vec<String>, HyperbytedbError>>()?
-                .join(" OR ");
-            let dir = if time_desc { "DESC" } else { "ASC" };
-            out = format!(
-                "SELECT * FROM (\n{out}\n) WHERE {cond} ORDER BY {} {dir}",
-                quote_phys_identifier("time")
-            );
-        }
+        out = without_null_transforms(out, stmt, time_desc)?;
     }
 
-    // LIMIT / OFFSET — InfluxQL LIMIT/OFFSET paginate points *per series*; with
-    // tag dimensions in GROUP BY that maps to ClickHouse `LIMIT [m,] n BY tags`.
-    // Without tag grouping the whole result is one series, so plain LIMIT works.
-    if !tag_dims.is_empty() && stmt.limit.is_some() {
+    out.push_str(&limit_clause(stmt, &tag_dims)?);
+    Ok(out)
+}
+
+/// `\nGROUP BY` the time bucket and, for a true aggregate, the tags; empty
+/// when there is nothing to group by.
+fn group_by_clause(
+    stmt: &SelectStatement,
+    has_true_aggregate: bool,
+    tz: Option<&str>,
+    mapping: Option<&ColumnMapping>,
+) -> Result<String, HyperbytedbError> {
+    let Some(gb) = stmt.group_by.as_ref() else {
+        return Ok(String::new());
+    };
+    let mut gb_parts = Vec::new();
+    if let Some(Dimension::Time { interval, offset }) = gb.time_dimension() {
+        gb_parts.push(time_bucket_expr(interval, offset.as_ref(), tz));
+    }
+    // Tag dimensions only group the SQL when a true aggregate is present.
+    // Raw selects / bare window transforms keep one row per point: their
+    // tag columns stay projected (for per-series splitting in the result
+    // parser and PARTITION BY in window clauses) but grouping by them
+    // would be NOT_AN_AGGREGATE in ClickHouse.
+    if has_true_aggregate {
+        for tag in gb.tag_dimensions() {
+            // Must match the SELECT expression: physical column name (handles the
+            // `__tag__` collision prefix). Previously emitted the logical name,
+            // which is wrong for collision-renamed tags.
+            gb_parts.push(group_by_tag_sql(tag, mapping)?);
+        }
+    }
+    if gb_parts.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("\nGROUP BY {}", gb_parts.join(", ")))
+}
+
+/// ` WITH FILL [FROM .. TO ..] STEP <interval>` for the time bucket. The
+/// grid anchors must use the same bucket shape (offset + timezone) as the
+/// bucket expression, or the generated grid interleaves phantom buckets.
+/// `WITH FILL ... TO` is exclusive, so it extends one step past the bucket
+/// holding the upper WHERE bound to emit the final bucket.
+fn with_fill_clause(
+    interval: &Duration,
+    offset: Option<&Duration>,
+    tz: Option<&str>,
+    time_bounds: Option<(Option<i64>, Option<i64>)>,
+) -> String {
+    let step = interval.to_clickhouse_interval();
+    let mut out = String::from(" WITH FILL");
+    if let Some((Some(min), Some(max))) = time_bounds {
+        let from_anchor = time_bucket_expr_on(&nanos_to_ch_timestamp(min), interval, offset, tz);
+        let to_anchor = time_bucket_expr_on(&nanos_to_ch_timestamp(max), interval, offset, tz);
+        out.push_str(&format!(" FROM {from_anchor} TO {to_anchor} + {step}"));
+    }
+    out.push_str(&format!(" STEP {step}"));
+    out
+}
+
+/// The ` INTERPOLATE (...)` that sets WITH FILL's generated rows for
+/// `fill(previous)`, `fill(linear)` and `fill(<number>)`; empty otherwise.
+fn interpolate_clause(fill: &FillOption, aliases: &[String]) -> Result<String, HyperbytedbError> {
+    if aliases.is_empty() {
+        return Ok(String::new());
+    }
+    let cols: Vec<String> = match fill {
+        // fill(previous): carry the last known value forward.
+        FillOption::Previous => aliases
+            .iter()
+            .map(|a| quote_identifier(a))
+            .collect::<Result<_, _>>()?,
+        // fill(linear): interpolate each column linearly.
+        FillOption::Linear => aliases
+            .iter()
+            .map(|a| -> Result<String, HyperbytedbError> {
+                let q = quote_identifier(a)?;
+                Ok(format!("{q} AS {q}"))
+            })
+            .collect::<Result<_, _>>()?,
+        // fill(<number>): WITH FILL-generated rows get column defaults
+        // (NULL) that the ifNull() around the aggregate can't reach; a
+        // constant INTERPOLATE expression sets generated rows —
+        // including leading gaps — to the fill value.
+        FillOption::Value(v) => aliases
+            .iter()
+            .map(|a| Ok(format!("{} AS {}", quote_identifier(a)?, format_float(*v))))
+            .collect::<Result<_, HyperbytedbError>>()?,
+        _ => return Ok(String::new()),
+    };
+    Ok(format!(" INTERPOLATE ({})", cols.join(", ")))
+}
+
+/// `out` wrapped to drop rows where every per-point window transform is
+/// NULL. InfluxQL omits rows where a transform has no value yet
+/// (difference/derivative/elapsed first point, moving_average until the
+/// window is full); in InfluxDB a point with a null input field would not
+/// exist in that field's series at all.
+fn without_null_transforms(
+    out: String,
+    stmt: &SelectStatement,
+    time_desc: bool,
+) -> Result<String, HyperbytedbError> {
+    let transform_aliases: Vec<String> = stmt
+        .fields
+        .iter()
+        .filter(|f| expr_contains_raw_transform(&f.expr))
+        .filter_map(select_output_field_name)
+        .collect();
+    if transform_aliases.is_empty() {
+        return Ok(out);
+    }
+    let cond = transform_aliases
+        .iter()
+        .map(|a| Ok(format!("{} IS NOT NULL", quote_identifier(a)?)))
+        .collect::<Result<Vec<String>, HyperbytedbError>>()?
+        .join(" OR ");
+    let dir = if time_desc { "DESC" } else { "ASC" };
+    Ok(format!(
+        "SELECT * FROM (\n{out}\n) WHERE {cond} ORDER BY {} {dir}",
+        quote_phys_identifier("time")
+    ))
+}
+
+/// LIMIT / OFFSET. InfluxQL LIMIT/OFFSET paginate points *per series*: with
+/// tag dimensions in GROUP BY that is ClickHouse `LIMIT [m,] n BY tags`.
+/// Without tag grouping the whole result is one series, so plain LIMIT works.
+fn limit_clause(stmt: &SelectStatement, tag_dims: &[&str]) -> Result<String, HyperbytedbError> {
+    if !tag_dims.is_empty()
+        && let Some(limit) = stmt.limit
+    {
         let by_cols = tag_dims
             .iter()
             .map(|t| quote_identifier(t))
             .collect::<Result<Vec<String>, HyperbytedbError>>()?
             .join(", ");
-        let limit = stmt.limit.unwrap_or(0);
-        match stmt.offset {
-            Some(offset) => write!(out, "\nLIMIT {offset}, {limit} BY ({by_cols})")?,
-            None => write!(out, "\nLIMIT {limit} BY ({by_cols})")?,
-        }
-    } else {
-        if let Some(limit) = stmt.limit {
-            write!(out, "\nLIMIT {}", limit)?;
-        }
-        if let Some(offset) = stmt.offset {
-            write!(out, "\nOFFSET {}", offset)?;
-        }
+        return Ok(match stmt.offset {
+            Some(offset) => format!("\nLIMIT {offset}, {limit} BY ({by_cols})"),
+            None => format!("\nLIMIT {limit} BY ({by_cols})"),
+        });
     }
-
+    let mut out = String::new();
+    if let Some(limit) = stmt.limit {
+        out.push_str(&format!("\nLIMIT {limit}"));
+    }
+    if let Some(offset) = stmt.offset {
+        out.push_str(&format!("\nOFFSET {offset}"));
+    }
     Ok(out)
 }
 
