@@ -1794,6 +1794,44 @@ async fn only_points_already_stored_are_logged_as_overwrites() {
     );
 }
 
+/// After a restart, reads use the overwrite log the last process left
+/// before anything is written: they deduplicate only its ranges.
+#[tokio::test]
+#[serial(chdb)]
+async fn reads_after_a_restart_use_the_stored_overwrite_log() {
+    let mut ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    ctx.write_and_flush("testdb", &format!("m,host=a v=1 {t}"))
+        .await
+        .unwrap();
+    ctx.write_and_flush("testdb", &format!("m,host=a v=2 {t}"))
+        .await
+        .unwrap();
+    ctx.restart_points_sink();
+    assert!(
+        ctx.points_sink
+            .fact_read_state("testdb", "autogen", "m")
+            .overwrites
+            .is_none(),
+        "a new sink knows nothing yet"
+    );
+    let resp = ctx
+        .query("testdb", "SELECT count(v), sum(v) FROM m")
+        .await
+        .unwrap();
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    assert_eq!(
+        (row[1].as_f64(), row[2].as_f64()),
+        (Some(1.0), Some(2.0)),
+        "{row:?}"
+    );
+    let state = ctx.points_sink.fact_read_state("testdb", "autogen", "m");
+    let (_, logged) = state.overwrites.expect("the read loaded the log");
+    assert!(logged.iter().any(|&(a, b)| a <= t && t < b), "{logged:?}");
+    assert!(state.latest.is_some());
+}
+
 /// The last point of each series, read from the latest-row table: the
 /// newest time, each field's value there (from whichever write set it),
 /// and after a DELETE the point before.

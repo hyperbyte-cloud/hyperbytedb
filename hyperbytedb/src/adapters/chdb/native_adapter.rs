@@ -1634,6 +1634,12 @@ impl PointsSinkPort for ChdbNativeAdapter {
         true
     }
 
+    async fn prepare_reads(&self, db: &str, rp: &str, measurement: &str) {
+        self.extras
+            .prepare_reads(&self.session, db, rp, measurement)
+            .await;
+    }
+
     fn fact_read_state(
         &self,
         db: &str,

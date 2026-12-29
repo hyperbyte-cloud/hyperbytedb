@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt64Array};
@@ -91,7 +91,13 @@ impl FactExtras {
         self.tables.lock().get(fact.as_str()).cloned()
     }
 
-    /// See [`FactReadState`]. Empty for a table this process has not written.
+    /// See [`TableExtras::prepare_reads`].
+    pub async fn prepare_reads(&self, session: &dyn ExtrasSql, db: &str, rp: &str, m: &str) {
+        self.table(db, rp, m).prepare_reads(session).await;
+    }
+
+    /// See [`FactReadState`]. Empty for a table this process has neither
+    /// written nor [prepared for reads](Self::prepare_reads).
     pub fn read_state(&self, db: &str, rp: &str, measurement: &str) -> FactReadState {
         self.existing(db, rp, measurement)
             .map(|t| t.read_state())
@@ -204,6 +210,8 @@ pub struct TableExtras {
     state: parking_lot::RwLock<State>,
     /// Bumped whenever an overwrite range is logged.
     generation: AtomicU64,
+    /// [`Self::prepare_reads`] has run.
+    reads_prepared: AtomicBool,
 }
 
 #[derive(Default)]
@@ -236,6 +244,7 @@ impl TableExtras {
             landed: tokio::sync::Notify::new(),
             state: parking_lot::RwLock::new(State::default()),
             generation: AtomicU64::new(0),
+            reads_prepared: AtomicBool::new(false),
         }
     }
 
@@ -270,6 +279,38 @@ impl TableExtras {
                     merged_windows(&t.logged),
                 )
             }),
+        }
+    }
+
+    /// For reads of a table this process has not written: load the
+    /// overwrite log and the latest-row table the last process left, so
+    /// reads deduplicate only the logged ranges instead of every range where
+    /// parts overlap. Until the first write after a restart, TSBS queries
+    /// over 17M rows took 0.7 s instead of 0.18 s (double-groupby) and 76 ms
+    /// instead of 28 ms (lastpoint). The log is written before the rows it
+    /// covers, so it covers everything stored.
+    ///
+    /// Runs once per table and process, and only for tables whose latest-row
+    /// table is marked ready: one that predates screening or was marked
+    /// stale needs a backfill, which is left to the first insert. A failure
+    /// leaves the table as it was.
+    pub async fn prepare_reads(&self, session: &dyn ExtrasSql) {
+        if self.reads_prepared.load(Ordering::Acquire) || self.is_set_up() {
+            return;
+        }
+        let _setup = self.gate.write().await;
+        if self.reads_prepared.swap(true, Ordering::AcqRel) || self.is_set_up() || disabled() {
+            return;
+        }
+        let ready = match self.latest_ready_on_disk(session).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                tracing::debug!(table = %self.fact, error = %e, "overwrite log not loaded for reads");
+                return;
+            }
+        };
+        if ready && let Err(e) = self.setup(session).await {
+            tracing::warn!(table = %self.fact, error = %e, "overwrite log not loaded for reads; reads deduplicate overlapping parts until the first write");
         }
     }
 
