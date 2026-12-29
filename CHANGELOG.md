@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Fact table companions.** Each measurement gets a latest-row table
+  (`<fact>__hb_latest`) and an overwrite log (`<fact>__hb_overwrites`). Tables
+  from earlier releases are backfilled on first use, and their existing days
+  read as possibly overwritten until checked. `HYPERBYTEDB_DISABLE_FACT_EXTRAS=1`
+  turns both off.
 - **WAL format.** Columnar writes are stored as `HBWC` entries, which earlier
   releases cannot read: before rolling a node back, let it flush its WAL.
 - **Adding nodes.** A new node copies its rows from an upgraded peer: upgrade
@@ -16,8 +21,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repaired; replace their volumes, one at a time, to have them copied. A node
   that cannot copy, for lack of an upgraded peer, keeps refusing queries.
 
+### Performance
+
+- Queries over a large time range no longer deduplicate every row: each insert
+  is screened, rows that overwrite a stored point are logged, and reads
+  deduplicate only the logged ranges. On TSBS (4,000 hosts, 4 CPU)
+  `double-groupby-1` went from 6.3 s to 0.7 s.
+- The last point of every series comes from the latest-row table:
+  `lastpoint` went from failing (out of memory at 4 workers) to under 0.2 s.
+- `GROUP BY time(...), <tag>` aggregates each series before joining its tags,
+  and `ORDER BY time DESC LIMIT n` reads only the buckets it can return.
+- Column codecs (`Delta` + `ZSTD` for `time` and `ingest_seq`): a 4,000-host
+  TSBS table went from 0.63 GB to 0.21 GB.
+- A flush inserts a backlog in WAL order, not close to reverse time order.
+
 ### Fixed
 
+- A partial write of a point (some of its fields) no longer loses the fields
+  of the earlier write when ClickHouse merges the two rows: the stored fields
+  are merged into the new row at insert. Tables with user materialized views
+  are not merged, so their rollups still count each write once.
+- A point written twice in one insert batch is folded into one row: raw reads
+  returned it twice, and a later partial write could take a stale field.
+- Retention trims every node's own rows. Only the Raft leader's expired rows
+  were deleted, so followers kept theirs.
+- Duplicate delete tombstones left by 0.9.4 and earlier are removed when
+  metadata opens.
+- Aggregates over a range given with time strings are stamped with the range
+  start, not 1970.
 - A columnar write acknowledged before a crash survives it, and reaches a peer
   that catches up from the WAL. Its rows were only in memory until the next
   flush.
@@ -34,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With sharding, a node that applies a `DELETE` late, such as a new node
   replaying the Raft log, no longer repeats it on the other nodes, where it
   removed rows written since.
+
+### Changed
+
+- A start logs how much WAL RocksDB replays and how long it took, so a slow or
+  memory-killed start can be told from a hang.
+- The configuration docs now say what hinted handoff does: when a peer's queue
+  is full, new hints are refused and queued ones kept, and
+  `max_hint_age_secs` is ignored (hints do not expire).
 
 ## [0.9.5-beta] - 2026-12-20
 
