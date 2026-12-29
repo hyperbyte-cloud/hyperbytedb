@@ -1794,6 +1794,49 @@ async fn only_points_already_stored_are_logged_as_overwrites() {
     );
 }
 
+/// `f(*)` is one column per field, named `f_<field>`; numeric functions
+/// skip string fields, `count` takes them.
+#[tokio::test]
+#[serial(chdb)]
+async fn wildcard_aggregates_give_a_column_per_field() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    ctx.write_and_flush(
+        "testdb",
+        &format!(
+            "m,host=a x=1.5,n=2i,s=\"u\" {t}\nm,host=a x=2.5,n=4i,s=\"v\" {}",
+            t + 1
+        ),
+    )
+    .await
+    .unwrap();
+    let columns_and_row = |q: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let resp = ctx.query("testdb", q).await.unwrap();
+            let series = &resp.results[0]
+                .series
+                .as_ref()
+                .unwrap_or_else(|| panic!("{resp:?}"))[0];
+            (series.columns.clone(), series.values[0].clone())
+        }
+    };
+    let (cols, row) = columns_and_row("SELECT mean(*) FROM m").await;
+    assert_eq!(cols, vec!["time", "mean_n", "mean_x"], "{row:?}");
+    assert_eq!((row[1].as_f64(), row[2].as_f64()), (Some(3.0), Some(2.0)));
+    let (cols, row) = columns_and_row("SELECT count(*) FROM m").await;
+    assert_eq!(
+        cols,
+        vec!["time", "count_n", "count_s", "count_x"],
+        "{row:?}"
+    );
+    assert!(row[1..].iter().all(|v| v.as_f64() == Some(2.0)), "{row:?}");
+    let (cols, row) = columns_and_row("SELECT last(/^(n|s)$/) AS l FROM m").await;
+    assert_eq!(cols, vec!["time", "l_n", "l_s"], "{row:?}");
+    assert_eq!(row[2].as_str(), Some("v"), "{row:?}");
+}
+
 /// After a restart, reads use the overwrite log the last process left
 /// before anything is written: they deduplicate only its ranges.
 #[tokio::test]

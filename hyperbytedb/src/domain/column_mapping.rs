@@ -26,6 +26,9 @@ pub fn tag_column_name(tag_key: &str, field_names: &HashSet<&str>) -> String {
 pub struct ColumnMapping {
     pub tag_keys: HashSet<String>,
     pub field_names: HashSet<String>,
+    /// Each field's type ([`crate::domain::point::FieldValue::type_discriminant`]),
+    /// where the measurement's metadata has it.
+    pub field_types: HashMap<String, u8>,
     pub field_rollups: HashMap<String, RollupCombine>,
     pub mean_fields: HashMap<String, MeanRollupField>,
 }
@@ -67,6 +70,7 @@ impl ColumnMapping {
         Self {
             tag_keys: m.tag_keys.iter().cloned().collect(),
             field_names: m.field_types.keys().cloned().collect(),
+            field_types: m.field_types.clone(),
             field_rollups: m.field_rollups.clone(),
             mean_fields: m.mean_fields.clone(),
         }
@@ -82,6 +86,7 @@ impl ColumnMapping {
         Self {
             tag_keys: tags.into_iter().collect(),
             field_names: fields.into_iter().collect(),
+            field_types: HashMap::new(),
             field_rollups: HashMap::new(),
             mean_fields: HashMap::new(),
         }

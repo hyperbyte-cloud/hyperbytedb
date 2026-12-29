@@ -692,7 +692,8 @@ impl QueryService for QueryServiceImpl {
 
         // Fail the whole HTTP response on timeout; mutating statements executed before
         // expiry remain committed (Influx-style best-effort batch semantics).
-        self.with_query_timeout(fut).await
+        // Boxed: the statement futures are over clippy's 16 KB limit.
+        Box::pin(self.with_query_timeout(fut)).await
     }
 
     async fn execute_continuous_query(
@@ -1202,9 +1203,13 @@ async fn execute_select_from_source(
                         latest: None,
                     });
             let sub_tag_keys = tag_keys_from_mapping(sub_effective_mapping.as_ref());
-            let (sub_stmt_expanded, _) = select_with_expanded_group_by(sub_stmt, &sub_tag_keys);
+            let (sub_stmt_expanded, _) = select_with_expanded_group_by(
+                sub_stmt,
+                &sub_tag_keys,
+                sub_effective_mapping.as_ref(),
+            );
             let (select_stmt_expanded, resolved_group_by_tags) =
-                select_with_expanded_group_by(select_stmt, &sub_tag_keys);
+                select_with_expanded_group_by(select_stmt, &sub_tag_keys, None);
 
             if svc.shard_routing.is_some() {
                 // Times in nanoseconds, so the outer query gets a real `time`
@@ -1699,7 +1704,8 @@ async fn execute_sharded_measurement_query(
         None => (Some(inferred_mapping_from_select(stmt)), true),
     };
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
-    let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(stmt, &tag_keys);
+    let (effective_stmt, resolved_group_by_tags) =
+        select_with_expanded_group_by(stmt, &tag_keys, column_mapping.as_ref());
     let tombstones = svc.metadata.list_tombstones(db, rp, measurement).await?;
     let table = quoted_table_name(db, rp, measurement);
     let series_table = quoted_series_table_name(db, rp, measurement);
@@ -1992,7 +1998,8 @@ async fn execute_local_measurement_query(
 ) -> Result<Vec<SeriesResult>, HyperbytedbError> {
     let column_mapping = svc.column_mapping_for(db, rp, measurement).await?;
     let tag_keys = tag_keys_from_mapping(column_mapping.as_ref());
-    let (effective_stmt, resolved_group_by_tags) = select_with_expanded_group_by(stmt, &tag_keys);
+    let (effective_stmt, resolved_group_by_tags) =
+        select_with_expanded_group_by(stmt, &tag_keys, column_mapping.as_ref());
 
     // Tombstone predicates (spliced into WHERE below) may reference tag columns,
     // which only exist on the series-rejoin inline view — so force the join when
@@ -2327,15 +2334,29 @@ fn tag_keys_from_mapping(
     keys
 }
 
+/// `stmt` with `GROUP BY *` spelled out as `tag_keys` and wildcard
+/// aggregates (`mean(*)`) as one call per field of `mapping`
+/// ([`SelectStatement::expand_field_wildcards`]), and the tags it groups by.
 fn select_with_expanded_group_by(
     stmt: &crate::timeseriesql::ast::SelectStatement,
     tag_keys: &[String],
+    mapping: Option<&crate::domain::column_mapping::ColumnMapping>,
 ) -> (crate::timeseriesql::ast::SelectStatement, Vec<String>) {
-    let Some(ref gb) = stmt.group_by else {
-        return (stmt.clone(), Vec::new());
+    let mut effective = match mapping {
+        Some(m) => {
+            let fields: Vec<(String, Option<u8>)> = m
+                .field_names
+                .iter()
+                .map(|f| (f.clone(), m.field_types.get(f).copied()))
+                .collect();
+            stmt.expand_field_wildcards(&fields)
+        }
+        None => stmt.clone(),
+    };
+    let Some(gb) = effective.group_by.take() else {
+        return (effective, Vec::new());
     };
     let (expanded_gb, resolved_tags) = gb.expand_all_tags(tag_keys);
-    let mut effective = stmt.clone();
     effective.group_by = Some(expanded_gb);
     (effective, resolved_tags)
 }
