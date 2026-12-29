@@ -114,14 +114,47 @@ impl SelectStatement {
     /// when known. A call that matches no field is left as it is.
     #[must_use]
     pub fn expand_field_wildcards(&self, fields: &[(String, Option<u8>)]) -> Self {
+        let expansions: Vec<Vec<Field>> = self
+            .fields
+            .iter()
+            .map(|f| wildcard_call_fields(f, fields))
+            .collect();
+        if expansions.iter().all(Vec::is_empty) {
+            return self.clone();
+        }
+        // Names the other fields take: an alias, or a plain field's own.
+        let mut taken: std::collections::HashSet<String> = self
+            .fields
+            .iter()
+            .zip(&expansions)
+            .filter(|(_, e)| e.is_empty())
+            .filter_map(|(f, _)| match (&f.alias, &f.expr) {
+                (Some(a), _) => Some(a.clone()),
+                (None, Expr::Identifier(n) | Expr::FieldRef { name: n, .. }) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
         let mut out = self.clone();
         out.fields = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            let expanded = wildcard_call_fields(field, fields);
+        for (field, expanded) in self.fields.iter().zip(expansions) {
             if expanded.is_empty() {
                 out.fields.push(field.clone());
-            } else {
-                out.fields.extend(expanded);
+                continue;
+            }
+            for mut f in expanded {
+                // A name already taken gets `_1`, `_2`, ... as
+                // `with_output_names` gives unaliased fields.
+                if let Some(name) = f.alias.take() {
+                    let mut unique = name.clone();
+                    let mut n = 1;
+                    while taken.contains(&unique) {
+                        unique = format!("{name}_{n}");
+                        n += 1;
+                    }
+                    taken.insert(unique.clone());
+                    f.alias = Some(unique);
+                }
+                out.fields.push(f);
             }
         }
         out
@@ -623,6 +656,16 @@ mod tests {
         assert_eq!(
             expanded("SELECT max(/^(a|s)$/) AS top FROM m"),
             vec![pair("a", "top_a")]
+        );
+        // Names already taken get a suffix, as unaliased duplicates do.
+        assert_eq!(
+            expanded("SELECT mean(/^a$/), mean(/^a$/), last(b) AS last_b, last(/^b$/) FROM m"),
+            vec![
+                pair("a", "mean_a"),
+                pair("a", "mean_a_1"),
+                pair("b", "last_b"),
+                pair("b", "last_b_1"),
+            ]
         );
     }
 
