@@ -2581,8 +2581,9 @@ async fn fact_table_columns(
     let table_ident = unquoted_table_name(db, rp, measurement);
     let table = table_ident.as_str();
     let sql = format!(
-        "SELECT name FROM system.columns WHERE table = '{}' AND name NOT IN ('series_id', 'time', 'origin_node_id', 'ingest_seq') FORMAT TabSeparated",
-        table.replace('\'', "''")
+        "SELECT name FROM system.columns WHERE table = '{}' AND name NOT IN ('series_id', 'time', 'origin_node_id', 'ingest_seq', '{}') FORMAT TabSeparated",
+        table.replace('\'', "''"),
+        crate::domain::chdb_naming::FIELD_SEQS,
     );
     let raw = svc.query_port.execute_sql(&sql).await?;
     Ok(raw

@@ -257,9 +257,36 @@ pub fn field_column_name(field_key: &str) -> String {
     sanitise_ident(field_key)
 }
 
+/// Fact-table column holding, per row, the `ingest_seq` of each field set by
+/// another write than the row's own: a row an overwrite merged stored
+/// fields into keeps the version of every field it took. A field not in it
+/// was set by the row's write (`ingest_seq`).
+pub const FIELD_SEQS: &str = "__hb_fseq";
+
+/// Column type of [`FIELD_SEQS`]: physical field name to `ingest_seq`.
+pub const FIELD_SEQS_TYPE: &str = "Map(LowCardinality(String), UInt64)";
+
+/// SQL for the `ingest_seq` of the write that set physical field `phys` in
+/// a fact row: newest wins per field, so reads and merges compare these, not
+/// the row's `ingest_seq`.
+#[must_use]
+pub fn field_seq_sql(phys: &str) -> String {
+    let key = string_literal(phys);
+    format!("if(mapContains(`{FIELD_SEQS}`, {key}), `{FIELD_SEQS}`[{key}], `ingest_seq`)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_seq_sql_reads_the_map_then_the_row() {
+        assert_eq!(
+            field_seq_sql("usage"),
+            "if(mapContains(`__hb_fseq`, 'usage'), `__hb_fseq`['usage'], `ingest_seq`)"
+        );
+        assert!(field_seq_sql("it's").contains(&string_literal("it's")));
+    }
 
     #[test]
     fn sanitises_punctuation_and_unicode() {

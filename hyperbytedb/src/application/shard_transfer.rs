@@ -428,6 +428,15 @@ pub struct ExportChunk {
     pub next: Option<ExportCursor>,
 }
 
+/// A JSON number, or a number as a string (64-bit integers are quoted).
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
 pub async fn export_region_points_from_chdb(
     query: &dyn QueryPort,
     metadata: &dyn MetadataPort,
@@ -443,7 +452,7 @@ pub async fn export_region_points_from_chdb(
         next: None,
     };
     use crate::domain::chdb_naming::{
-        field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
+        FIELD_SEQS, field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
     };
 
     // No metadata here means no rows here: a node registers a measurement
@@ -485,11 +494,13 @@ pub async fn export_region_points_from_chdb(
         "`time`".to_string(),
         "`series_id`".to_string(),
         "`ingest_seq`".to_string(),
+        format!("`{FIELD_SEQS}`"),
     ];
     let mut select_cols = vec![
         "f.`time`".to_string(),
         "f.`series_id`".to_string(),
         "f.`ingest_seq`".to_string(),
+        format!("f.`{FIELD_SEQS}`"),
     ];
     for field in mapping.field_names.iter() {
         let phys = quote_backticks(&field_column_name(field));
@@ -558,9 +569,11 @@ pub async fn export_region_points_from_chdb(
         return Ok(empty);
     }
 
-    let mut points = Vec::new();
-    let mut rows = 0usize;
-    let mut next: Option<ExportCursor> = None;
+    // A point's rows are kept back until the next point's start, so the
+    // chunk can stop between points: a merged row is a point per field
+    // version, and a chunk of `max_points` rows could otherwise carry more
+    // points than the destination takes in one request.
+    let mut chunk = ChunkBuilder::new(max_points);
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -602,11 +615,12 @@ pub async fn export_region_points_from_chdb(
         }
 
         let timestamp = point_timestamp(obj, &key.measurement)?;
-        rows += 1;
-        next = Some(ExportCursor {
+        if !chunk.start_row(ExportCursor {
             series_id: fact_sid,
             time_nanos: timestamp,
-        });
+        }) {
+            break;
+        }
 
         let mut tags = BTreeMap::new();
         for tag in &mapping.tag_keys {
@@ -621,37 +635,40 @@ pub async fn export_region_points_from_chdb(
             }
         }
 
-        let version = match obj.get("ingest_seq") {
-            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
-            Some(serde_json::Value::String(v)) => v.parse().unwrap_or(0),
-            _ => 0,
-        };
-        let mut fields = BTreeMap::new();
+        let version = obj.get("ingest_seq").and_then(json_u64).unwrap_or(0);
+        // A merged row holds fields from several writes: send one point per
+        // write, at its version, so the destination merges them as this
+        // node did.
+        let field_seqs = obj.get(FIELD_SEQS).and_then(serde_json::Value::as_object);
+        let mut by_version: BTreeMap<u64, BTreeMap<String, FieldValue>> = BTreeMap::new();
         for field in &mapping.field_names {
             let phys = field_column_name(field);
             if let Some(val) = obj.get(&phys)
                 && let Some(fv) = json_field_to_value(val, meta.field_types.get(field).copied())
             {
-                fields.insert(field.clone(), fv);
+                let v = field_seqs
+                    .and_then(|m| m.get(&phys))
+                    .and_then(json_u64)
+                    .unwrap_or(version);
+                by_version.entry(v).or_default().insert(field.clone(), fv);
             }
         }
 
-        if fields.is_empty() {
-            continue;
+        for (version, fields) in by_version {
+            chunk.push(
+                version,
+                Point {
+                    measurement: key.measurement.clone(),
+                    tags: tags.clone(),
+                    fields,
+                    timestamp,
+                    series_id_cache: Default::default(),
+                },
+            );
         }
-
-        points.push((
-            version,
-            Point {
-                measurement: key.measurement.clone(),
-                tags,
-                fields,
-                timestamp,
-                series_id_cache: Default::default(),
-            },
-        ));
     }
 
+    let (points, rows, next) = chunk.finish();
     let count = points.len();
     let body = encode_versioned_body(points)?;
     Ok(ExportChunk {
@@ -660,6 +677,76 @@ pub async fn export_region_points_from_chdb(
         rows,
         next,
     })
+}
+
+/// The points of an export chunk, a whole point (every row of one series and
+/// time) at a time, up to `max_points` (a point bigger than that alone is
+/// sent anyway: it cannot be split).
+struct ChunkBuilder {
+    max_points: usize,
+    points: Vec<(u64, Point)>,
+    rows: usize,
+    next: Option<ExportCursor>,
+    pending: Vec<(u64, Point)>,
+    pending_rows: usize,
+    pending_key: Option<ExportCursor>,
+    full: bool,
+}
+
+impl ChunkBuilder {
+    fn new(max_points: usize) -> Self {
+        Self {
+            max_points: max_points.max(1),
+            points: Vec::new(),
+            rows: 0,
+            next: None,
+            pending: Vec::new(),
+            pending_rows: 0,
+            pending_key: None,
+            full: false,
+        }
+    }
+
+    /// A row of point `key` starts; `false` once the chunk is full, and the
+    /// row (and the rest) is left for the next chunk.
+    fn start_row(&mut self, key: ExportCursor) -> bool {
+        if self.pending_key != Some(key) {
+            if !self.commit() {
+                return false;
+            }
+            self.pending_key = Some(key);
+        }
+        self.pending_rows += 1;
+        true
+    }
+
+    fn push(&mut self, version: u64, point: Point) {
+        self.pending.push((version, point));
+    }
+
+    /// Take the pending point into the chunk if it fits (or the chunk is
+    /// empty); `false`, and the chunk ends before it, if it does not.
+    fn commit(&mut self) -> bool {
+        let Some(key) = self.pending_key.take() else {
+            return true;
+        };
+        if self.rows > 0 && self.points.len() + self.pending.len() > self.max_points {
+            self.full = true;
+            return false;
+        }
+        self.points.append(&mut self.pending);
+        self.rows += self.pending_rows;
+        self.pending_rows = 0;
+        self.next = Some(key);
+        true
+    }
+
+    fn finish(mut self) -> (Vec<(u64, Point)>, usize, Option<ExportCursor>) {
+        if !self.full {
+            self.commit();
+        }
+        (self.points, self.rows, self.next)
+    }
 }
 
 /// A page of one measurement's stored rows, whatever their series, for a node
@@ -1455,6 +1542,42 @@ mod tests {
 
     fn host_tag(v: &str) -> BTreeMap<String, String> {
         [("host".into(), v.into())].into()
+    }
+
+    fn key(t: i64) -> ExportCursor {
+        ExportCursor {
+            series_id: 1,
+            time_nanos: t,
+        }
+    }
+
+    /// A merged row is a point per field version: the chunk stops before a
+    /// point that would take it past `max_points`, at a point boundary, so
+    /// the next chunk resumes after the last whole point it carries.
+    #[test]
+    fn a_chunk_stops_at_the_point_that_would_overflow_it() {
+        let mut c = ChunkBuilder::new(2);
+        assert!(c.start_row(key(1)));
+        c.push(1, versioned_point(1));
+        c.push(2, versioned_point(1));
+        assert!(c.start_row(key(2)));
+        c.push(3, versioned_point(2));
+        assert!(!c.start_row(key(3)), "point 2 would make three");
+        let (points, rows, next) = c.finish();
+        assert_eq!((points.len(), rows, next), (2, 1, Some(key(1))));
+    }
+
+    /// A point bigger than the limit is sent whole (it cannot be split), and
+    /// rows of one point stay together.
+    #[test]
+    fn a_point_bigger_than_the_limit_goes_alone() {
+        let mut c = ChunkBuilder::new(1);
+        assert!(c.start_row(key(1)));
+        c.push(1, versioned_point(1));
+        assert!(c.start_row(key(1)));
+        c.push(2, versioned_point(1));
+        let (points, rows, next) = c.finish();
+        assert_eq!((points.len(), rows, next), (2, 2, Some(key(1))));
     }
 
     /// A region of a measurement this node has no metadata for holds no rows

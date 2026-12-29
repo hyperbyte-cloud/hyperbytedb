@@ -1,4 +1,4 @@
-use crate::domain::chdb_naming::QuotedTableName;
+use crate::domain::chdb_naming::{QuotedTableName, field_column_name, field_seq_sql};
 use crate::domain::column_mapping::ColumnMapping;
 use crate::domain::rollup::RollupCombine;
 
@@ -91,7 +91,9 @@ pub(super) fn build_coalesced_fact_view_impl(
                 Some(RollupCombine::Min) => format!("min({q})"),
                 Some(RollupCombine::Max) => format!("max({q})"),
                 Some(RollupCombine::First) => format!("argMin({q}, `time`)"),
-                Some(RollupCombine::Last) | None => format!("argMax({q}, `ingest_seq`)"),
+                Some(RollupCombine::Last) | None => {
+                    format!("argMax({q}, {})", field_seq_sql(&field_column_name(f)))
+                }
             };
             format!("{agg} AS {q}")
         })

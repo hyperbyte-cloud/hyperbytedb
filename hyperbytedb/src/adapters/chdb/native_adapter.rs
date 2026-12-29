@@ -54,8 +54,8 @@ use crate::adapters::chdb::catalog;
 use crate::adapters::chdb::connection_pool::ChdbConnectionPool;
 use crate::adapters::chdb::session::{SharedSession, execute_connection};
 use crate::domain::chdb_naming::{
-    field_column_name, quote_backticks, quoted_series_table_name, quoted_table_name,
-    tag_column_name, unquoted_series_table_name, unquoted_table_name,
+    FIELD_SEQS, FIELD_SEQS_TYPE, field_column_name, quote_backticks, quoted_series_table_name,
+    quoted_table_name, tag_column_name, unquoted_series_table_name, unquoted_table_name,
 };
 use crate::domain::field_type::{merge_field_type_map, widen_field_disc};
 use crate::domain::measurement::MeasurementMeta;
@@ -661,7 +661,13 @@ impl ChdbNativeAdapter {
             HyperbytedbError::Internal(format!("chDB describe join error: {e}").into())
         })??;
 
-        let skip = ["time", "origin_node_id", "ingest_seq", "series_id"];
+        let skip = [
+            "time",
+            "origin_node_id",
+            "ingest_seq",
+            "series_id",
+            FIELD_SEQS,
+        ];
         let mut out = HashMap::new();
         for line in raw.lines().filter(|l| !l.is_empty()) {
             let mut parts = line.split('\t');
@@ -1953,7 +1959,9 @@ fn build_create_table_sql(
     sql.push_str("    `time` DateTime64(9, 'UTC') CODEC(Delta(8), ZSTD(1)),\n");
     sql.push_str("    `origin_node_id` UInt64,\n");
     sql.push_str("    `ingest_seq` UInt64 CODEC(Delta, ZSTD(1)),\n");
-    sql.push_str("    `series_id` UInt64");
+    sql.push_str("    `series_id` UInt64,\n");
+    // Per-field versions of a merged row; see `fact_extras`.
+    sql.push_str(&format!("    `{FIELD_SEQS}` {FIELD_SEQS_TYPE}"));
     let mut sorted_fields = field_phys.to_vec();
     sorted_fields.sort_by(|a, b| a.1.cmp(&b.1));
     for (_, phys, disc) in &sorted_fields {
@@ -2906,9 +2914,10 @@ mod tests {
         assert!(sql.contains("`origin_node_id` UInt64"));
         assert!(sql.contains("`ingest_seq` UInt64"));
         assert!(sql.contains("`series_id` UInt64"));
+        assert!(sql.contains("`__hb_fseq` Map(LowCardinality(String), UInt64)"));
         // Tags no longer live on the fact table.
         assert!(!sql.contains("`host`"));
-        assert!(!sql.contains("LowCardinality"));
+        assert!(!sql.contains("LowCardinality(String),\n"));
         assert!(sql.contains("`usage` Nullable(Float64)"));
         assert!(sql.contains("ENGINE = ReplacingMergeTree(`ingest_seq`)"));
         assert!(sql.contains("PARTITION BY toDate(`time`)"));
