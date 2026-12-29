@@ -1703,6 +1703,33 @@ async fn fact_tables_made_before_field_versions_get_the_column() {
         .unwrap();
     assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 1);
     assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 0, "once");
+    // A table an earlier build gave `LowCardinality(String)` keys is converted.
+    query
+        .execute_sql(
+            "CREATE TABLE `older_fact` (`time` DateTime64(9, 'UTC'), `origin_node_id` UInt64, \
+             `ingest_seq` UInt64, `series_id` UInt64, `__hb_fseq` Map(LowCardinality(String), UInt64)) \
+             ENGINE = ReplacingMergeTree(`ingest_seq`) ORDER BY (`series_id`, `time`)",
+        )
+        .await
+        .unwrap();
+    // A view over it shows the old type too, and is left alone.
+    query
+        .execute_sql("CREATE VIEW `older_view` AS SELECT * FROM `older_fact`")
+        .await
+        .unwrap();
+    assert_eq!(add_field_seqs_columns(&session).await.unwrap(), 1);
+    let types = query
+        .execute_sql(
+            "SELECT type FROM system.columns WHERE table = 'older_fact' AND name = '__hb_fseq' FORMAT JSONEachRow",
+        )
+        .await
+        .unwrap();
+    assert!(types.contains("Map(String, UInt64)"), "{types}");
+    assert_eq!(
+        add_field_seqs_columns(&session).await.unwrap(),
+        0,
+        "converted once"
+    );
     query
         .execute_sql(
             "INSERT INTO `old_fact` (`time`, `origin_node_id`, `ingest_seq`, `series_id`, `v`, `__hb_fseq`) \

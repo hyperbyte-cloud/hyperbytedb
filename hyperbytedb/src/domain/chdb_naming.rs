@@ -264,7 +264,12 @@ pub fn field_column_name(field_key: &str) -> String {
 pub const FIELD_SEQS: &str = "__hb_fseq";
 
 /// Column type of [`FIELD_SEQS`]: physical field name to `ingest_seq`.
-pub const FIELD_SEQS_TYPE: &str = "Map(LowCardinality(String), UInt64)";
+///
+/// Plain `String` keys: with `LowCardinality(String)` keys every per-row
+/// access to the map (each field's version in the dedup `argMax`es) cost
+/// so much that deduplicating 4.3M TSBS rows took 18.7 s instead of 0.46 s;
+/// with `String` keys it takes 0.38 s.
+pub const FIELD_SEQS_TYPE: &str = "Map(String, UInt64)";
 
 /// SQL for the `ingest_seq` of the write that set physical field `phys` in
 /// a fact row: newest wins per field, so reads and merges compare these, not

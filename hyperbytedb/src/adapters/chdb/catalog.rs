@@ -119,24 +119,30 @@ pub async fn reload_persisted_tables(session: &SharedSession) -> Result<usize, H
 }
 
 /// Add the per-field versions column ([`FIELD_SEQS`]) to fact tables made
-/// before it existed. Metadata only: existing parts read it as empty maps.
+/// before it existed (metadata only: existing parts read it as empty maps),
+/// and give it its current type where an earlier build made it otherwise.
+/// Returns how many tables changed.
 /// Fact tables are the `MergeTree`-family tables with `series_id` and
 /// `ingest_seq` columns: a view can have those columns too, and altering
 /// one fails.
+/// This database's `MergeTree`-family tables: views can show the same
+/// columns, and altering a view fails.
+const MERGE_TREE_TABLES: &str = "SELECT name FROM system.tables WHERE database = currentDatabase() \
+     AND engine LIKE '%MergeTree'";
+
 pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, HyperbytedbError> {
     let raw = query_tab_separated(
         session,
         &format!(
             "SELECT table FROM system.columns WHERE database = currentDatabase() \
-             AND table IN (SELECT name FROM system.tables WHERE database = currentDatabase() \
-             AND engine LIKE '%MergeTree') \
+             AND table IN ({MERGE_TREE_TABLES}) \
              GROUP BY table HAVING has(groupArray(name), 'series_id') \
              AND has(groupArray(name), 'ingest_seq') AND NOT has(groupArray(name), '{FIELD_SEQS}') \
              ORDER BY table"
         ),
     )
     .await?;
-    let mut added = 0;
+    let mut changed = 0;
     for table in raw.lines().filter(|l| !l.is_empty()) {
         execute_statement(
             session,
@@ -146,9 +152,33 @@ pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, Hy
             ),
         )
         .await?;
-        added += 1;
+        changed += 1;
     }
-    Ok(added)
+    // Builds between the column's introduction and its key type's change
+    // made it with `LowCardinality(String)` keys, which reads slow down by
+    // orders of magnitude; convert them (a background mutation of a column
+    // that is almost all empty maps).
+    let older = query_tab_separated(
+        session,
+        &format!(
+            "SELECT table FROM system.columns WHERE database = currentDatabase() \
+             AND table IN ({MERGE_TREE_TABLES}) \
+             AND name = '{FIELD_SEQS}' AND type != '{FIELD_SEQS_TYPE}' ORDER BY table"
+        ),
+    )
+    .await?;
+    for table in older.lines().filter(|l| !l.is_empty()) {
+        execute_statement(
+            session,
+            &format!(
+                "ALTER TABLE {} MODIFY COLUMN `{FIELD_SEQS}` {FIELD_SEQS_TYPE}",
+                quote_backticks(table)
+            ),
+        )
+        .await?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 fn repair_atomic_default_symlink(session_path: &Path) -> Result<(), HyperbytedbError> {

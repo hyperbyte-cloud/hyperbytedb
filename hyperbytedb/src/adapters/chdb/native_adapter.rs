@@ -2914,7 +2914,7 @@ mod tests {
         assert!(sql.contains("`origin_node_id` UInt64"));
         assert!(sql.contains("`ingest_seq` UInt64"));
         assert!(sql.contains("`series_id` UInt64"));
-        assert!(sql.contains("`__hb_fseq` Map(LowCardinality(String), UInt64)"));
+        assert!(sql.contains("`__hb_fseq` Map(String, UInt64)"));
         // Tags no longer live on the fact table.
         assert!(!sql.contains("`host`"));
         assert!(!sql.contains("LowCardinality(String),\n"));
