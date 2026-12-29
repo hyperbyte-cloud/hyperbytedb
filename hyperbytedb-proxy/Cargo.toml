@@ -1,6 +1,6 @@
 [package]
 name = "hyperbytedb-proxy"
-version = "0.9.5-beta"
+version = "1.0.0"
 edition = "2024"
 description = "Health-aware HTTP reverse proxy for hyperbytedb. Provides connection draining, request hold-and-retry across rolling restarts, and per-backend health gating"
 license = "Apache-2.0"

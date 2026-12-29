@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-29
+
 ### Upgrade notes
 
+- **Per-field versions column.** Fact tables gain a `__hb_fseq` column; tables
+  made by earlier releases get it when the node starts (metadata only, no
+  rewrite). A start fails if the column cannot be added.
+- **Compressed WAL entries.** WAL entries are zstd-compressed
+  (`storage.wal_compression`, on by default), and earlier releases cannot read
+  them. To roll back, set it to `false` and wait until every entry written
+  before is truncated, not only flushed: a cluster keeps flushed entries until
+  peers acknowledge them, and a sharded node keeps a byte margin of them.
 - **Fact table companions.** Each measurement gets a latest-row table
   (`<fact>__hb_latest`) and an overwrite log (`<fact>__hb_overwrites`). Tables
   from earlier releases are backfilled on first use, and their existing days
@@ -23,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Ingest is about 50% faster: WAL entries are compressed where they are
+  encoded, and the WAL writer runs on a thread of its own instead of waiting
+  for a runtime worker twice per batch. On TSBS (4 CPU) ingest went from
+  246k / 233k / 223k rows/s at 4k / 100k / 1M hosts to 391k / 353k / 324k
+  (see the release notes for the comparison with other databases).
+- A write batch of same-shaped points (one measurement, the same fields and
+  tags, as TSBS and Telegraf send) checks its schema once per run of points,
+  and coalescing reuses each point's series id: another 10% of ingest.
+
 - Queries over a large time range no longer deduplicate every row: each insert
   is screened, rows that overwrite a stored point are logged, and reads
   deduplicate only the logged ranges. On TSBS (4,000 hosts, 4 CPU)
@@ -36,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flush inserts a backlog in WAL order, not close to reverse time order.
 
 ### Fixed
+
+- Replicas that receive a point's writes in different orders store the same
+  values. An overwrite merged the stored fields into the new row under the new
+  row's version, so a write arriving late could lose a field it should win.
+  Each field set by another write now keeps that write's version.
 
 - A partial write of a point (some of its fields) no longer loses the fields
   of the earlier write when ClickHouse merges the two rows: the stored fields
@@ -188,7 +212,8 @@ Releases 0.9.1-beta to 0.9.4-beta are described in their release notes
 - `hyperbytedb-cli` interactive shell ([#8](https://github.com/hyperbyte-cloud/hyperbytedb/pull/8)).
 - Materialized views ([#11](https://github.com/hyperbyte-cloud/hyperbytedb/pull/11)).
 
-[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.5-beta...HEAD
+[Unreleased]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.5-beta...v1.0.0
 [0.9.5-beta]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.9.4-beta...v0.9.5-beta
 [0.8.3]: https://github.com/hyperbyte-cloud/hyperbytedb/compare/v0.8.0...v0.8.3
 [0.8.0]: https://github.com/hyperbyte-cloud/hyperbytedb/releases/tag/v0.8.0

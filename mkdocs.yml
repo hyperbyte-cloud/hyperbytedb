@@ -116,6 +116,7 @@ nav:
       - Troubleshooting: user-guide/troubleshooting.md
       - API & TimeseriesQL Reference: user-guide/reference.md
       - Release notes:
+          - 1.0.0: user-guide/release-notes-1.0.0.md
           - 0.9.5-beta: user-guide/release-notes-0.9.5-beta.md
           - 0.9.4-beta: user-guide/release-notes-0.9.4-beta.md
           - 0.9.3-beta: user-guide/release-notes-0.9.3-beta.md
