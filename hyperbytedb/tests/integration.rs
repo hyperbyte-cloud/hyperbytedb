@@ -135,7 +135,8 @@ fn setup(dir: &tempfile::TempDir) -> (Arc<AppState>, Arc<FlushServiceImpl>) {
 
         sharding_enabled: false,
         schema_gossip: None,
-        shard_map: None,
+        // What the server gives a node without sharding: never `None`.
+        shard_map: Some(Arc::new(hyperbytedb::ports::sharding::DisabledShardMap)),
         shard_location_cache: Arc::new(hyperbytedb::domain::sharding::ShardLocationCache::new()),
         shard_routing: None,
         shard_scheduler: None,
@@ -199,6 +200,148 @@ async fn a_node_copying_rows_refuses_queries_until_it_is_done() {
     rows_copy.done().unwrap();
     assert_eq!(query().await.unwrap().status(), StatusCode::OK);
     assert_eq!(health().await["rows_copy_pending"], false);
+}
+
+/// Without sharding every node rolls up every row itself, and no scheduler
+/// asks a departing node for its view rows: waiting for that held it 30 min.
+#[tokio::test]
+#[serial(chdb)]
+async fn a_node_leaving_an_unsharded_cluster_does_not_wait_to_hand_off_its_views() {
+    use hyperbytedb::domain::cluster::membership::{ClusterMembership, NodeInfo, NodeState};
+    use hyperbytedb::domain::materialized_view::MaterializedViewDef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, flush) = setup(&dir);
+    let mut members = ClusterMembership::new();
+    members.add_node(NodeInfo {
+        node_id: 1,
+        addr: "127.0.0.1:1".into(),
+        state: NodeState::Active,
+        joined_at: 0,
+        last_heartbeat: 0,
+        needs_sync: false,
+        consecutive_misses: 0,
+    });
+    let members = Arc::new(tokio::sync::RwLock::new(members));
+    Arc::get_mut(&mut state).unwrap().membership = Some(members.clone());
+
+    // A view whose destination holds a row here.
+    state.metadata.create_database("db").await.unwrap();
+    let (url, _handle) = start_server(state.clone()).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{url}/write?db=db"))
+        .body("mv_cpu,host=a value=1 1000000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    flush.flush().await.unwrap();
+    state
+        .metadata
+        .store_materialized_view(
+            "db",
+            "v",
+            &MaterializedViewDef {
+                name: "v".into(),
+                database: "db".into(),
+                query_text: String::new(),
+                source_db: "db".into(),
+                source_rp: "autogen".into(),
+                source_measurement: "cpu".into(),
+                dest_db: "db".into(),
+                dest_rp: "autogen".into(),
+                dest_measurement: "mv_cpu".into(),
+                ch_fact_mv_name: "f".into(),
+                ch_series_mv_name: "s".into(),
+                created_at: String::new(),
+                backfill_on_create: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !hyperbytedb::application::mv_handoff::local_rollups_empty(
+            state.metadata.as_ref(),
+            state.query_port.as_ref(),
+        )
+        .await
+        .unwrap()
+    );
+
+    members
+        .write()
+        .await
+        .set_state(1, NodeState::Decommissioning);
+    let resp = client.get(format!("{url}/health")).send().await.unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["state"], "leaving", "{body}");
+}
+
+/// The queue goes with the volume: a write acknowledged here and still queued
+/// for a peer that was cut off would be lost.
+#[tokio::test]
+#[serial(chdb)]
+async fn a_leaving_node_first_delivers_the_writes_queued_for_its_peers() {
+    use hyperbytedb::adapters::cluster::hinted_handoff::HintedHandoff;
+    use hyperbytedb::adapters::cluster::peer_client::PeerClient;
+    use hyperbytedb::adapters::cluster::replication_log::ReplicationLog;
+    use hyperbytedb::domain::cluster::membership::{ClusterMembership, NodeInfo, NodeState};
+    use hyperbytedb::domain::cluster::replication_wire::ReplicationHintPayload;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, _flush) = setup(&dir);
+    let mut members = ClusterMembership::new();
+    for (node_id, node_state) in [(1, NodeState::Decommissioning), (2, NodeState::Active)] {
+        members.add_node(NodeInfo {
+            node_id,
+            addr: "127.0.0.1:1".into(),
+            state: node_state,
+            joined_at: 0,
+            last_heartbeat: 0,
+            needs_sync: false,
+            consecutive_misses: 0,
+        });
+    }
+    let members = Arc::new(tokio::sync::RwLock::new(members));
+    let log = ReplicationLog::open(dir.path().join("repl")).unwrap();
+    let hints = Arc::new(HintedHandoff::new(log.db().clone(), 100).unwrap());
+    let hint = ReplicationHintPayload {
+        database: "db".into(),
+        retention_policy: "autogen".into(),
+        precision: None,
+        line_body: b"cpu,host=a v=1 1".to_vec(),
+        version: 0,
+        applied_index: 0,
+    };
+    hints.enqueue_hint(2, &hint).unwrap();
+    let peers = PeerClient::new(
+        1,
+        "127.0.0.1:1".into(),
+        members.clone(),
+        Arc::new(log),
+        1,
+        8,
+        1,
+        1024,
+        Default::default(),
+    )
+    .with_hinted_handoff(hints.clone());
+    {
+        let state = Arc::get_mut(&mut state).unwrap();
+        state.membership = Some(members);
+        state.peer_client = Some(Arc::new(peers));
+    }
+    let (url, _handle) = start_server(state).await;
+    let health = || async {
+        let resp = reqwest::get(format!("{url}/health")).await.unwrap();
+        resp.json::<serde_json::Value>().await.unwrap()
+    };
+
+    assert_eq!(health().await["state"], "decommissioning");
+    let (key, _) = hints.peek(2, 1).unwrap().remove(0);
+    hints.remove(2, &key).unwrap();
+    assert_eq!(health().await["state"], "leaving");
 }
 
 #[tokio::test]

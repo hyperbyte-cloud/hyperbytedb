@@ -49,8 +49,10 @@ pub(crate) struct SelfReadiness {
 
 /// Whether this node still lacks rows its peers store, and so must not answer
 /// queries. With sharding, rows come with the regions and nothing is owed.
+/// (`shard_map` does not tell: the server gives an unsharded node a
+/// `DisabledShardMap`, never `None`.)
 pub(crate) fn copying_rows(state: &AppState) -> bool {
-    state.shard_map.is_none() && state.rows_copy.is_pending()
+    state.shard_routing.is_none() && state.rows_copy.is_pending()
 }
 
 fn health_body(status: &str, message: &str, readiness: SelfReadiness) -> String {
@@ -136,14 +138,20 @@ async fn maybe_self_retire_after_evacuation(state: &AppState) {
     if crate::application::mv_handoff::holds_regions_to_evacuate(&map, state.node_id, &dests) {
         return;
     }
-    match crate::application::mv_handoff::local_rollups_empty(
-        state.metadata.as_ref(),
-        state.query_port.as_ref(),
-    )
-    .await
-    {
+    // Without sharding every node rolls up every row itself: the others have
+    // the whole view, and no scheduler runs to ask for a handoff.
+    let rollups_gone = if state.shard_routing.is_none() {
+        Ok(true)
+    } else {
+        crate::application::mv_handoff::local_rollups_empty(
+            state.metadata.as_ref(),
+            state.query_port.as_ref(),
+        )
+        .await
+    };
+    match rollups_gone {
         Ok(true) => {}
-        Ok(false) if !rollup_wait_expired(state) => {
+        Ok(false) if !retire_wait_expired(state) => {
             tracing::info!(
                 node_id = state.node_id,
                 "evacuated but view rollups not handed off yet; not retiring yet"
@@ -173,6 +181,32 @@ async fn maybe_self_retire_after_evacuation(state: &AppState) {
         );
         return;
     }
+    // So do writes a peer has not taken yet, such as one cut off from here.
+    if let Some(peers) = &state.peer_client {
+        let ids: Vec<u64> = {
+            let m = membership.read().await;
+            m.replication_peers(state.node_id)
+                .iter()
+                .map(|p| p.node_id)
+                .collect()
+        };
+        let owed = peers.undelivered(&ids);
+        if owed > 0 && !retire_wait_expired(state) {
+            tracing::info!(
+                node_id = state.node_id,
+                owed,
+                "evacuated but still delivering writes to peers; not retiring yet"
+            );
+            return;
+        }
+        if owed > 0 {
+            tracing::error!(
+                node_id = state.node_id,
+                owed,
+                "peers never took their queued writes; retiring without delivering them"
+            );
+        }
+    }
     let mut m = membership.write().await;
     if m.transition(state.node_id, NodeState::Leaving) {
         counter!("hyperbytedb_shard_decommission_completed_total").increment(1);
@@ -183,19 +217,20 @@ async fn maybe_self_retire_after_evacuation(state: &AppState) {
     }
 }
 
-/// How long an evacuated node waits for its view rollups to be handed off
-/// before it retires anyway, matching the leader's give-up: a leader too old
-/// to ask for the handoff must not keep the node forever.
-const ROLLUP_HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How long an evacuated node waits for its view rollups to be handed off,
+/// and for its peers to take the writes queued for them, before it retires
+/// anyway. It matches the leader's give-up on the handoff: a leader too old to
+/// ask for it, or a peer that is gone, must not keep the node forever.
+const RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// True once this node has waited [`ROLLUP_HANDOFF_WAIT`] since it first
-/// found itself evacuated with rollups still here.
-fn rollup_wait_expired(state: &AppState) -> bool {
+/// True once this node has waited [`RETIRE_WAIT`] since it first
+/// found itself evacuated with rollups or queued writes still here.
+fn retire_wait_expired(state: &AppState) -> bool {
     state
         .rollup_wait_since
         .get_or_init(std::time::Instant::now)
         .elapsed()
-        >= ROLLUP_HANDOFF_WAIT
+        >= RETIRE_WAIT
 }
 
 /// GET /health - readiness check.

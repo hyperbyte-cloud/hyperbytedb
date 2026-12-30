@@ -166,7 +166,10 @@ impl ClusterBootstrap {
         let lacks_cluster_data =
             is_new_node && (config.node_id != 1 || cluster_already_bootstrapped(&config.raft_dir));
         // With sharding a node gets rows when it is given regions.
-        if lacks_cluster_data && !sharded {
+        if lacks_cluster_data
+            && !sharded
+            && crate::application::cluster::rows_copy::volume_is_new(&config.raft_dir)
+        {
             self.rows_copy.owe()?;
         }
         let owes_rows = !sharded && self.rows_copy.is_pending();
@@ -418,7 +421,51 @@ fn remember_cluster_bootstrapped(raft_dir: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod bootstrap_marker_tests {
-    use super::bootstrap_marker;
+    use super::{ClusterBootstrap, bootstrap_marker, remember_cluster_bootstrapped};
+    use std::sync::Arc;
+
+    /// Start node 1 with no data in a cluster it formed before; whether it
+    /// then owes a copy of its peers' rows.
+    async fn owes_a_copy(has_raft_store: bool) -> bool {
+        use crate::adapters::cluster::raft::log_store::RaftStore;
+        use crate::ports::{metadata::MetadataPort, wal::WalPort};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let path = |name: &str| data.join(name).to_string_lossy().into_owned();
+        let mut config = crate::config::HyperbytedbConfig::load(None)
+            .unwrap()
+            .cluster;
+        config.node_id = 1;
+        config.cluster_addr = "127.0.0.1:1".into();
+        config.peers = String::new();
+        config.raft_dir = path("raft");
+        config.replication_log_dir = path("replication");
+        let cluster =
+            ClusterBootstrap::init(&config, 1000, Default::default(), Default::default()).unwrap();
+        remember_cluster_bootstrapped(&config.raft_dir).unwrap();
+        if has_raft_store {
+            drop(RaftStore::open(&config.raft_dir, cluster.membership.clone()).unwrap());
+        }
+        let metadata: Arc<dyn MetadataPort> = Arc::new(
+            crate::adapters::metadata::rocksdb_meta::RocksDbMetadata::open(path("meta")).unwrap(),
+        );
+        let wal: Arc<dyn WalPort> =
+            Arc::new(crate::adapters::wal::rocksdb_wal::RocksDbWal::open(path("wal")).unwrap());
+        cluster
+            .run_startup_sync(&config, &metadata, &wal, None, 1000, None)
+            .await
+            .unwrap();
+        cluster.rows_copy.is_pending()
+    }
+
+    /// Restarted before anything was written, it refused every query for
+    /// want of rows that no peer had.
+    #[tokio::test]
+    async fn only_a_replaced_volume_owes_a_copy_not_a_restart_without_data() {
+        assert!(owes_a_copy(false).await);
+        assert!(!owes_a_copy(true).await);
+    }
 
     #[test]
     fn the_marker_is_outside_the_data_directory() {

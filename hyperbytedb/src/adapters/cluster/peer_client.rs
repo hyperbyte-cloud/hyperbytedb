@@ -955,6 +955,14 @@ impl PeerClient {
             .unwrap_or(0)
     }
 
+    /// Writes `peers` have not taken yet: queued for them as hints, or still
+    /// being sent (to any peer).
+    #[must_use]
+    pub fn undelivered(&self, peers: &[u64]) -> u64 {
+        let sending = self.inflight.count.load(Ordering::SeqCst) as u64;
+        sending + peers.iter().map(|id| self.pending_hints(*id)).sum::<u64>()
+    }
+
     /// Drain all queued hinted-handoff writes for `peer_id`, replaying
     /// them in FIFO order. A write leaves the queue only once the peer has
     /// accepted it; writes that still fail move to the back. Returns at once
