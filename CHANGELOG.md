@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retention.enabled = false`.
 - **Deduplicating reads were about 40x slower** with the per-field versions
   column: its map keys are now `String` (converted at startup).
+- **A write covering more than 100 days stopped flushing.** ClickHouse refused
+  the insert, and the node retried it forever with every later write waiting
+  behind it in the WAL. Backfills of any span are now stored; a node stuck on
+  one recovers when it starts on this version.
 - **Reads after a restart** deduplicated every range where parts overlap
   until the next write; they now use the stored overwrite log.
 
