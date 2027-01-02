@@ -216,7 +216,6 @@ pub async fn apply_transfer(
     metadata: &Arc<dyn MetadataPort>,
     wal: &Arc<dyn WalPort>,
     sink: Option<&Arc<dyn PointsSinkPort>>,
-    mv_service: Option<&crate::application::materialized_view_service::MaterializedViewService>,
     node_id: u64,
     req: &ShardTransferPayload,
     max_points: usize,
@@ -225,27 +224,13 @@ pub async fn apply_transfer(
         TransferPhase::Push => {
             apply_transfer_push(metadata, wal, sink, node_id, req, max_points).await
         }
-        TransferPhase::Ack => {
-            if let Some(mv) = mv_service
-                && let Err(e) = mv
-                    .purge_dest_partials_after_source_transfer(
-                        &req.db,
-                        &req.rp,
-                        &req.measurement,
-                        req.start,
-                        req.end,
-                    )
-                    .await
-            {
-                tracing::warn!(
-                    db = %req.db,
-                    measurement = %req.measurement,
-                    error = %e,
-                    "MV dest purge after transfer failed"
-                );
-            }
-            Ok(0)
-        }
+        // The rows are all here, and there is nothing left to do. Views'
+        // rollups stay as they are: pushed rows keep the node that ingested
+        // them, and a view rolls up only rows ingested on its own node, so
+        // none of them were rolled up again here. Deleting the rollups of
+        // the moved range lost what this node had ingested, and for a view
+        // that drops a tag, the other series in the same rollup too.
+        TransferPhase::Ack => Ok(0),
     }
 }
 
