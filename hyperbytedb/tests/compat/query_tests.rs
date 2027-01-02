@@ -1841,6 +1841,30 @@ async fn wildcard_aggregates_give_a_column_per_field() {
     assert_eq!((row[1].as_f64(), row[2].as_f64()), (Some(4.0), Some(2.5)));
 }
 
+/// A write covering more days than ClickHouse takes partitions in one insert
+/// by default (100) is stored. It failed every flush, and everything written
+/// after it waited behind it in the WAL.
+#[tokio::test]
+#[serial(chdb)]
+async fn a_write_spanning_hundreds_of_days_is_flushed() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let day = 86_400_000_000_000i64;
+    let t = 1_780_000_000_000_000_000i64;
+    let lines: Vec<String> = (0..400)
+        .map(|d| format!("m,host=a v={d} {}", t - d * day))
+        .collect();
+    ctx.write_and_flush("testdb", &lines.join("\n"))
+        .await
+        .unwrap();
+    ctx.write_and_flush("testdb", &format!("m,host=b v=1 {t}"))
+        .await
+        .unwrap();
+    let resp = ctx.query("testdb", "SELECT count(v) FROM m").await.unwrap();
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    assert_eq!(row[1].as_f64(), Some(401.0), "{row:?}");
+}
+
 /// After a restart, reads use the overwrite log the last process left
 /// before anything is written: they deduplicate only its ranges.
 #[tokio::test]

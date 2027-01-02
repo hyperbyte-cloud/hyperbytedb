@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chdb_rust::connection::Connection;
+use chdb_rust::format::OutputFormat;
 use parking_lot::{Mutex, RwLock};
 
 use crate::error::HyperbytedbError;
@@ -41,6 +42,12 @@ pub fn clamp_pool_size(size: usize) -> usize {
     }
 }
 
+/// Let one insert cover any number of days. Fact tables are partitioned by
+/// day, and ClickHouse refuses an insert into more than 100 partitions: a
+/// backfill write over a longer span is already acknowledged and in the WAL by
+/// then, so every flush failed on it and held all later writes behind it.
+const ALLOW_ANY_PARTITION_COUNT: &str = "SET max_partitions_per_insert_block = 0";
+
 type Slot = Arc<Mutex<Connection>>;
 
 /// Pool of independent chDB connections to one data directory.
@@ -58,15 +65,20 @@ pub struct ChdbConnectionPool {
 
 fn open_connection(data_path: &str, i: usize, of: usize) -> Result<Slot, HyperbytedbError> {
     let path_arg = format!("--path={data_path}");
-    let conn = Connection::open(&[&path_arg]).map_err(|e| {
-        HyperbytedbError::Chdb(
-            format!(
-                "failed to open chDB connection {} / {of} at {data_path}: {e}",
-                i + 1
+    let conn = Connection::open(&[&path_arg])
+        .and_then(|conn| {
+            conn.query(ALLOW_ANY_PARTITION_COUNT, OutputFormat::TabSeparated)?;
+            Ok(conn)
+        })
+        .map_err(|e| {
+            HyperbytedbError::Chdb(
+                format!(
+                    "failed to open chDB connection {} / {of} at {data_path}: {e}",
+                    i + 1
+                )
+                .into(),
             )
-            .into(),
-        )
-    })?;
+        })?;
     Ok(Arc::new(Mutex::new(conn)))
 }
 
@@ -203,7 +215,7 @@ mod tests {
         let pool = ChdbConnectionPool::open(dir.path().to_str().unwrap(), 2).expect("open");
         let select = |pool: &ChdbConnectionPool| {
             pool.with_connection(|conn: &Connection| {
-                conn.query("SELECT 1", chdb_rust::format::OutputFormat::TabSeparated)
+                conn.query("SELECT 1", OutputFormat::TabSeparated)
                     .expect("query");
             });
         };
@@ -238,7 +250,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 pool.with_connection(|conn: &Connection| {
-                    conn.query("SELECT 1", chdb_rust::format::OutputFormat::TabSeparated)
+                    conn.query("SELECT 1", OutputFormat::TabSeparated)
                         .expect("query");
                 })
             }));
