@@ -21,6 +21,10 @@ pub struct WriteAck {
 pub struct FactReadState {
     /// The latest-row table: per series, its newest time.
     pub latest: Option<String>,
+    /// Per series, its newest row, in the fact table's columns (a series
+    /// deleted since may still be there; it is not in `latest`). Only after
+    /// [`PointsSinkPort::prepare_latest_rows`].
+    pub latest_rows: Option<String>,
     /// The only time ranges, `[start, end)` in nanoseconds, where a
     /// `(series_id, time)` key can have more than one row, with the
     /// generation of that list (it rises when a range is added).
@@ -38,6 +42,10 @@ pub trait PointsSinkPort: Send + Sync {
     /// Before reading [`Self::fact_read_state`] for a table this process may
     /// not have written: load what the sink kept for it on disk.
     async fn prepare_reads(&self, _db: &str, _rp: &str, _measurement: &str) {}
+
+    /// Before a query for the last point of every series: keep those rows
+    /// ([`FactReadState::latest_rows`]) from here on, if this table's suit it.
+    async fn prepare_latest_rows(&self, _db: &str, _rp: &str, _measurement: &str) {}
 
     /// The current generation of [`FactReadState::overwrites`].
     fn overwrite_generation(&self, _db: &str, _rp: &str, _measurement: &str) -> Option<u64> {

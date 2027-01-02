@@ -192,6 +192,16 @@ pub fn unquoted_latest_table_name(db: &str, rp: &str, measurement: &str) -> Sani
     ))
 }
 
+/// Unquoted name of the cache of each series' newest row:
+/// `<fact>__hb_latest_rows`.
+#[must_use]
+pub fn unquoted_latest_rows_table_name(db: &str, rp: &str, measurement: &str) -> SanitizedIdent {
+    SanitizedIdent(format!(
+        "{}__hb_latest_rows",
+        unquoted_table_name(db, rp, measurement)
+    ))
+}
+
 /// Prefix of the materialized views that feed [`unquoted_latest_table_name`]
 /// (one per field set, suffixed with its fingerprint).
 #[must_use]

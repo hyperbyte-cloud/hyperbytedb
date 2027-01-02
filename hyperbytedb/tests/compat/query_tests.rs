@@ -1841,6 +1841,143 @@ async fn wildcard_aggregates_give_a_column_per_field() {
     assert_eq!((row[1].as_f64(), row[2].as_f64()), (Some(4.0), Some(2.5)));
 }
 
+/// The last point of every series comes from the kept newest rows, and is at
+/// every step what the fact table gives (a time condition makes the same
+/// query read that).
+#[tokio::test]
+#[serial(chdb)]
+async fn kept_newest_rows_always_match_the_fact_table() {
+    let mut ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    let s = 1_000_000_000i64;
+    async fn check(ctx: &TestContext, step: &str, kept: bool) {
+        for tag in ["", "host = 'a'"] {
+            let last = |time: &str| {
+                let terms: Vec<&str> = [tag, time].into_iter().filter(|c| !c.is_empty()).collect();
+                let cond = if terms.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", terms.join(" AND "))
+                };
+                format!("SELECT * FROM m {cond} GROUP BY host ORDER BY time DESC LIMIT 1")
+            };
+            let got = ctx.query("testdb", &last("")).await.unwrap();
+            let want = ctx.query("testdb", &last("time > 0")).await.unwrap();
+            // Series come in no particular order.
+            let sorted = |r: &hyperbytedb::domain::query_result::QueryResponse| {
+                let mut out: Vec<String> = r.results[0]
+                    .series
+                    .iter()
+                    .flatten()
+                    .map(|one| serde_json::to_string(one).unwrap())
+                    .collect();
+                out.sort();
+                out
+            };
+            assert_eq!(sorted(&got), sorted(&want), "{step} {tag}");
+        }
+        let state = ctx.points_sink.fact_read_state("testdb", "autogen", "m");
+        assert_eq!(state.latest_rows.is_some(), kept, "{step}: kept");
+    }
+    for (step, lines) in [
+        ("first", format!("m,host=a x=1,y=1 {t}\nm,host=b x=5 {t}")),
+        ("newer point", format!("m,host=a x=2 {}", t + 2 * s)),
+        ("older point, late", format!("m,host=a x=9,y=9 {}", t + s)),
+        (
+            "another field of the newest point",
+            format!("m,host=a y=3 {}", t + 2 * s),
+        ),
+        (
+            "overwritten newest point",
+            format!("m,host=a x=4 {}", t + 2 * s),
+        ),
+        ("new series", format!("m,host=c x=7 {}", t + 3 * s)),
+        ("new field", format!("m,host=a z=8 {}", t + 4 * s)),
+        (
+            "several rows a series",
+            (5..9)
+                .map(|i| format!("m,host=b x={i} {}", t + i * s))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    ] {
+        ctx.write_and_flush("testdb", &lines).await.unwrap();
+        check(&ctx, step, true).await;
+    }
+    ctx.query_port
+        .execute_sql("OPTIMIZE TABLE `testdb_autogen_m__hb_latest_rows` FINAL")
+        .await
+        .unwrap();
+    check(&ctx, "merged", true).await;
+
+    ctx.query(
+        "testdb",
+        &format!("DELETE FROM m WHERE time >= {}", t + 4 * s),
+    )
+    .await
+    .unwrap();
+    check(&ctx, "deleted newest points", true).await;
+
+    // Retention deletes with SQL of its own, from these two tables.
+    for table in ["testdb_autogen_m", "testdb_autogen_m__hb_latest"] {
+        ctx.query_port
+            .execute_sql(&format!(
+                "ALTER TABLE `{table}` DELETE WHERE time < fromUnixTimestamp64Nano(toInt64({}), 'UTC') SETTINGS mutations_sync = 2",
+                t + s
+            ))
+            .await
+            .unwrap();
+    }
+    check(&ctx, "series b expired", true).await;
+
+    ctx.restart_points_sink();
+    check(&ctx, "restarted", true).await;
+    ctx.write_and_flush("testdb", &format!("m,host=a x=11 {}", t + 20 * s))
+        .await
+        .unwrap();
+    check(&ctx, "written after the restart", true).await;
+}
+
+/// With a view of the user's on the fact table, two writes of one point stay
+/// two rows, and a table of one row a series would lose a field: last-point
+/// queries read the fact table, from the first write after the view too.
+#[tokio::test]
+#[serial(chdb)]
+async fn newest_rows_are_not_kept_under_a_user_view() {
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    let t = 1_780_000_000_000_000_000i64;
+    let last = "SELECT * FROM m GROUP BY host ORDER BY time DESC LIMIT 1";
+    ctx.write_and_flush("testdb", &format!("m,host=a x=1,y=1 {t}"))
+        .await
+        .unwrap();
+    ctx.query("testdb", last).await.unwrap();
+    let kept = || {
+        let state = ctx.points_sink.fact_read_state("testdb", "autogen", "m");
+        state.latest_rows.is_some()
+    };
+    assert!(kept());
+    for sql in [
+        "CREATE TABLE `seen` (`series_id` UInt64) ENGINE = MergeTree ORDER BY `series_id`",
+        "CREATE MATERIALIZED VIEW `seen_mv` TO `seen` AS SELECT `series_id` FROM `testdb_autogen_m`",
+    ] {
+        ctx.query_port.execute_sql(sql).await.unwrap();
+    }
+    ctx.write_and_flush("testdb", &format!("m,host=a x=2 {t}"))
+        .await
+        .unwrap();
+    assert!(!kept(), "forgotten by the overwrite");
+    let resp = ctx.query("testdb", last).await.unwrap();
+    assert!(!kept(), "not built again");
+    let row = &resp.results[0].series.as_ref().unwrap()[0].values[0];
+    assert_eq!(
+        (row[1].as_f64(), row[2].as_f64()),
+        (Some(2.0), Some(1.0)),
+        "{row:?}"
+    );
+}
+
 /// After a restart, reads use the overwrite log the last process left
 /// before anything is written: they deduplicate only its ranges.
 #[tokio::test]

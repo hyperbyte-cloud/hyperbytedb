@@ -2027,6 +2027,16 @@ async fn execute_local_measurement_query(
     if effective_mapping.is_some() {
         svc.points_sink.prepare_reads(db, rp, measurement).await;
     }
+    // Tombstoned rows are still in that table.
+    let mut last_points = tombstones.is_empty()
+        && effective_mapping
+            .as_ref()
+            .is_some_and(|m| to_clickhouse::reads_last_points(&effective_stmt, m));
+    if last_points {
+        svc.points_sink
+            .prepare_latest_rows(db, rp, measurement)
+            .await;
+    }
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -2045,7 +2055,11 @@ async fn execute_local_measurement_query(
         let latest = read_state
             .latest
             .as_ref()
-            .map(|table| to_clickhouse::LatestSource { table });
+            .map(|table| to_clickhouse::LatestSource {
+                table,
+                rows: read_state.latest_rows.as_deref().filter(|_| last_points),
+            });
+        let reads_latest_rows = latest.is_some_and(|l| l.rows.is_some());
         let series_join = effective_mapping
             .as_ref()
             .map(|_| to_clickhouse::SeriesJoin {
@@ -2064,6 +2078,15 @@ async fn execute_local_measurement_query(
         )?;
         sql = inject_tombstone_predicates(sql, &tombstones);
         let out = run_series_query(svc, &sql, measurement, epoch, &resolved_group_by_tags).await;
+        if reads_latest_rows {
+            let Err(e) = out else {
+                return out;
+            };
+            // Replaced or out of date since the state was read.
+            tracing::debug!(measurement, error = %e, "newest-row table not readable; reading the fact table");
+            last_points = false;
+            continue;
+        }
         let Some((generation, used)) = read_state.overwrites else {
             return out;
         };

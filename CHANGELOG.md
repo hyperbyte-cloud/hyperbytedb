@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   InfluxDB names them (`mean_usage_user`). `last(*)` and `max(*)` failed
   before, and `count(*)` returned a single count.
 
+### Changed
+
+- **The last point of every series no longer slows down as data is merged.**
+  `SELECT * ... GROUP BY <tag> ORDER BY time DESC LIMIT 1` took 2.5 s on a
+  merged day of 4,000 hosts (4 clients, 4 CPUs) and now takes 52 ms. The first
+  such query on a measurement of up to 10,000 series builds a table of their
+  newest rows (`<fact>__hb_latest_rows`), which inserts then keep current until
+  it goes unread for an hour; ingest was about 2% slower meanwhile.
+
 ### Fixed
 
 - **Deduplicating reads were about 40x slower** with the per-field versions

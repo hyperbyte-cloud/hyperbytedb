@@ -42,10 +42,11 @@ use arrow::datatypes::{Int64Type, TimestampNanosecondType, UInt64Type};
 use arrow::record_batch::RecordBatch;
 use metrics::counter;
 
+use crate::adapters::chdb::latest_rows::{self, LatestRows, MAX_SERIES};
 use crate::adapters::chdb::session::SharedSession;
 use crate::domain::chdb_naming::{
-    FIELD_SEQS, field_seq_sql, latest_mv_prefix, quote_backticks, unquoted_latest_table_name,
-    unquoted_overwrites_table_name, unquoted_table_name,
+    FIELD_SEQS, field_seq_sql, latest_mv_prefix, quote_backticks, unquoted_latest_rows_table_name,
+    unquoted_latest_table_name, unquoted_overwrites_table_name, unquoted_table_name,
 };
 use crate::error::HyperbytedbError;
 pub use crate::ports::points_sink::FactReadState;
@@ -96,6 +97,26 @@ impl FactExtras {
         self.table(db, rp, m).prepare_reads(session).await;
     }
 
+    /// See [`TableExtras::prepare_latest_rows`]. Inserts wait for the build,
+    /// so it misses none; clients do not, as their writes end at the WAL.
+    pub async fn prepare_latest_rows(&self, session: &dyn ExtrasSql, db: &str, rp: &str, m: &str) {
+        let t = self.table(db, rp, m);
+        if t.rows.begin_build().is_none() {
+            return;
+        }
+        let _gate = t.gate.write().await;
+        let Some(epoch) = t.rows.begin_build() else {
+            return;
+        };
+        let started = Instant::now();
+        let usable = t.prepare_latest_rows(session).await.unwrap_or_else(|e| {
+            tracing::warn!(table = %t.fact, error = %e, "newest-row table not built; last-point queries read the fact table");
+            false
+        });
+        tracing::debug!(table = %t.fact, usable, elapsed = ?started.elapsed(), "newest-row table build");
+        t.rows.built(epoch, usable);
+    }
+
     /// See [`FactReadState`]. Empty for a table this process has neither
     /// written nor [prepared for reads](Self::prepare_reads).
     pub fn read_state(&self, db: &str, rp: &str, measurement: &str) -> FactReadState {
@@ -127,6 +148,7 @@ impl FactExtras {
             )
             .await?;
         }
+        run(session, format!("DROP TABLE IF EXISTS {}", t.rows.table)).await?;
         run(session, format!("DROP TABLE IF EXISTS {}", t.latest)).await?;
         run(session, format!("DROP TABLE IF EXISTS {}", t.overwrites)).await
     }
@@ -137,6 +159,7 @@ impl FactExtras {
         let t = self.table(db, rp, m);
         let _g = t.gate.write().await;
         t.state.write().latest_ready = false;
+        t.rows.forget();
         let _ = run(
             session,
             format!("ALTER TABLE {} MODIFY COMMENT 'hb:stale'", t.latest),
@@ -208,6 +231,8 @@ pub struct TableExtras {
     in_flight: parking_lot::Mutex<InFlight>,
     landed: tokio::sync::Notify,
     state: parking_lot::RwLock<State>,
+    /// Each series' newest row, while queries ask for it.
+    rows: LatestRows,
     /// Bumped whenever an overwrite range is logged.
     generation: AtomicU64,
     /// [`Self::prepare_reads`] has run.
@@ -243,6 +268,9 @@ impl TableExtras {
             in_flight: parking_lot::Mutex::new(InFlight::default()),
             landed: tokio::sync::Notify::new(),
             state: parking_lot::RwLock::new(State::default()),
+            rows: LatestRows::new(quote_backticks(
+                unquoted_latest_rows_table_name(db, rp, measurement).as_str(),
+            )),
             generation: AtomicU64::new(0),
             reads_prepared: AtomicBool::new(false),
         }
@@ -259,6 +287,7 @@ impl TableExtras {
             s.latest_ready = false;
             s.tracking = None;
         }
+        self.rows.forget();
         let _ = run(
             session,
             format!("ALTER TABLE {} MODIFY COMMENT 'hb:stale'", self.latest),
@@ -273,6 +302,7 @@ impl TableExtras {
         }
         FactReadState {
             latest: Some(self.latest.clone()),
+            latest_rows: self.rows.for_read(),
             overwrites: s.tracking.as_ref().map(|t| {
                 (
                     self.generation.load(Ordering::Acquire),
@@ -312,6 +342,70 @@ impl TableExtras {
         if ready && let Err(e) = self.setup(session).await {
             tracing::warn!(table = %self.fact, error = %e, "overwrite log not loaded for reads; reads deduplicate overlapping parts until the first write");
         }
+    }
+
+    /// Build the table of each series' newest row ([`LatestRows`]) if it is
+    /// not there, for the query about to read it. Left alone when the table
+    /// has too many series, when this process does not screen its inserts,
+    /// and when a user view on it keeps writes of one point unmerged: a
+    /// series' newest point could then be several rows, of which the table
+    /// keeps one.
+    async fn prepare_latest_rows(&self, session: &dyn ExtrasSql) -> Result<bool, HyperbytedbError> {
+        let usable = {
+            let s = self.state.read();
+            !s.broken
+                && s.latest_ready
+                && s.tracking
+                    .as_ref()
+                    .is_some_and(|t| t.complete && t.watermarks.len() <= MAX_SERIES)
+        };
+        if !usable || self.has_other_views(session).await? {
+            return Ok(false);
+        }
+        let rows = &self.rows.table;
+        run(session, format!("DROP TABLE IF EXISTS {rows}")).await?;
+        run(session, latest_rows::build_create_sql(rows, &self.fact)).await?;
+        run(
+            session,
+            latest_rows::build_fill_sql(rows, &self.fact, &self.latest),
+        )
+        .await?;
+        let repeated = scalar_u64(
+            session,
+            &format!("SELECT count() - uniqExact(`series_id`) FROM {rows}"),
+        )
+        .await?;
+        Ok(repeated == 0)
+    }
+
+    /// Feed `batch`, just stored, to the table of newest rows if queries use
+    /// it. Called before the insert lands, so writes of one point arrive in
+    /// the order they were merged. A failure only forgets the table.
+    pub async fn feed_latest_rows<F, Fut>(&self, batch: &RecordBatch, insert: F)
+    where
+        F: FnOnce(String, RecordBatch) -> Fut,
+        Fut: std::future::Future<Output = Result<(), HyperbytedbError>>,
+    {
+        let series = match self.state.read().tracking.as_ref() {
+            Some(t) if t.complete => t.watermarks.len(),
+            _ => usize::MAX,
+        };
+        if !self.rows.wants_rows(series) {
+            return;
+        }
+        let fed = match batch_keys(batch).and_then(|k| latest_rows::newest_rows(batch, &k)) {
+            Ok(newest) => insert(self.rows.table.clone(), newest).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = fed {
+            tracing::warn!(table = %self.fact, error = %e, "newest rows not kept; last-point queries read the fact table");
+            self.rows.forget();
+        }
+    }
+
+    /// The fact table's columns changed: see [`LatestRows::forget`].
+    pub fn columns_changed(&self) {
+        self.rows.forget();
     }
 
     /// Whether [`Self::ensure`] has nothing to do.
@@ -609,6 +703,7 @@ impl TableExtras {
         times.dedup();
         counter!("hyperbytedb_overwrites_total").increment(times.len() as u64);
         self.log_windows(session, &windows_of(&times)).await?;
+        self.rows.forget();
         Ok(Repeated::Logged)
     }
 
@@ -657,6 +752,7 @@ impl TableExtras {
         if self.has_other_views(session).await? {
             // A user view on this table sees each insert once: merged rows
             // would roll up fields the earlier write already counted.
+            self.rows.forget();
             return Ok(batch);
         }
         merge_stored(batch, &keys, &stored)

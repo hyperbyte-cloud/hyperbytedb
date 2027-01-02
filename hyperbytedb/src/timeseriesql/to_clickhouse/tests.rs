@@ -1906,6 +1906,7 @@ fn translate_series_latest(stmt: &SelectStatement, m: &ColumnMapping) -> String 
             dedup_windows: Some(&[]),
             latest: Some(LatestSource {
                 table: "`mydb_autogen_cpu__hb_latest`",
+                rows: None,
             }),
         }),
         None,
@@ -1937,5 +1938,51 @@ fn last_point_per_series_takes_newest_times_from_the_latest_rows() {
     ] {
         let sql = translate_series_latest(&parse_select(q), &m);
         assert!(!sql.contains("__hb_latest"), "{q}\n{sql}");
+    }
+}
+
+/// With the newest rows themselves kept, only that table is read: the newest
+/// of each series, for series that still exist. Anything but the last point
+/// of every series reads the fact table.
+#[test]
+fn last_point_per_series_reads_the_kept_rows() {
+    let m = cpu_mapping();
+    let (table, series) = (test_table(), test_series_table());
+    let sql = |q: &str, force: bool| {
+        translate_native_table(
+            &parse_select(q),
+            table.as_str(),
+            Some(&m),
+            Some(SeriesJoin {
+                table: &series,
+                force,
+                tag_columns: &[],
+                dedup_windows: Some(&[]),
+                latest: Some(LatestSource {
+                    table: "`l`",
+                    rows: Some("`r`"),
+                }),
+            }),
+            None,
+        )
+        .unwrap()
+    };
+    let last = r#"SELECT * FROM cpu WHERE host = 'a' GROUP BY * ORDER BY time DESC LIMIT 1"#;
+    let out = sql(last, false);
+    assert!(out.contains("max(`time`) FROM `r` WHERE"), "{out}");
+    assert!(
+        out.contains("`series_id` IN (SELECT `series_id` FROM `l`)"),
+        "{out}"
+    );
+    assert!(!out.contains(&format!("FROM {}", table.as_str())), "{out}");
+    // Tombstones apply to fact rows.
+    assert!(!sql(last, true).contains("`r`"));
+    for q in [
+        "SELECT * FROM cpu WHERE time > 0 GROUP BY host ORDER BY time DESC LIMIT 1",
+        "SELECT * FROM cpu GROUP BY host LIMIT 1",
+        "SELECT * FROM cpu GROUP BY host ORDER BY time DESC LIMIT 2",
+        "SELECT * FROM cpu WHERE usage_idle > 1 GROUP BY host ORDER BY time DESC LIMIT 1",
+    ] {
+        assert!(!sql(q, false).contains("`r`"), "{q}");
     }
 }
