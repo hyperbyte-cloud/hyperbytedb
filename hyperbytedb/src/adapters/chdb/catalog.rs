@@ -181,6 +181,20 @@ pub async fn add_field_seqs_columns(session: &SharedSession) -> Result<usize, Hy
     Ok(changed)
 }
 
+/// Cancel retention deletes an earlier build left unfinished. They compared
+/// `time` with a bare number of nanoseconds, which every row is below: one
+/// that resumed here would empty its table.
+pub async fn cancel_unconverted_retention_deletes(
+    session: &SharedSession,
+) -> Result<(), HyperbytedbError> {
+    execute_statement(
+        session,
+        "KILL MUTATION WHERE database = currentDatabase() AND NOT is_done \
+         AND match(command, 'DELETE WHERE time < [0-9]+') ASYNC",
+    )
+    .await
+}
+
 fn repair_atomic_default_symlink(session_path: &Path) -> Result<(), HyperbytedbError> {
     let default_sql_path = session_path.join("metadata/default.sql");
     let default_meta = session_path.join("metadata/default");
