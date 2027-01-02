@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Retention deleted every row, not only expired ones.** A retention policy
+  with a finite duration emptied its measurements on each sweep (at startup and
+  every 12 hours by default), or failed. It now deletes only rows older than the
+  duration. Rows already deleted are not recovered. Until upgrading, set
+  `retention.enabled = false`.
 - **Deduplicating reads were about 40x slower** with the per-field versions
   column: its map keys are now `String` (converted at startup).
 - **A write covering more than 100 days stopped flushing.** ClickHouse refused

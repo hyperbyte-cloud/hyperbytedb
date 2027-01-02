@@ -1865,6 +1865,98 @@ async fn a_write_spanning_hundreds_of_days_is_flushed() {
     assert_eq!(row[1].as_f64(), Some(401.0), "{row:?}");
 }
 
+/// The retention service deletes expired rows from real tables, keeps the
+/// rest, and leaves no failed mutation to block later deletes.
+#[tokio::test]
+#[serial(chdb)]
+async fn retention_deletes_expired_rows() {
+    use hyperbytedb::application::retention_service::RetentionService;
+    use std::time::Duration;
+    let ctx = TestContext::new().unwrap();
+    ctx.metadata.create_database("testdb").await.unwrap();
+    ctx.query(
+        "testdb",
+        "ALTER RETENTION POLICY autogen ON testdb DURATION 1d",
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let day = 86_400_000_000_000i64;
+    ctx.write_and_flush(
+        "testdb",
+        &format!("m,host=a v=1 {}\nm,host=a v=2 {now}", now - 3 * day),
+    )
+    .await
+    .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let service = RetentionService::new(ctx.metadata.clone(), ctx.query_port.clone(), 1);
+    let run = tokio::spawn(async move { service.run(Duration::from_secs(3600), stopped).await });
+    let mut left = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let resp = ctx.query("testdb", "SELECT count(v) FROM m").await.unwrap();
+        left = resp.results[0].series.as_ref().unwrap()[0].values[0][1].as_f64();
+        if left == Some(1.0) {
+            break;
+        }
+    }
+    stop.send(true).unwrap();
+    run.await.unwrap();
+    let stuck = ctx
+        .query_port
+        .execute_sql("SELECT command, latest_fail_reason FROM system.mutations WHERE NOT is_done FORMAT TabSeparated")
+        .await
+        .unwrap();
+    let delete = ctx
+        .query("testdb", &format!("DELETE FROM m WHERE time >= {now}"))
+        .await;
+    assert_eq!(
+        left,
+        Some(1.0),
+        "rows left; stuck: {stuck}; a later DELETE: {delete:?}"
+    );
+    assert_eq!(stuck.trim(), "");
+    delete.unwrap();
+}
+
+/// A retention delete an earlier build left unfinished is cancelled at
+/// startup; other deletes are not.
+#[tokio::test]
+#[serial(chdb)]
+async fn unfinished_retention_deletes_of_earlier_builds_are_cancelled() {
+    use hyperbytedb::adapters::chdb::{
+        catalog::cancel_unconverted_retention_deletes, query_adapter::ChdbQueryAdapter,
+        session::SharedSession,
+    };
+    use hyperbytedb::ports::query::QueryPort;
+    let dir = tempfile::tempdir().unwrap();
+    let session = SharedSession::new_eager(dir.path().to_str().unwrap(), 1).unwrap();
+    let query = ChdbQueryAdapter::from_shared(session.clone(), 0);
+    let run = |sql: &'static str| query.execute_sql(sql);
+    run("CREATE TABLE `f` (`time` DateTime64(9, 'UTC'), `v` UInt64) ENGINE = MergeTree ORDER BY `time`")
+        .await
+        .unwrap();
+    run("INSERT INTO `f` VALUES (now64(9), 1)").await.unwrap();
+    // Kept from running, as a stopped process would leave them.
+    run("SYSTEM STOP MERGES `f`").await.unwrap();
+    run("ALTER TABLE `f` DELETE WHERE time < 1798797169059240237 SETTINGS mutations_sync = 0")
+        .await
+        .unwrap();
+    run("ALTER TABLE `f` DELETE WHERE time < fromUnixTimestamp64Nano(toInt64(5), 'UTC') SETTINGS mutations_sync = 0")
+        .await
+        .unwrap();
+    cancel_unconverted_retention_deletes(&session)
+        .await
+        .unwrap();
+    let left = run("SELECT command FROM system.mutations WHERE NOT is_done FORMAT TabSeparated")
+        .await
+        .unwrap();
+    assert!(
+        left.lines().count() == 1 && left.contains("fromUnixTimestamp64Nano"),
+        "{left}"
+    );
+}
+
 /// After a restart, reads use the overwrite log the last process left
 /// before anything is written: they deduplicate only its ranges.
 #[tokio::test]
