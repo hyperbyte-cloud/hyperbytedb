@@ -7,7 +7,7 @@ mod common;
 use common::sharding_cluster::*;
 use hyperbytedb::domain::series::series_id;
 use hyperbytedb::domain::sharding::{
-    MeasurementKey, ShardEpoch, ShardMapOp, ShardRegion, ShardTransferPayload, TransferPhase,
+    MeasurementKey, ShardEpoch, ShardMapOp, ShardRegion, ShardTransferPayload,
 };
 use hyperbytedb::ports::metadata::MetadataPort;
 use hyperbytedb::ports::query::QueryPort;
@@ -523,117 +523,67 @@ async fn sharded_mv_create_on_node_without_source_rows() {
     }
 }
 
+/// A region moving to a node leaves the rollups there alone: the moved series'
+/// own, and those of other series in a rollup they share. Nothing rolls the
+/// moved rows up again, so what the move deleted was lost.
 #[tokio::test]
 #[serial(chdb)]
-async fn sharded_mv_transfer_purge_dest_partials() {
+async fn a_region_move_keeps_view_rollups() {
     let dir = tempfile::tempdir().unwrap();
     let nodes =
         start_sharded_three_node_cluster(dir.path(), ShardedClusterOptions::default()).await;
     bootstrap_region_on_all_nodes(&nodes, "sharddb", "autogen", "metrics", vec![1, 2, 3], 1).await;
-
     let client = reqwest::Client::new();
     for node in &nodes {
         create_db(&client, &node.url, "sharddb").await;
     }
-
     let t = MV_MINUTE_ALIGNED_NS;
-    write_line(
-        &client,
-        &nodes[0].url,
-        "sharddb",
-        &format!("metrics,host=a value=4 {t}"),
-    )
-    .await;
-    write_line(
-        &client,
-        &nodes[0].url,
-        "sharddb",
-        &format!("metrics,host=b value=9 {t}"),
-    )
-    .await;
+    for (host, value) in [("a", 4), ("b", 9)] {
+        let line = format!("metrics,host={host} value={value} {t}");
+        let resp = write_line(&client, &nodes[0].url, "sharddb", &line).await;
+        assert!(resp.status().is_success());
+    }
     for node in &nodes {
         flush_node(node).await;
     }
-
-    let create_mv = r#"CREATE MATERIALIZED VIEW "mv_xfer" ON "sharddb" WITH BACKFILL AS SELECT sum("value") AS "value" INTO "metrics_xfer" FROM "metrics" GROUP BY time(1m), "host""#;
-    let resp = query_sql(&client, &nodes[0].url, "sharddb", create_mv).await;
-    assert!(
-        resp.status().is_success(),
-        "CREATE MV WITH BACKFILL failed: {}",
-        resp.text().await.unwrap_or_default()
-    );
-
-    let dest_table = "sharddb_autogen_metrics_xfer";
-    let before = chdb_row_count(nodes[0].query_port.as_ref(), dest_table).await;
-    assert!(
-        before >= 2,
-        "expected dest partials for both hosts before transfer, got {before}"
-    );
+    for (dest, tags) in [("by_host", r#", "host""#), ("all_hosts", "")] {
+        let sql = format!(
+            r#"CREATE MATERIALIZED VIEW "mv_{dest}" ON "sharddb" WITH BACKFILL AS SELECT sum("value") AS "value" INTO "{dest}" FROM "metrics" GROUP BY time(1m){tags}"#
+        );
+        let resp = query_sql(&client, &nodes[0].url, "sharddb", &sql).await;
+        assert!(resp.status().is_success(), "{sql}: {}", resp.status());
+    }
+    let sums = async || {
+        let mut out = Vec::new();
+        for q in [
+            format!(r#"SELECT sum("value") FROM "by_host" WHERE host = 'a' AND time = {t}"#),
+            format!(r#"SELECT sum("value") FROM "by_host" WHERE host = 'b' AND time = {t}"#),
+            format!(r#"SELECT sum("value") FROM "all_hosts" WHERE time = {t}"#),
+        ] {
+            let resp = query_sql(&client, &nodes[0].url, "sharddb", &q).await;
+            let body: serde_json::Value = resp.json().await.unwrap();
+            out.push(body["results"][0]["series"][0]["values"][0][1].as_f64());
+        }
+        out
+    };
+    let want = vec![Some(4.0), Some(9.0), Some(13.0)];
+    assert_eq!(sums().await, want, "before the move");
 
     let sid_a = series_id("metrics", &host_tag("a"));
-    let ack = ShardTransferPayload {
-        db: "sharddb".into(),
-        rp: "autogen".into(),
-        measurement: "metrics".into(),
-        region_id: 1,
-        start: sid_a,
-        end: sid_a.saturating_add(1),
-        epoch: ShardEpoch::default(),
-        phase: TransferPhase::Ack,
-        body: None,
-        source_node_id: nodes[0].node_id,
-        transfer_id: 1,
-        seq: 0,
-        done: true,
-        stage: false,
-    };
+    let ack = ShardTransferPayload::ack(
+        "sharddb",
+        "autogen",
+        "metrics",
+        1,
+        sid_a,
+        sid_a.saturating_add(1),
+        ShardEpoch::default(),
+        nodes[1].node_id,
+        1,
+    );
     let resp = post_shard_transfer(&client, &nodes[0].url, &ack).await;
-    assert!(
-        resp.status().is_success(),
-        "transfer ACK failed: {}",
-        resp.status()
-    );
-
-    assert!(
-        wait_for_chdb_row_count_at_most(nodes[0].query_port.as_ref(), dest_table, before - 1).await,
-        "expected dest partial purge after transfer ACK (before={before})"
-    );
-    let after = chdb_row_count(nodes[0].query_port.as_ref(), dest_table).await;
-    assert!(
-        after < before,
-        "expected fewer dest rows after transfer ACK (before={before}, after={after})"
-    );
-
-    let q_a = query_sql(
-        &client,
-        &nodes[0].url,
-        "sharddb",
-        &format!(r#"SELECT sum("value") FROM "metrics_xfer" WHERE host = 'a' AND time = {t}"#),
-    )
-    .await;
-    assert!(q_a.status().is_success());
-    let body_a: serde_json::Value = q_a.json().await.unwrap();
-    // Purged: no series, or a sum of null. (Not a substring check: the
-    // time column's own digits include a 4.)
-    let sum_a = &body_a["results"][0]["series"][0]["values"][0][1];
-    assert!(
-        sum_a.is_null(),
-        "host=a dest partials should be purged, got: {body_a}"
-    );
-
-    let q_b = query_sql(
-        &client,
-        &nodes[0].url,
-        "sharddb",
-        &format!(r#"SELECT sum("value") FROM "metrics_xfer" WHERE host = 'b' AND time = {t}"#),
-    )
-    .await;
-    assert!(q_b.status().is_success());
-    let body_b = q_b.text().await.unwrap();
-    assert!(
-        body_b.contains("9"),
-        "host=b dest partials should remain after ranged purge, got: {body_b}"
-    );
+    assert!(resp.status().is_success(), "ack: {}", resp.status());
+    assert_eq!(sums().await, want, "after the move");
 }
 
 /// A `SET` on one node reaches every node's stored settings.

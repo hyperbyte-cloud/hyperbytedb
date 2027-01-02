@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Deduplicating reads were about 40x slower** with the per-field versions
   column: its map keys are now `String` (converted at startup).
+- **A sharded region move deleted materialized view rollups** on the node it
+  moved to, including those of other series sharing a rollup (sharding is
+  experimental and off by default).
 - **Reads after a restart** deduplicated every range where parts overlap
   until the next write; they now use the stored overwrite log.
 

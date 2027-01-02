@@ -1291,7 +1291,6 @@ async fn apply_shard_transfer(
         &state.metadata,
         &state.wal,
         Some(&state.points_sink),
-        Some(state.mv_service.as_ref()),
         state.node_id,
         &req,
         state.max_points_per_request,

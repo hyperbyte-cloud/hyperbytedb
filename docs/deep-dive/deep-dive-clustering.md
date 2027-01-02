@@ -807,7 +807,7 @@ Region transfers move vacated `series_id` ranges **before** split/map mutations 
 
 1. **Push** — source exports WAL tail + flushed chDB rows in chunked `/internal/shard/transfer` payloads (`transfer_id`, `seq`, `done`).
 2. **Split / rebalance / merge** — Raft commits the shard-map change (epoch CAS on Split/Merge).
-3. **Ack** — source sends Ack to the destination primary; destination purges stale materialized-view partials for the vacated range.
+3. **Ack** — source sends Ack to the destination primary. Materialized-view rollups are left alone: each row is rolled up only on the node that ingested it, so moved rows are not rolled up again.
 4. **Drop** — source deletes range-scoped series metadata and issues chDB `DELETE` for the vacated fact/series tables.
 
 The scheduler holds a **per-region operator lock** while split/merge/rebalance/failover/transfer runs; `schedule_limit` counts live operators, not per-tick slots.
@@ -898,7 +898,7 @@ When sharding is enabled, materialized views use the same per-node ClickHouse MV
 
 On create, both source and destination measurements are bootstrapped into the shard map. MV definitions replicate through Raft like other schema mutations; each node reconciles local ClickHouse MV objects on startup.
 
-After a **region transfer**, destination partial rows sourced from transferred `series_id` ranges are purged on the ACK phase so stale rollups do not linger on vacated peers.
+After a **region transfer**, rollups stay on the nodes that made them. Moved rows keep the id of the node that ingested them, and a view rolls up only rows ingested on its own node, so they count once.
 
 ### Metrics
 
