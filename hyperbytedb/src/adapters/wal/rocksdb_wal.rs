@@ -143,6 +143,162 @@ impl Default for RocksDbWalOptions {
     }
 }
 
+fn block_options() -> BlockBasedOptions {
+    // The WAL is a sequential write/scan workload — point lookups are
+    // rare and the data is short-lived (truncated as soon as it lands
+    // in a parquet flush). A small block cache is sufficient because
+    // the OS page cache covers warm reads. The dominant cost is
+    // memtable footprint, which we bound at 4 × 64 MiB = 256 MiB per
+    // CF — large enough to absorb tens of seconds of bursty ingest at
+    // our peak rates without forcing a flush, and to give the
+    // group-commit batcher in `BatchingWal` enough headroom to
+    // coalesce many concurrent appenders into a single
+    // `db.write(WriteBatch)`.
+    let cache = Cache::new_lru_cache(16 * 1024 * 1024);
+    let mut block_opts = BlockBasedOptions::default();
+    block_opts.set_block_cache(&cache);
+    block_opts.set_block_size(16 * 1024);
+    block_opts
+}
+
+fn db_options(block_opts: &BlockBasedOptions) -> Options {
+    // `available_parallelism` reports logical CPUs (e.g. 48 on a
+    // many-core ingest box). We previously capped background-jobs at
+    // 8, which floored compaction/flush throughput on large hosts and
+    // produced write stalls under sustained ingest. The cap is gone
+    // — RocksDB only spawns background work when there's actually a
+    // job to run, so giving it the full parallelism budget costs
+    // nothing at idle and unblocks tail latency at peak.
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get() as i32)
+        .unwrap_or(4)
+        .max(2);
+
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    // Compressed, though WAL entries live only until the next flush: the
+    // bytes written are what a node is bound by on a shared disk. With
+    // no compression (ec65682, to save the ~9% of CPU ZSTD compaction
+    // took) n3's NVMe ran 69-75% busy at 490-540 MB/s for 6 nodes and
+    // writes fell to 0.72-1.02M points/s with ~1M forwards refused at
+    // capacity per run; compressed, 32-34% busy at 320-340 MB/s and
+    // 1.47-1.51M points/s (interleaved A/B, fresh 6-node clusters).
+    opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
+    opts.set_block_based_table_factory(block_opts);
+    // 64 MiB memtable × 4 = 256 MiB worst-case footprint. The bigger
+    // memtable lets concurrent appenders accumulate writes for longer
+    // before a flush, and 4 buffers (vs the old 2) means we don't
+    // stall the writer when one memtable is being flushed.
+    opts.set_write_buffer_size(64 * 1024 * 1024);
+    opts.set_max_write_buffer_number(4);
+    // Wait until at least 2 memtables are full before merging+flushing,
+    // which produces fewer, larger SSTs and reduces L0 file count.
+    opts.set_min_write_buffer_number_to_merge(2);
+    // Group-commit + concurrent memtable writers. Lets RocksDB overlap WAL
+    // append with memtable insert under load — biggest single-write win on
+    // the hot WAL path. Concurrent memtable write is required for
+    // pipelined write to actually parallelize writers.
+    opts.set_enable_pipelined_write(true);
+    opts.set_allow_concurrent_memtable_write(true);
+    opts.set_enable_write_thread_adaptive_yield(true);
+    // Background compaction / flush threads. We expose the full host
+    // parallelism here; previously this was clamped at 8 which choked
+    // compaction on 48-core ingest hosts and produced write stalls.
+    opts.increase_parallelism(parallelism);
+    opts.set_max_background_jobs(parallelism);
+    // Leveled compaction with dynamic level sizes self-tunes the
+    // L1..Ln byte budgets based on the current bottom-level size,
+    // which keeps space-amplification in the ~1.1x range without
+    // manual retuning as ingest rate changes.
+    opts.set_level_compaction_dynamic_level_bytes(true);
+    // 64 MiB SSTs strike a balance between merge cost (smaller is
+    // cheaper to rewrite) and metadata overhead (larger means fewer
+    // open file handles + faster scans).
+    opts.set_target_file_size_base(64 * 1024 * 1024);
+    opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
+    // Hint the OS to fsync in 1 MiB chunks instead of dumping a whole
+    // SST/WAL at once, which smooths write latency tails.
+    opts.set_bytes_per_sync(1024 * 1024);
+    opts.set_wal_bytes_per_sync(1024 * 1024);
+    // Cap RocksDB's own WAL footprint and rotation noise. Bumped
+    // alongside the bigger memtable budget so a single rotation
+    // covers a full memtable's worth of writes.
+    opts.set_max_total_wal_size(512 * 1024 * 1024);
+    opts.set_keep_log_file_num(10);
+    // Bound open SSTs explicitly so file-descriptor pressure doesn't
+    // surprise ops on hosts with low ulimits. -1 (the default) is
+    // unbounded.
+    opts.set_max_open_files(1024);
+    opts
+}
+
+fn wal_cf_options(block_opts: &BlockBasedOptions) -> Options {
+    let mut wal_cf_opts = Options::default();
+    wal_cf_opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    wal_cf_opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
+    wal_cf_opts.set_block_based_table_factory(block_opts);
+    wal_cf_opts.set_write_buffer_size(64 * 1024 * 1024);
+    wal_cf_opts.set_max_write_buffer_number(4);
+    wal_cf_opts.set_min_write_buffer_number_to_merge(2);
+    wal_cf_opts.set_level_compaction_dynamic_level_bytes(true);
+    wal_cf_opts.set_target_file_size_base(64 * 1024 * 1024);
+    wal_cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
+    wal_cf_opts
+}
+
+/// The last assigned sequence. Prefer the actual tail of the WAL CF (cheap:
+/// one reverse-iterator step) so we no longer need to write `last_seq` on
+/// every append. Fall back to the persisted meta value, which is updated on
+/// truncate, for the case where the WAL CF is empty after a `truncate_before`
+/// of every entry.
+fn last_sequence(db: &DB) -> Result<u64, HyperbytedbError> {
+    let wal_cf = db
+        .cf_handle(WAL_CF)
+        .ok_or_else(|| HyperbytedbError::Wal("wal column family not found".into()))?;
+    let mut iter = db.iterator_cf(&wal_cf, IteratorMode::End);
+    Ok(match iter.next() {
+        Some(Ok((key, _))) if key.len() == 8 => be_bytes_to_u64(&key),
+        Some(Err(e)) => {
+            return Err(HyperbytedbError::Wal(
+                crate::error::ChainedError::from_error(e),
+            ));
+        }
+        _ => {
+            let wal_meta_cf = db
+                .cf_handle(WAL_META_CF)
+                .ok_or_else(|| HyperbytedbError::Wal("wal_meta column family not found".into()))?;
+            match db.get_cf(&wal_meta_cf, LAST_SEQ_KEY) {
+                Ok(Some(v)) if v.len() == 8 => be_bytes_to_u64(&v),
+                Ok(_) => 0,
+                Err(e) => {
+                    return Err(HyperbytedbError::Wal(
+                        crate::error::ChainedError::from_error(e),
+                    ));
+                }
+            }
+        }
+    })
+}
+
+/// The oldest entry left, or past the last one (`last`): no entry below it.
+fn first_sequence(db: &DB, last: u64) -> Result<u64, HyperbytedbError> {
+    let wal_cf = db
+        .cf_handle(WAL_CF)
+        .ok_or_else(|| HyperbytedbError::Wal("wal column family not found".into()))?;
+    let mut iter = db.iterator_cf(&wal_cf, IteratorMode::Start);
+    Ok(match iter.next() {
+        Some(Ok((key, _))) if key.len() == 8 => be_bytes_to_u64(&key),
+        Some(Err(e)) => {
+            return Err(HyperbytedbError::Wal(
+                crate::error::ChainedError::from_error(e),
+            ));
+        }
+        _ => last.saturating_add(1),
+    })
+}
+
 impl RocksDbWal {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, HyperbytedbError> {
         Self::open_with_options(path, RocksDbWalOptions::default())
@@ -152,101 +308,11 @@ impl RocksDbWal {
         path: P,
         options: RocksDbWalOptions,
     ) -> Result<Self, HyperbytedbError> {
-        // The WAL is a sequential write/scan workload — point lookups are
-        // rare and the data is short-lived (truncated as soon as it lands
-        // in a parquet flush). A small block cache is sufficient because
-        // the OS page cache covers warm reads. The dominant cost is
-        // memtable footprint, which we bound at 4 × 64 MiB = 256 MiB per
-        // CF — large enough to absorb tens of seconds of bursty ingest at
-        // our peak rates without forcing a flush, and to give the
-        // group-commit batcher in `BatchingWal` enough headroom to
-        // coalesce many concurrent appenders into a single
-        // `db.write(WriteBatch)`.
-        let cache = Cache::new_lru_cache(16 * 1024 * 1024);
-        let mut block_opts = BlockBasedOptions::default();
-        block_opts.set_block_cache(&cache);
-        block_opts.set_block_size(16 * 1024);
-
-        // `available_parallelism` reports logical CPUs (e.g. 48 on a
-        // many-core ingest box). We previously capped background-jobs at
-        // 8, which floored compaction/flush throughput on large hosts and
-        // produced write stalls under sustained ingest. The cap is gone
-        // — RocksDB only spawns background work when there's actually a
-        // job to run, so giving it the full parallelism budget costs
-        // nothing at idle and unblocks tail latency at peak.
-        let parallelism = std::thread::available_parallelism()
-            .map(|n| n.get() as i32)
-            .unwrap_or(4)
-            .max(2);
-
-        let mut opts = Options::default();
-        opts.create_if_missing(true);
-        opts.create_missing_column_families(true);
-        // Compressed, though WAL entries live only until the next flush: the
-        // bytes written are what a node is bound by on a shared disk. With
-        // no compression (ec65682, to save the ~9% of CPU ZSTD compaction
-        // took) n3's NVMe ran 69-75% busy at 490-540 MB/s for 6 nodes and
-        // writes fell to 0.72-1.02M points/s with ~1M forwards refused at
-        // capacity per run; compressed, 32-34% busy at 320-340 MB/s and
-        // 1.47-1.51M points/s (interleaved A/B, fresh 6-node clusters).
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
-        opts.set_block_based_table_factory(&block_opts);
-        // 64 MiB memtable × 4 = 256 MiB worst-case footprint. The bigger
-        // memtable lets concurrent appenders accumulate writes for longer
-        // before a flush, and 4 buffers (vs the old 2) means we don't
-        // stall the writer when one memtable is being flushed.
-        opts.set_write_buffer_size(64 * 1024 * 1024);
-        opts.set_max_write_buffer_number(4);
-        // Wait until at least 2 memtables are full before merging+flushing,
-        // which produces fewer, larger SSTs and reduces L0 file count.
-        opts.set_min_write_buffer_number_to_merge(2);
-        // Group-commit + concurrent memtable writers. Lets RocksDB overlap WAL
-        // append with memtable insert under load — biggest single-write win on
-        // the hot WAL path. Concurrent memtable write is required for
-        // pipelined write to actually parallelize writers.
-        opts.set_enable_pipelined_write(true);
-        opts.set_allow_concurrent_memtable_write(true);
-        opts.set_enable_write_thread_adaptive_yield(true);
-        // Background compaction / flush threads. We expose the full host
-        // parallelism here; previously this was clamped at 8 which choked
-        // compaction on 48-core ingest hosts and produced write stalls.
-        opts.increase_parallelism(parallelism);
-        opts.set_max_background_jobs(parallelism);
-        // Leveled compaction with dynamic level sizes self-tunes the
-        // L1..Ln byte budgets based on the current bottom-level size,
-        // which keeps space-amplification in the ~1.1x range without
-        // manual retuning as ingest rate changes.
-        opts.set_level_compaction_dynamic_level_bytes(true);
-        // 64 MiB SSTs strike a balance between merge cost (smaller is
-        // cheaper to rewrite) and metadata overhead (larger means fewer
-        // open file handles + faster scans).
-        opts.set_target_file_size_base(64 * 1024 * 1024);
-        opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
-        // Hint the OS to fsync in 1 MiB chunks instead of dumping a whole
-        // SST/WAL at once, which smooths write latency tails.
-        opts.set_bytes_per_sync(1024 * 1024);
-        opts.set_wal_bytes_per_sync(1024 * 1024);
-        // Cap RocksDB's own WAL footprint and rotation noise. Bumped
-        // alongside the bigger memtable budget so a single rotation
-        // covers a full memtable's worth of writes.
-        opts.set_max_total_wal_size(512 * 1024 * 1024);
-        opts.set_keep_log_file_num(10);
-        // Bound open SSTs explicitly so file-descriptor pressure doesn't
-        // surprise ops on hosts with low ulimits. -1 (the default) is
-        // unbounded.
-        opts.set_max_open_files(1024);
-
-        let mut wal_cf_opts = Options::default();
-        wal_cf_opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        wal_cf_opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
-        wal_cf_opts.set_block_based_table_factory(&block_opts);
-        wal_cf_opts.set_write_buffer_size(64 * 1024 * 1024);
-        wal_cf_opts.set_max_write_buffer_number(4);
-        wal_cf_opts.set_min_write_buffer_number_to_merge(2);
-        wal_cf_opts.set_level_compaction_dynamic_level_bytes(true);
-        wal_cf_opts.set_target_file_size_base(64 * 1024 * 1024);
-        wal_cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
+        let block_opts = block_options();
+        #[cfg_attr(not(madsim), allow(unused_mut))]
+        let mut opts = db_options(&block_opts);
+        #[cfg_attr(not(madsim), allow(unused_mut))]
+        let mut wal_cf_opts = wal_cf_options(&block_opts);
         let wal_meta_cf_opts = Options::default();
         #[cfg(madsim)]
         {
@@ -280,56 +346,8 @@ impl RocksDbWal {
 
         let db = Arc::new(db);
 
-        // Recover the last assigned sequence. Prefer the actual tail of the
-        // WAL CF (cheap: one reverse-iterator step) so we no longer need to
-        // write `last_seq` on every append. Fall back to the persisted meta
-        // value, which is updated on truncate, for the case where the WAL CF
-        // is empty after a `truncate_before` of every entry.
-        let seq = {
-            let wal_cf = db
-                .cf_handle(WAL_CF)
-                .ok_or_else(|| HyperbytedbError::Wal("wal column family not found".into()))?;
-            let mut iter = db.iterator_cf(&wal_cf, IteratorMode::End);
-            match iter.next() {
-                Some(Ok((key, _))) if key.len() == 8 => be_bytes_to_u64(&key),
-                Some(Err(e)) => {
-                    return Err(HyperbytedbError::Wal(
-                        crate::error::ChainedError::from_error(e),
-                    ));
-                }
-                _ => {
-                    let wal_meta_cf = db.cf_handle(WAL_META_CF).ok_or_else(|| {
-                        HyperbytedbError::Wal("wal_meta column family not found".into())
-                    })?;
-                    match db.get_cf(&wal_meta_cf, LAST_SEQ_KEY) {
-                        Ok(Some(v)) if v.len() == 8 => be_bytes_to_u64(&v),
-                        Ok(_) => 0,
-                        Err(e) => {
-                            return Err(HyperbytedbError::Wal(
-                                crate::error::ChainedError::from_error(e),
-                            ));
-                        }
-                    }
-                }
-            }
-        };
-
-        // The oldest entry left, or past the last one: no entry below it.
-        let first = {
-            let wal_cf = db
-                .cf_handle(WAL_CF)
-                .ok_or_else(|| HyperbytedbError::Wal("wal column family not found".into()))?;
-            let mut iter = db.iterator_cf(&wal_cf, IteratorMode::Start);
-            match iter.next() {
-                Some(Ok((key, _))) if key.len() == 8 => be_bytes_to_u64(&key),
-                Some(Err(e)) => {
-                    return Err(HyperbytedbError::Wal(
-                        crate::error::ChainedError::from_error(e),
-                    ));
-                }
-                _ => seq.saturating_add(1),
-            }
-        };
+        let seq = last_sequence(&db)?;
+        let first = first_sequence(&db, seq)?;
 
         let markers_at_open = read_delete_markers(&db)?;
         let delete_markers = markers_at_open.len() as u64;

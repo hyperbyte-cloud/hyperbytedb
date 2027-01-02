@@ -747,8 +747,11 @@ pub async fn split_field_type_conflicts(
 /// and shared by the name guard and [`prepare_batch_metadata_with_schema`].
 #[derive(Debug, Default)]
 pub struct BatchSchema {
-    pub measurements: HashMap<String, (HashMap<String, u8>, BTreeSet<String>)>,
+    pub measurements: MeasurementSchemas,
 }
+
+/// Per measurement, its field types and tag keys.
+type MeasurementSchemas = HashMap<String, (HashMap<String, u8>, BTreeSet<String>)>;
 
 impl BatchSchema {
     /// # Errors
@@ -833,114 +836,82 @@ pub async fn prepare_batch_metadata_with_schema(
     prepare_batch_metadata_inner(metadata, db, rp, points, Some(schema), limits, schema_cache).await
 }
 
-async fn prepare_batch_metadata_inner(
+/// A batch whose measurements are all known, with their fields and tags:
+/// field types are unchanged, so only tag values not seen before are stored.
+async fn register_known_schema_batch(
+    metadata: &Arc<dyn MetadataPort>,
+    db: &str,
+    rp: &str,
+    measurements: &MeasurementSchemas,
+    fresh: &[&Point],
+    sc: &RegisteredSchema,
+) -> Result<(), HyperbytedbError> {
+    // Schema is known → field types are unchanged, check_field_types is redundant.
+    let all_tags_known = sc.all_tags_known(db, rp, fresh);
+    if all_tags_known {
+        // Full cache hit: zero I/O.
+        sc.mark_series_seen(db, rp, fresh);
+        metrics::counter!("hyperbytedb_ingest_schema_cache_hits_total").increment(1);
+        return Ok(());
+    }
+
+    // Schema hit but novel tag values — persist before updating the cache.
+    // Tag values are only needed for SHOW TAG VALUES queries, not write
+    // correctness, but import-style bulk loads query metadata immediately
+    // after the write returns.
+    let novel_hashes: Vec<(u64,)> = fresh
+        .iter()
+        .flat_map(|p| {
+            p.tags.iter().filter_map(move |(k, v)| {
+                let h = RegisteredSchema::hash_tag(db, rp, &p.measurement, k, v);
+                if !sc.is_tag_known_by_hash(h) {
+                    Some((h,))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    // Collect only truly novel tag values for persistence
+    let novel_set: HashSet<u64> = novel_hashes.iter().map(|(h,)| *h).collect();
+    let mut tag_batch_for_bg: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for meas_name in measurements.keys() {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut batch: Vec<(String, String)> = Vec::new();
+        for point in fresh.iter().filter(|pt| pt.measurement == *meas_name) {
+            for (k, v) in &point.tags {
+                let h = RegisteredSchema::hash_tag(db, rp, &point.measurement, k, v);
+                if novel_set.contains(&h) && seen.insert((k.clone(), v.clone())) {
+                    batch.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            tag_batch_for_bg.push((meas_name.clone(), batch));
+        }
+    }
+    if !tag_batch_for_bg.is_empty() {
+        metadata
+            .register_metadata_batch(db, rp, &[], &tag_batch_for_bg)
+            .await?;
+        sc.mark_tags(&novel_hashes);
+    }
+    sc.mark_series_seen(db, rp, fresh);
+    metrics::counter!("hyperbytedb_ingest_schema_cache_hits_total").increment(1);
+    Ok(())
+}
+
+/// Refuse a batch that would pass a cardinality limit or give a field another
+/// type than the stored one.
+async fn check_new_schema(
     metadata: &Arc<dyn MetadataPort>,
     db: &str,
     rp: &str,
     points: &[Point],
-    schema: Option<&BatchSchema>,
+    measurements: &MeasurementSchemas,
     limits: &IngestCardinalityLimits,
-    schema_cache: Option<&IngestSchemaCache>,
 ) -> Result<(), HyperbytedbError> {
-    let schema_cache = schema_cache.map(|c| c.at_epoch(metadata.registration_epoch()));
-    let schema_cache = schema_cache.as_deref();
-    // Series registration short-circuit: steady-state batches whose series are
-    // all already known skip the RocksDB registration round-trip entirely.
-    // Unknown subsets register per measurement; registration is an idempotent
-    // upsert, so a racing batch duplicating one new series is harmless.
-    //
-    // `fresh` is the points of series not seen before. A seen series had all
-    // its tag values persisted when it was first written (series are marked
-    // seen only after that), so only fresh points can carry an unseen tag
-    // value. Checking every tag of every point instead was ~5% of a node's
-    // CPU on n3, nearly all of it on series that were long known.
-    let mut fresh: Vec<&Point> = Vec::new();
-    match schema_cache {
-        Some(sc) => {
-            let (unknown, new_points) = sc.unknown_series_by_measurement(db, rp, points);
-            if !unknown.is_empty() {
-                register_series_entries(metadata, db, rp, unknown).await?;
-            }
-            fresh = new_points;
-        }
-        None => register_series_from_points(metadata, db, rp, points).await?,
-    }
-
-    let built;
-    let schema = match schema {
-        Some(schema) => schema,
-        None => {
-            built = BatchSchema::from_points(points)?;
-            &built
-        }
-    };
-    let measurements = &schema.measurements;
-
-    if let Some(sc) = schema_cache {
-        let all_schemas_known = measurements
-            .iter()
-            .all(|(name, (fields, tags))| sc.is_schema_known(db, rp, name, fields, tags));
-
-        if all_schemas_known {
-            // Schema is known → field types are unchanged, check_field_types is redundant.
-            let all_tags_known = sc.all_tags_known(db, rp, &fresh);
-            if all_tags_known {
-                // Full cache hit: zero I/O.
-                sc.mark_series_seen(db, rp, &fresh);
-                metrics::counter!("hyperbytedb_ingest_schema_cache_hits_total").increment(1);
-                return Ok(());
-            }
-
-            // Schema hit but novel tag values — persist before updating the cache.
-            // Tag values are only needed for SHOW TAG VALUES queries, not write
-            // correctness, but import-style bulk loads query metadata immediately
-            // after the write returns.
-            let novel_hashes: Vec<(u64,)> = fresh
-                .iter()
-                .flat_map(|p| {
-                    p.tags.iter().filter_map(move |(k, v)| {
-                        let h = RegisteredSchema::hash_tag(db, rp, &p.measurement, k, v);
-                        if !sc.is_tag_known_by_hash(h) {
-                            Some((h,))
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect();
-
-            // Collect only truly novel tag values for persistence
-            let novel_set: HashSet<u64> = novel_hashes.iter().map(|(h,)| *h).collect();
-            let mut tag_batch_for_bg: Vec<(String, Vec<(String, String)>)> = Vec::new();
-            for meas_name in measurements.keys() {
-                let mut seen: HashSet<(String, String)> = HashSet::new();
-                let mut batch: Vec<(String, String)> = Vec::new();
-                for point in fresh.iter().filter(|pt| pt.measurement == *meas_name) {
-                    for (k, v) in &point.tags {
-                        let h = RegisteredSchema::hash_tag(db, rp, &point.measurement, k, v);
-                        if novel_set.contains(&h) && seen.insert((k.clone(), v.clone())) {
-                            batch.push((k.clone(), v.clone()));
-                        }
-                    }
-                }
-                if !batch.is_empty() {
-                    tag_batch_for_bg.push((meas_name.clone(), batch));
-                }
-            }
-            if !tag_batch_for_bg.is_empty() {
-                metadata
-                    .register_metadata_batch(db, rp, &[], &tag_batch_for_bg)
-                    .await?;
-                sc.mark_tags(&novel_hashes);
-            }
-            sc.mark_series_seen(db, rp, &fresh);
-            metrics::counter!("hyperbytedb_ingest_schema_cache_hits_total").increment(1);
-            return Ok(());
-        }
-    }
-
-    // Slow path: schema is unknown (first write for a measurement, or schema changed).
-    // Full validation + registration.
     let limits = limits.current();
 
     if limits.max_measurements_per_database > 0 {
@@ -999,7 +970,18 @@ async fn prepare_batch_metadata_inner(
             .check_field_types(db, rp, meas_name, &field_tuples)
             .await?;
     }
+    Ok(())
+}
 
+/// Store the batch's measurements, merged with what is stored for them, and
+/// all its tag values.
+async fn register_new_schema(
+    metadata: &Arc<dyn MetadataPort>,
+    db: &str,
+    rp: &str,
+    points: &[Point],
+    measurements: &MeasurementSchemas,
+) -> Result<(), HyperbytedbError> {
     let mut all_metas: Vec<MeasurementMeta> = Vec::with_capacity(measurements.len());
     let mut all_tags: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(measurements.len());
 
@@ -1031,6 +1013,66 @@ async fn prepare_batch_metadata_inner(
     metadata
         .register_metadata_batch(db, rp, &all_metas, &all_tags)
         .await?;
+    Ok(())
+}
+
+async fn prepare_batch_metadata_inner(
+    metadata: &Arc<dyn MetadataPort>,
+    db: &str,
+    rp: &str,
+    points: &[Point],
+    schema: Option<&BatchSchema>,
+    limits: &IngestCardinalityLimits,
+    schema_cache: Option<&IngestSchemaCache>,
+) -> Result<(), HyperbytedbError> {
+    let schema_cache = schema_cache.map(|c| c.at_epoch(metadata.registration_epoch()));
+    let schema_cache = schema_cache.as_deref();
+    // Series registration short-circuit: steady-state batches whose series are
+    // all already known skip the RocksDB registration round-trip entirely.
+    // Unknown subsets register per measurement; registration is an idempotent
+    // upsert, so a racing batch duplicating one new series is harmless.
+    //
+    // `fresh` is the points of series not seen before. A seen series had all
+    // its tag values persisted when it was first written (series are marked
+    // seen only after that), so only fresh points can carry an unseen tag
+    // value. Checking every tag of every point instead was ~5% of a node's
+    // CPU on n3, nearly all of it on series that were long known.
+    let mut fresh: Vec<&Point> = Vec::new();
+    match schema_cache {
+        Some(sc) => {
+            let (unknown, new_points) = sc.unknown_series_by_measurement(db, rp, points);
+            if !unknown.is_empty() {
+                register_series_entries(metadata, db, rp, unknown).await?;
+            }
+            fresh = new_points;
+        }
+        None => register_series_from_points(metadata, db, rp, points).await?,
+    }
+
+    let built;
+    let schema = match schema {
+        Some(schema) => schema,
+        None => {
+            built = BatchSchema::from_points(points)?;
+            &built
+        }
+    };
+    let measurements = &schema.measurements;
+
+    if let Some(sc) = schema_cache {
+        let all_schemas_known = measurements
+            .iter()
+            .all(|(name, (fields, tags))| sc.is_schema_known(db, rp, name, fields, tags));
+
+        if all_schemas_known {
+            return register_known_schema_batch(metadata, db, rp, measurements, &fresh, sc).await;
+        }
+    }
+
+    // Slow path: schema is unknown (first write for a measurement, or schema changed).
+    // Full validation + registration.
+    check_new_schema(metadata, db, rp, points, measurements, limits).await?;
+    register_new_schema(metadata, db, rp, points, measurements).await?;
 
     if let Some(sc) = schema_cache {
         for (name, (fields, tags)) in measurements {

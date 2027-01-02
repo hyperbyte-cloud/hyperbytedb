@@ -19,8 +19,8 @@ use crate::ports::metadata::MetadataPort;
 use crate::ports::query::QueryService;
 use crate::ports::replication::ReplicationPort;
 use crate::timeseriesql::ast::{
-    CreateMaterializedViewStatement, DurationUnit, MeasurementName, MeasurementSource,
-    RetentionPolicyChange, Statement,
+    CreateMaterializedViewStatement, DeleteStatement, DropSeriesStatement, Duration, DurationUnit,
+    MeasurementName, MeasurementSource, RetentionPolicyChange, Statement,
 };
 
 /// Wraps an inner QueryService, intercepting mutations (CREATE/DROP DATABASE,
@@ -220,6 +220,89 @@ async fn resolve_mv_dest_rp(
         .unwrap_or_else(|_| "autogen".to_string()))
 }
 
+/// A DELETE's or DROP SERIES's condition, for writes that arrive after it.
+fn checked_condition(
+    cond: Option<&crate::timeseriesql::ast::Expr>,
+) -> Option<crate::domain::cluster::delete_condition::DeleteCondition> {
+    let now = chrono::Utc::now().timestamp_nanos_opt()?;
+    crate::domain::cluster::delete_condition::DeleteCondition::checked(cond, now)
+}
+
+async fn delete_mutation(
+    del: &DeleteStatement,
+    db: &str,
+    retention_policy: Option<&str>,
+    metadata: &Arc<dyn MetadataPort>,
+) -> Result<MutationRequest, HyperbytedbError> {
+    let del_rp = match retention_policy {
+        Some(rp) => rp.to_string(),
+        None => metadata.get_default_rp(db).await?,
+    };
+    let predicate_sql = crate::application::predicate_sql::build_delete_predicate(
+        metadata,
+        db,
+        &del_rp,
+        &del.from,
+        del.condition.as_ref(),
+    )
+    .await?;
+    Ok(MutationRequest::Delete {
+        database: db.to_string(),
+        rp: del_rp,
+        measurement: del.from.clone(),
+        predicate_sql,
+        condition: checked_condition(del.condition.as_ref()),
+    })
+}
+
+async fn drop_series_mutation(
+    s: &DropSeriesStatement,
+    db: &str,
+    retention_policy: Option<&str>,
+    metadata: &Arc<dyn MetadataPort>,
+) -> Result<MutationRequest, HyperbytedbError> {
+    let target_db = s.database.as_deref().unwrap_or(db);
+    let measurement = s.from.as_ref().and_then(|n| match n {
+        MeasurementName::Name(n) => Some(n.clone()),
+        MeasurementName::Regex(_) => None,
+    });
+    let drop_rp = match retention_policy {
+        Some(rp) => rp.to_string(),
+        None => metadata.get_default_rp(target_db).await?,
+    };
+    let predicate_sql = match (measurement.as_deref(), s.condition.as_ref()) {
+        // Replicas delete the rows this selects.
+        (Some(meas), cond) => {
+            crate::application::predicate_sql::build_delete_predicate(
+                metadata, target_db, &drop_rp, meas, cond,
+            )
+            .await?
+        }
+        (None, Some(cond)) => build_predicate_sql(metadata, target_db, &drop_rp, "", cond).await?,
+        (None, None) => String::new(),
+    };
+    Ok(MutationRequest::DropSeries {
+        database: target_db.to_string(),
+        rp: drop_rp,
+        measurement,
+        predicate_sql,
+        condition: checked_condition(s.condition.as_ref()),
+    })
+}
+
+/// A retention policy's duration and shard group duration, the second
+/// derived from the first when not given.
+fn retention_durations(
+    duration: Option<&Duration>,
+    shard_duration: Option<&Duration>,
+) -> (Option<std::time::Duration>, std::time::Duration) {
+    let dur = duration.map(|d| std::time::Duration::from_nanos(d.to_nanos() as u64));
+    let shard_dur = shard_duration
+        .map(|d| std::time::Duration::from_nanos(d.to_nanos() as u64))
+        .unwrap_or_else(|| crate::domain::database::derive_shard_group_duration(dur));
+    (dur, shard_dur)
+}
+
 async fn mutation_request_from_statement(
     stmt: &Statement,
     db: &str,
@@ -227,37 +310,13 @@ async fn mutation_request_from_statement(
     metadata: &Arc<dyn MetadataPort>,
     shard_routing: Option<&Arc<ShardRoutingContext>>,
 ) -> Result<MutationRequest, HyperbytedbError> {
-    let condition = |cond: Option<&crate::timeseriesql::ast::Expr>| {
-        let now = chrono::Utc::now().timestamp_nanos_opt()?;
-        crate::domain::cluster::delete_condition::DeleteCondition::checked(cond, now)
-    };
     match stmt {
         Statement::CreateDatabase(stmt) => Ok(MutationRequest::CreateDatabase {
             name: stmt.name.clone(),
             rp: retention_policy_from_create(stmt),
         }),
         Statement::DropDatabase(name) => Ok(MutationRequest::DropDatabase(name.clone())),
-        Statement::Delete(del) => {
-            let del_rp = match retention_policy {
-                Some(rp) => rp.to_string(),
-                None => metadata.get_default_rp(db).await?,
-            };
-            let predicate_sql = crate::application::predicate_sql::build_delete_predicate(
-                metadata,
-                db,
-                &del_rp,
-                &del.from,
-                del.condition.as_ref(),
-            )
-            .await?;
-            Ok(MutationRequest::Delete {
-                database: db.to_string(),
-                rp: del_rp,
-                measurement: del.from.clone(),
-                predicate_sql,
-                condition: condition(del.condition.as_ref()),
-            })
-        }
+        Statement::Delete(del) => delete_mutation(del, db, retention_policy, metadata).await,
         Statement::CreateContinuousQuery(cq) => {
             let definition = ContinuousQueryDef::from_create(cq)?;
             Ok(MutationRequest::CreateContinuousQuery {
@@ -300,13 +359,7 @@ async fn mutation_request_from_statement(
             shard_duration,
             is_default,
         } => {
-            let dur = duration
-                .as_ref()
-                .map(|d| std::time::Duration::from_nanos(d.to_nanos() as u64));
-            let shard_dur = shard_duration
-                .as_ref()
-                .map(|d| std::time::Duration::from_nanos(d.to_nanos() as u64))
-                .unwrap_or_else(|| crate::domain::database::derive_shard_group_duration(dur));
+            let (dur, shard_dur) = retention_durations(duration.as_ref(), shard_duration.as_ref());
             Ok(MutationRequest::CreateRetentionPolicy {
                 db: db.clone(),
                 rp: RetentionPolicy {
@@ -367,37 +420,7 @@ async fn mutation_request_from_statement(
                 is_default: *is_default,
             },
         }),
-        Statement::DropSeries(s) => {
-            let target_db = s.database.as_deref().unwrap_or(db);
-            let measurement = s.from.as_ref().and_then(|n| match n {
-                MeasurementName::Name(n) => Some(n.clone()),
-                MeasurementName::Regex(_) => None,
-            });
-            let drop_rp = match retention_policy {
-                Some(rp) => rp.to_string(),
-                None => metadata.get_default_rp(target_db).await?,
-            };
-            let predicate_sql = match (measurement.as_deref(), s.condition.as_ref()) {
-                // Replicas delete the rows this selects.
-                (Some(meas), cond) => {
-                    crate::application::predicate_sql::build_delete_predicate(
-                        metadata, target_db, &drop_rp, meas, cond,
-                    )
-                    .await?
-                }
-                (None, Some(cond)) => {
-                    build_predicate_sql(metadata, target_db, &drop_rp, "", cond).await?
-                }
-                (None, None) => String::new(),
-            };
-            Ok(MutationRequest::DropSeries {
-                database: target_db.to_string(),
-                rp: drop_rp,
-                measurement,
-                predicate_sql,
-                condition: condition(s.condition.as_ref()),
-            })
-        }
+        Statement::DropSeries(s) => drop_series_mutation(s, db, retention_policy, metadata).await,
         Statement::DropMeasurement { name, rp: stmt_rp } => {
             let drop_rp = if let Some(rp) = stmt_rp {
                 rp.clone()
