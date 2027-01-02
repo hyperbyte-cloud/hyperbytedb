@@ -328,9 +328,16 @@ impl ChdbNativeAdapter {
         batch: RecordBatch,
     ) -> Result<(), HyperbytedbError> {
         let extras = self.extras.table(&key.db, &key.rp, &key.measurement);
+        let extras = extras.as_ref();
         extras
-            .screened_insert(&self.session, &ensured.table, batch, |b| {
-                self.insert_batch(&ensured.table, b)
+            .screened_insert(&self.session, &ensured.table, batch, |b| async move {
+                self.insert_batch(&ensured.table, b.clone()).await?;
+                extras
+                    .feed_latest_rows(&b, |table, rows| async move {
+                        self.insert_batch(&table, rows).await
+                    })
+                    .await;
+                Ok(())
             })
             .await
     }
@@ -914,6 +921,9 @@ impl ChdbNativeAdapter {
         };
 
         self.run_ddl(table_unquoted.as_str(), plan).await?;
+        self.extras
+            .table(&key.db, &key.rp, &key.measurement)
+            .columns_changed();
 
         // Update the fact cache (fields) and series cache (tags).
         {
@@ -1570,6 +1580,12 @@ impl PointsSinkPort for ChdbNativeAdapter {
     async fn prepare_reads(&self, db: &str, rp: &str, measurement: &str) {
         self.extras
             .prepare_reads(&self.session, db, rp, measurement)
+            .await;
+    }
+
+    async fn prepare_latest_rows(&self, db: &str, rp: &str, measurement: &str) {
+        self.extras
+            .prepare_latest_rows(&self.session, db, rp, measurement)
             .await;
     }
 

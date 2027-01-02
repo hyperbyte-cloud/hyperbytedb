@@ -27,9 +27,9 @@ pub use materialized_view::{
     translate_materialized_view_series_select,
 };
 pub use select::{
-    legacy_field_alias, select_has_true_aggregate, select_output_field_name, subquery_source,
-    translate_native_table, translate_native_table_unordered, translate_with_source,
-    wants_dedup_windows, with_output_names,
+    legacy_field_alias, reads_last_points, select_has_true_aggregate, select_output_field_name,
+    subquery_source, translate_native_table, translate_native_table_unordered,
+    translate_with_source, wants_dedup_windows, with_output_names,
 };
 
 /// `SELECT ... INTO` requires `GROUP BY time(<interval>)` so results are bucketed
@@ -78,4 +78,6 @@ pub struct SeriesJoin<'a> {
 pub struct LatestSource<'a> {
     /// Backtick-quoted table name.
     pub table: &'a str,
+    /// Backtick-quoted table of the newest rows themselves, when kept.
+    pub rows: Option<&'a str>,
 }

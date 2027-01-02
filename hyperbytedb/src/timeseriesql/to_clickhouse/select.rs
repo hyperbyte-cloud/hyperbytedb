@@ -560,10 +560,28 @@ pub(super) fn build_from_source(
         outer_condition: stmt.condition.clone(),
     };
     let pushed_fact = pushed.as_ref().and_then(|p| p.fact.as_deref());
+    // The last point of every series, from a table of just those rows.
+    let latest_rows = match (&series, mapping) {
+        (Some(sj), Some(m)) if !sj.force && reads_last_points(stmt, m) => {
+            sj.latest.and_then(|l| Some((l.table, l.rows?)))
+        }
+        _ => None,
+    };
+    let fact_table = latest_rows.map_or(fact_table, |(_, rows)| rows);
+    let latest_rows_filter = latest_rows.map(|(latest, rows)| {
+        let pushed = pushed_fact.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        format!(
+            "(`series_id`, `time`) IN (SELECT `series_id`, max(`time`) FROM {rows}{pushed} GROUP BY `series_id`) \
+             AND `series_id` IN (SELECT `series_id` FROM {latest})"
+        )
+    });
     let fact_filter = match (
-        mapping.and_then(|m| {
-            latest_points_filter(stmt, m, series.as_ref(), fact_table, pushed_fact)
-                .or_else(|| first_buckets_filter(stmt, m, series.as_ref(), fact_table, pushed_fact))
+        latest_rows_filter.or_else(|| {
+            mapping.and_then(|m| {
+                latest_points_filter(stmt, m, series.as_ref(), fact_table, pushed_fact).or_else(
+                    || first_buckets_filter(stmt, m, series.as_ref(), fact_table, pushed_fact),
+                )
+            })
         }),
         pushed_fact,
     ) {
@@ -576,7 +594,11 @@ pub(super) fn build_from_source(
             &QuotedTableName::new_quoted(fact_table.to_string()),
             m,
             fact_filter.as_deref(),
-            split_windows(series.as_ref(), stmt, m),
+            if latest_rows.is_some() {
+                None
+            } else {
+                split_windows(series.as_ref(), stmt, m)
+            },
         ),
         None => fact_table.to_string(),
     };
@@ -809,37 +831,10 @@ fn latest_points_filter(
     pushed_fact: Option<&str>,
 ) -> Option<String> {
     let sj = series?;
-    if sj.force || stmt.into.is_some() {
+    if sj.force {
         return None;
     }
-    let limit = stmt.limit.filter(|n| *n > 0)?;
-    let n = limit.checked_add(stmt.offset.unwrap_or(0))?;
-    let star = !stmt.fields.is_empty()
-        && stmt
-            .fields
-            .iter()
-            .all(|f| matches!(f.expr, Expr::Star | Expr::Wildcard));
-    if !star {
-        return None;
-    }
-    if stmt
-        .group_by
-        .as_ref()
-        .is_some_and(|gb| gb.time_dimension().is_some())
-    {
-        return None;
-    }
-    if let Some(cond) = stmt.condition.as_ref() {
-        let mut terms = Vec::new();
-        and_terms(cond, &mut terms);
-        let pushable = |t: &Expr| {
-            let mut tags = Vec::new();
-            is_time_only_comparison(t) || tag_selector(t, m, &mut tags)
-        };
-        if !terms.into_iter().all(pushable) {
-            return None;
-        }
-    }
+    let n = points_per_series(stmt, m)?;
     let desc = stmt.order_by.as_ref().is_some_and(|o| o.time_desc);
     let filter = pushed_fact
         .map(|f| format!(" WHERE {f}"))
@@ -849,11 +844,7 @@ fn latest_points_filter(
     // whole time column: TSBS lastpoint on 4,000 series spent 250 of its
     // 340 ms of CPU there. Without time terms the pushed filter is the
     // series lookup alone, which applies to that table as well.
-    let no_time_terms = stmt.condition.as_ref().is_none_or(|c| {
-        let mut terms = Vec::new();
-        and_terms(c, &mut terms);
-        !terms.into_iter().any(is_time_only_comparison)
-    });
+    let no_time_terms = has_no_time_terms(stmt);
     let newest_from = match sj.latest {
         Some(l) if desc && n == 1 && no_time_terms => l.table,
         _ => fact_table,
@@ -869,6 +860,60 @@ fn latest_points_filter(
             "(`series_id`, `time`) IN (SELECT `series_id`, `time` FROM (SELECT DISTINCT `series_id`, `time` FROM {fact_table}{filter}) ORDER BY `series_id`, `time` {dir} LIMIT {n} BY `series_id`)"
         )
     })
+}
+
+/// For a query [`latest_points_filter`] covers, how many points of each
+/// series (from one end) hold its answer.
+fn points_per_series(stmt: &SelectStatement, m: &ColumnMapping) -> Option<u64> {
+    if stmt.into.is_some() {
+        return None;
+    }
+    let limit = stmt.limit.filter(|n| *n > 0)?;
+    let n = limit.checked_add(stmt.offset.unwrap_or(0))?;
+    let star = !stmt.fields.is_empty()
+        && stmt
+            .fields
+            .iter()
+            .all(|f| matches!(f.expr, Expr::Star | Expr::Wildcard));
+    let buckets = stmt
+        .group_by
+        .as_ref()
+        .is_some_and(|gb| gb.time_dimension().is_some());
+    if !star || buckets {
+        return None;
+    }
+    if let Some(cond) = stmt.condition.as_ref() {
+        let mut terms = Vec::new();
+        and_terms(cond, &mut terms);
+        let pushable = |t: &Expr| {
+            let mut tags = Vec::new();
+            is_time_only_comparison(t) || tag_selector(t, m, &mut tags)
+        };
+        if !terms.into_iter().all(pushable) {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+fn has_no_time_terms(stmt: &SelectStatement) -> bool {
+    stmt.condition.as_ref().is_none_or(|c| {
+        let mut terms = Vec::new();
+        and_terms(c, &mut terms);
+        !terms.into_iter().any(is_time_only_comparison)
+    })
+}
+
+/// Whether the query is for the newest point of every series (TSBS
+/// `lastpoint`), whose rows [`LatestSource::rows`] holds. Not for a rollup
+/// destination: its rows at one time are partial sums, and the engine, not
+/// the sink, inserts them.
+#[must_use]
+pub fn reads_last_points(stmt: &SelectStatement, m: &ColumnMapping) -> bool {
+    points_per_series(stmt, m) == Some(1)
+        && stmt.order_by.as_ref().is_some_and(|o| o.time_desc)
+        && has_no_time_terms(stmt)
+        && m.field_rollups.is_empty()
 }
 
 /// For `SELECT <aggregates> ... GROUP BY time(w) LIMIT n` in ascending order
