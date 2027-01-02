@@ -125,7 +125,12 @@ impl RetentionService {
                     .quoted();
                     // The series table has no `time` column, and keeps its series.
                     for table in [fact_table, latest_table] {
-                        let sql = format!("ALTER TABLE {table} DELETE WHERE time < {cutoff_nanos}");
+                        // The cutoff must be a time. Compared with a bare
+                        // number of nanoseconds every row was older, and
+                        // retention deleted the whole table.
+                        let sql = format!(
+                            "ALTER TABLE {table} DELETE WHERE time < fromUnixTimestamp64Nano(toInt64({cutoff_nanos}), 'UTC')"
+                        );
                         match self.query.execute_sql(&sql).await {
                             Ok(_) => {
                                 tracing::debug!(
@@ -233,8 +238,9 @@ mod tests {
         let series = quoted_series_table_name("db", "short", "cpu");
         for table in [&fact, &latest] {
             assert!(
-                sql.iter()
-                    .any(|s| s.starts_with(&format!("ALTER TABLE {table} DELETE WHERE time < "))),
+                sql.iter().any(|s| s.starts_with(&format!(
+                    "ALTER TABLE {table} DELETE WHERE time < fromUnixTimestamp64Nano("
+                ))),
                 "no retention delete on {table}: {sql:?}"
             );
         }

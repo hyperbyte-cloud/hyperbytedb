@@ -857,6 +857,7 @@ async fn open_chdb(
             "failed to attach restored chDB tables from on-disk metadata"
         ),
     }
+    catalog::cancel_unconverted_retention_deletes(&write_chdb).await?;
     // Reads and merged inserts name the column, so a table without it would
     // refuse them: fail the start instead.
     let added = catalog::add_field_seqs_columns(&write_chdb).await?;
